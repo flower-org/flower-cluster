@@ -1,0 +1,23 @@
+# Build
+build/
+out/
+
+# Gradle
+gradlew
+gradle
+gradle*
+.gradle/
+.gradle
+.gradletasknamecache
+
+# IDE
+*.iml
+.idea/
+
+# OS
+.DS_Store
+
+generated
+
+# Written by F-Locker's logging config during tests
+*.log

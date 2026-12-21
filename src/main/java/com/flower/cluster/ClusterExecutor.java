@@ -1,0 +1,1038 @@
+package com.flower.cluster;
+
+import com.flocker.mysql.MySqlFLockerEngine;
+import com.flocker.mysql.OwnershipLostException;
+import com.flower.conf.FlowAlreadyRunningException;
+import com.flower.conf.FlowFuture;
+import com.flower.engine.Flower;
+import com.flower.ephemra.Ephemra;
+import com.flower.ephemra.EphemeralNode;
+import com.flower.ephemra.EphemeralNodeListener;
+import com.flower.ephemra.EphemraConfig;
+import com.flower.ephemra.LossReason;
+import com.flower.ephemra.WrapUpTimeoutPolicy;
+import com.flower.ephemra.mysql.MySqlEphemraStore;
+import com.flower.executor.TaskCheckingExecutor;
+import com.flower.persistence.Checkpoint;
+import com.flower.persistence.FlowResumeException;
+import com.flower.persistence.FlowStatus;
+import com.flower.persistence.FlowerPersistence;
+import com.flower.persistence.PersistentStateMapping;
+import com.flower.persistence.StoredFlow;
+import com.flower.persistence.mysql.CommitOutcomeUnknownException;
+import com.flower.persistence.mysql.MySqlFlowStore;
+import com.flower.persistence.mysql.RetryPolicy;
+import io.vertx.core.Future;
+import io.vertx.sqlclient.Pool;
+import io.vertx.sqlclient.Row;
+import io.vertx.sqlclient.SqlConnection;
+import io.vertx.sqlclient.Tuple;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+import javax.annotation.Nullable;
+
+/**
+ * An executor of persistent Flows in a cluster: Flows saved in MySQL ({@link MySqlFlowStore}), executor processes'
+ * membership in Ephemra, Flow ownership in F-Locker, all in one MySQL, MariaDB or Galera database. See
+ * flower-persistence-mysql's docs/design.md.
+ *
+ * <pre>{@code
+ * ClusterExecutor executor = ClusterExecutor.builder(pool, "executor-1")
+ *     .flowTypes(OrderFlow.class, ShipmentFlow.class)
+ *     .build();
+ * executor.start().join();                  // established in the cluster
+ * FlowFuture<OrderFlow> order = executor.start(new OrderFlow(...));
+ * ...
+ * executor.shutdown().join();               // then close the pool
+ * }</pre>
+ *
+ * <p>Each executor process:
+ *
+ * <ul>
+ *   <li>is an Ephemra node, with an F-Locker lock of its own (a row of {@code cluster_executor_node}). Its
+ *       executions own Flows with that lock. Losing the node releases all of them: the voting nodes' delete hook,
+ *       and this process's loss hook, unlock everything the lock holds, and delete it.
+ *   <li>runs the Flows it starts ({@link #start}): their first save creates them, owned by this process;
+ *   <li>picks up Flows nobody owns that are due, of its FlowTypes, and resumes them from their last checkpoint;
+ *   <li>releases a Flow when its execution ends without finishing it, e.g. its save failed;
+ *   <li>periodically sweeps Flows its lock holds that no execution of it does, and releases them.
+ * </ul>
+ *
+ * <p>Flows of its FlowTypes can't be started with the engine's own {@code runFlow}: their first write is refused
+ * ({@link UnmanagedStartException}), so they're never saved without an owner.
+ *
+ * <p>The executor owns its Flower engine, {@link #engine()}, and runs Ephemra on an engine of its own, so that it
+ * can stop the Flows' scheduler before closing its node on shutdown. The pool's connections need an idle timeout:
+ * see {@link MySqlFlowStore}.
+ */
+public final class ClusterExecutor {
+  private static final Logger LOGGER = Logger.getLogger(ClusterExecutor.class.getName());
+  private static final TimeUnit MILLIS = TimeUnit.MILLISECONDS;
+  /** The due time pick-up orders Flows without one by: before any other. */
+  private static final String NO_DUE_TIME = "CAST('1000-01-01 00:00:00.000' AS DATETIME(3))";
+
+  /** The cleanup contract flower-cluster's delete hook fulfils, required of the voters deleting its nodes. */
+  public static final String DELETE_HOOK_VERSION = "flower-cluster-v1";
+
+  /** This process's current Ephemra node instance, with its F-Locker lock. */
+  record Node(String nodeId, long lockId) {}
+
+  private final Pool pool;
+  private final ClusterTables tables;
+  private final Duration pollInterval;
+  private final Duration sweepInterval;
+  private final Duration drainTimeout;
+  private final Duration unresumableBackoff;
+  private final int maxRunning;
+  private final int releaseAttempts;
+  private final BiConsumer<StoredFlow, FlowResumeException> onUnresumable;
+
+  private final ScheduledExecutorService flowScheduler;
+  private final Flower engine;
+  private final Flower ephemraEngine;
+  private final MySqlFLockerEngine flocker;
+  private final MySqlEphemraStore ephemraStore;
+  private final MySqlFlowStore store;
+  private final FlowerPersistence persistence;
+  private final Ephemra.NodeBuilder<SqlConnection> nodeBuilder;
+  private final Set<Class<?>> flowTypes;
+  private final List<String> flowTypeNames;
+  private final int pickUpPageSize;
+  private final String pickUpFirstSql;
+  private final String pickUpNextSql;
+  private final String sweepSql;
+  private final String insertNodeSql;
+  private final String selectNodeSql;
+  private final String deleteNodeSql;
+
+  private final Reservations reservations = new Reservations();
+  /** Locks created by the insert hook, by node instance; an instance uses its own once established. */
+  private final Map<String, Long> insertedLocks = new ConcurrentHashMap<>();
+  /** Flows that couldn't be resumed here, not to be picked up again before the time given. */
+  private final Map<String, Instant> unresumableUntil = new ConcurrentHashMap<>();
+  /**
+   * This process's executions that haven't ended, by the FlowId of their reservation. A Flow isn't picked up while
+   * one still runs it: e.g. an execution whose reservation was lost, and its Flow released by the sweep, runs until
+   * its next write fails, as its ownership is gone, and the engine refuses to resume the Flow meanwhile.
+   */
+  private final Map<String, Integer> liveExecutions = new ConcurrentHashMap<>();
+  /** Completes once the first node instance is established, with its lock installed. */
+  private final CompletableFuture<Void> ready = new CompletableFuture<>();
+  private final AtomicReference<Node> node = new AtomicReference<>();
+  private final AtomicBoolean started = new AtomicBoolean();
+  private final AtomicBoolean pickingUp = new AtomicBoolean();
+  private final AtomicBoolean sweeping = new AtomicBoolean();
+  /** Guards starting against shutting down: {@link #shuttingDown} and {@link #ephemeralNode}. */
+  private final Object lifecycle = new Object();
+  private boolean shuttingDown;
+  /** Completes once shutdown has drained and asked the node to close. */
+  private final CompletableFuture<Void> closing = new CompletableFuture<>();
+  /** Completes once the node has closed, however long after a shutdown() timed out, and Ephemra's engine stopped. */
+  private final CompletableFuture<Void> terminated = new CompletableFuture<>();
+  private final ScheduledExecutorService timer;
+  @Nullable private volatile EphemeralNode ephemeralNode;
+
+  private ClusterExecutor(Builder builder) {
+    pool = builder.pool;
+    tables = builder.tables;
+    pollInterval = builder.pollInterval;
+    sweepInterval = builder.sweepInterval;
+    drainTimeout = builder.drainTimeout;
+    unresumableBackoff = builder.unresumableBackoff;
+    maxRunning = builder.maxRunning;
+    releaseAttempts = builder.releaseAttempts;
+    onUnresumable = builder.onUnresumable;
+
+    flowScheduler = TaskCheckingExecutor.builder().corePoolSize(builder.threads).build();
+    engine = new Flower(flowScheduler);
+    ephemraEngine = new Flower(2);
+    flocker = new MySqlFLockerEngine(pool, tables.flocker());
+    ephemraStore = new MySqlEphemraStore(pool, tables.ephemra());
+    store = new MySqlFlowStore(pool, tables.flows(), new ClusterStoreHook(this, ephemraStore, flocker), builder.retry);
+    persistence =
+        FlowerPersistence.install(
+            engine,
+            store,
+            builder.checkpoints,
+            builder.clock,
+            (flowId, flowTypeName) -> {
+              throw new UnmanagedStartException(flowId, flowTypeName);
+            });
+    List<String> names = new ArrayList<>();
+    for (Class<?> flowType : builder.flowTypes) {
+      requirePersistent(flowType);
+      engine.registerFlow(flowType);
+      names.add(PersistentStateMapping.flowTypeName(flowType));
+    }
+    flowTypes = Set.copyOf(builder.flowTypes);
+    flowTypeNames = Collections.unmodifiableList(names);
+    pickUpPageSize = builder.pickUpPageSize;
+
+    // Due candidates nobody owns, in a total order (due time, then flow_key), read a page at a time from where
+    // the last page ended: candidates skipped in Java (deferred, reserved) never hide the ones after them
+    String due = "COALESCE(f.execute_at, " + NO_DUE_TIME + ")";
+    String candidates =
+        "SELECT f.flow_key, f.flow_id, " + due + " AS due FROM {flow} f "
+            + "JOIN {flocker_resource} r ON r.resource_id = f.flow_key "
+            + "WHERE f.`status` = 'RUNNING' AND f.flow_type_name IN ("
+            + String.join(", ", Collections.nCopies(Math.max(1, names.size()), "?"))
+            + ") AND (f.execute_at IS NULL OR f.execute_at <= UTC_TIMESTAMP(3)) AND r.lock_id IS NULL ";
+    String order = "ORDER BY due, f.flow_key LIMIT ?";
+    pickUpFirstSql = tables.render(candidates + order);
+    pickUpNextSql =
+        tables.render(candidates + "AND (" + due + " > ? OR (" + due + " = ? AND f.flow_key > ?)) " + order);
+    sweepSql =
+        tables.render(
+            "SELECT r.resource_id, r.ownership_generation, f.flow_id FROM {flocker_resource} r "
+                + "JOIN {flow} f ON f.flow_key = r.resource_id WHERE r.lock_id = ?");
+    insertNodeSql = tables.render("INSERT INTO {executor_node} (ephemeral_node_id, lock_id) VALUES (?, ?)");
+    selectNodeSql = tables.render("SELECT lock_id FROM {executor_node} WHERE ephemeral_node_id = ? FOR UPDATE");
+    deleteNodeSql = tables.render("DELETE FROM {executor_node} WHERE ephemeral_node_id = ?");
+
+    Ephemra.registerFlows(ephemraEngine);
+    EphemraConfig config =
+        builder
+            .ephemraConfig
+            .toBuilder()
+            .deleteHookVersion(DELETE_HOOK_VERSION)
+            // close() must wait for the loss hook: shutdown closes the database after it
+            .wrapUpTimeoutPolicy(WrapUpTimeoutPolicy.KEEP_WAITING)
+            .build();
+    nodeBuilder =
+        Ephemra.node(ephemraEngine, ephemraStore, builder.executorId)
+            .voting(builder.voting)
+            .config(config)
+            .storeInsertHook((tx, inserted) -> Transactions.toCompletable(onNodeInserted(tx, inserted.nodeId())))
+            .storeDeleteHook((tx, deleted) -> Transactions.toCompletable(releaseNode(tx, deleted.nodeId())))
+            .storeLossHook((tx, lost) -> Transactions.toCompletable(releaseNode(tx, lost.nodeId())))
+            .listener(new NodeListener());
+    timer =
+        Executors.newSingleThreadScheduledExecutor(
+            runnable -> {
+              Thread thread = new Thread(runnable, "flower-cluster-" + builder.executorId);
+              thread.setDaemon(true);
+              return thread;
+            });
+  }
+
+  /**
+   * A builder of an executor using {@code pool}, as {@code executorId}: the Ephemra entity id of this executor,
+   * stable across its restarts, 1 to 64 characters, not ending in a space.
+   */
+  public static Builder builder(Pool pool, String executorId) {
+    return new Builder(pool, executorId);
+  }
+
+  /** The executor's Flower engine: register global functions and EventProfiles on it before {@link #start()}. */
+  public Flower engine() {
+    return engine;
+  }
+
+  public FlowerPersistence persistence() {
+    return persistence;
+  }
+
+  public MySqlFlowStore store() {
+    return store;
+  }
+
+  public ClusterTables tables() {
+    return tables;
+  }
+
+  /**
+   * Initializes the engines, starts this process's Ephemra node, and once it's established, picking up Flows and
+   * sweeping.
+   *
+   * @return completes once the node is established and the executor is ready to start Flows; fails if the node
+   *     fails, or the executor is shut down first
+   * @throws IllegalStateException if it was started or shut down already
+   */
+  public CompletableFuture<Void> start() {
+    synchronized (lifecycle) {
+      if (shuttingDown) {
+        throw new IllegalStateException("The executor was shut down");
+      }
+      if (!started.compareAndSet(false, true)) {
+        throw new IllegalStateException("Already started");
+      }
+      engine.initialize();
+      ephemraEngine.initialize();
+      ephemeralNode = nodeBuilder.start();
+      // Still under the lock: a shutdown stops the timer only after this
+      long poll = pollInterval.toMillis();
+      long sweep = sweepInterval.toMillis();
+      // Never throwing: a periodic task that throws isn't run again
+      ScheduledFuture<?> unusedPickUp =
+          timer.scheduleWithFixedDelay(() -> periodic(this::pickUp), poll, poll, MILLIS);
+      ScheduledFuture<?> unusedSweep =
+          timer.scheduleWithFixedDelay(() -> periodic(this::sweep), sweep, sweep, MILLIS);
+    }
+    return ready.copy();
+  }
+
+  /**
+   * Refuses a FlowType without a persistence mapping: its Flows would run without being saved, owned or checked.
+   */
+  private static void requirePersistent(Class<?> flowType) {
+    if (PersistentStateMapping.of(flowType) == null) {
+      throw new IllegalArgumentException(
+          "FlowType " + flowType.getName() + " isn't @Persistent: a cluster executor runs persistent Flows only");
+    }
+  }
+
+  private static void periodic(Runnable task) {
+    try {
+      task.run();
+    } catch (RuntimeException e) {
+      LOGGER.log(Level.WARNING, "A periodic task failed; it runs again", e);
+    }
+  }
+
+  /**
+   * Starts a new Flow of one of this executor's FlowTypes. Its first save creates it in the store, owned by this
+   * process; if that fails, e.g. the node isn't established, the Flow fails with {@code FlowPersistenceException}.
+   *
+   * @throws IllegalArgumentException if {@code flow} isn't of one of this executor's FlowTypes ({@link
+   *     Builder#flowTypes})
+   * @throws IllegalStateException if the executor isn't started, or is shutting down
+   */
+  public <T> FlowFuture<T> start(T flow) {
+    if (!flowTypes.contains(flow.getClass())) {
+      throw new IllegalArgumentException(
+          flow.getClass().getName() + " isn't one of this executor's FlowTypes: " + flowTypes);
+    }
+    if (!started.get() || isShuttingDown()) {
+      throw new IllegalStateException("The executor isn't running");
+    }
+    return persistence.start(flow, new ClusterExecutionContext(this));
+  }
+
+  private boolean isShuttingDown() {
+    synchronized (lifecycle) {
+      return shuttingDown;
+    }
+  }
+
+  /** How many Flows this process holds or is acquiring or releasing: its reservations. */
+  public int reservedFlows() {
+    return reservations.size();
+  }
+
+  // ---------------- Internal: node ----------------
+
+  Reservations reservations() {
+    return reservations;
+  }
+
+  @Nullable
+  Node currentNode() {
+    Node current = node.get();
+    EphemeralNode ephemeral = ephemeralNode;
+    return current != null && ephemeral != null && ephemeral.isCurrent(current.nodeId()) ? current : null;
+  }
+
+  /** Insert hook: the new instance gets a lock of its own, recorded in {@code cluster_executor_node}. */
+  private Future<Void> onNodeInserted(SqlConnection tx, String nodeId) {
+    return flocker
+        .createLock(tx)
+        .compose(
+            lockId ->
+                tx.preparedQuery(insertNodeSql)
+                    .execute(Tuple.of(nodeId, lockId))
+                    .map(
+                        ignored -> {
+                          insertedLocks.put(nodeId, lockId);
+                          return null;
+                        }));
+  }
+
+  /**
+   * Delete and loss hooks: releases everything the node's lock holds, and deletes its row and lock. Whichever hook
+   * reads the row first does it; the other finds no row, and does nothing.
+   */
+  private Future<Void> releaseNode(SqlConnection tx, String nodeId) {
+    return tx.preparedQuery(selectNodeSql)
+        .execute(Tuple.of(nodeId))
+        .compose(
+            rows -> {
+              if (rows.size() == 0) {
+                return Future.succeededFuture();
+              }
+              long lockId = rows.iterator().next().getLong("lock_id");
+              return flocker
+                  .unlockAll(tx, lockId)
+                  .compose(ignored -> tx.preparedQuery(deleteNodeSql).execute(Tuple.of(nodeId)))
+                  .compose(ignored -> flocker.deleteLock(tx, lockId))
+                  .mapEmpty();
+            });
+  }
+
+  private final class NodeListener implements EphemeralNodeListener {
+    @Override
+    public void onEstablished(String nodeId) {
+      Long lockId = insertedLocks.get(nodeId);
+      if (lockId == null) {
+        IllegalStateException error =
+            new IllegalStateException("Node " + nodeId + " established without a lock: not acquiring Flows");
+        LOGGER.log(Level.SEVERE, error.getMessage());
+        ready.completeExceptionally(error);
+        return;
+      }
+      synchronized (lifecycle) {
+        if (shuttingDown) {
+          // Shutdown fails ready: start() never reports an executor that's shutting down as ready
+          return;
+        }
+        node.set(new Node(nodeId, lockId));
+      }
+      // Locks of instances whose insert rolled back after the hook ran: never established
+      insertedLocks.keySet().removeIf(other -> !other.equals(nodeId));
+      // Only now: Ephemra completes established() before calling this. Outside the lock, as it runs callbacks.
+      ready.complete(null);
+    }
+
+    @Override
+    public CompletableFuture<Void> onLost(String nodeId, LossReason reason) {
+      // No more acquisitions as this instance. Its executions stop at their next save: the loss and delete hooks
+      // release their Flows, so the fence fails.
+      Node current = node.get();
+      if (current != null && current.nodeId().equals(nodeId)) {
+        node.compareAndSet(current, null);
+      }
+      insertedLocks.remove(nodeId);
+      return CompletableFuture.completedFuture(null);
+    }
+
+    @Override
+    public void onAttemptFailed(Throwable error) {
+      LOGGER.log(Level.WARNING, "Establishing this executor's Ephemra node failed; retrying", error);
+    }
+
+    @Override
+    public void onFailed(Throwable error) {
+      LOGGER.log(Level.SEVERE, "This executor's Ephemra node failed: no more Flows are acquired", error);
+      ready.completeExceptionally(error);
+    }
+  }
+
+  // ---------------- Internal: ending and releasing ----------------
+
+  /** The execution ended: its Flow is released unless it was finished, and its reservation removed. */
+  void executionEnded(ClusterExecutionContext execution) {
+    Reservations.Reservation reservation = execution.reservation();
+    if (reservation != null) {
+      // A final record deleted the resource: nothing left to release
+      settle(reservation, !execution.finalRecordWritten());
+      liveExecutions.computeIfPresent(reservation.flowId, (flowId, count) -> count > 1 ? count - 1 : null);
+    }
+  }
+
+  /** {@code execution} holds a reservation of {@code flowId}, until it ends. */
+  void executionReserved(String flowId) {
+    liveExecutions.merge(flowId, 1, Integer::sum);
+  }
+
+  /**
+   * Settles a reservation: releases its token, if {@code release} and there's one, then removes it. Safe to call
+   * from several paths (an execution's end, a shutdown's drain): only the first release runs, and removes it.
+   */
+  void settle(Reservations.Reservation reservation, boolean release) {
+    OwnershipToken token = release ? reservations.startRelease(reservation) : null;
+    if (token != null) {
+      release(token).onComplete(done -> reservations.remove(reservation));
+    } else if (!reservations.isReleasing(reservation)) {
+      reservations.remove(reservation);
+    }
+  }
+
+  /**
+   * Releases exactly {@code token}: one transaction fencing it and unlocking the resource. If the token no longer
+   * matches (the Flow was released, acquired again or finished since), there's nothing to release: a no-op. Retried,
+   * with the same token, on conflicts and unknown outcomes; after {@code releaseAttempts}, it's given up, and left
+   * to the sweep. Never fails.
+   */
+  Future<Void> release(OwnershipToken token) {
+    io.vertx.core.Promise<Void> done = io.vertx.core.Promise.promise();
+    releaseAttempt(token, 1, done);
+    return done.future();
+  }
+
+  private void releaseAttempt(OwnershipToken token, int attempt, io.vertx.core.Promise<Void> done) {
+    Transactions.run(
+            pool,
+            tx ->
+                flocker
+                    .fence(tx, token.flowKey(), token.lockId(), token.generation())
+                    .compose(ignored -> flocker.unlockResource(tx, token.flowKey(), token.lockId()))
+                    .<Void>mapEmpty())
+        .onComplete(
+            outcome -> {
+              Throwable error = outcome.cause();
+              if (outcome.succeeded() || isNothingToRelease(error)) {
+                done.complete();
+              } else if (attempt < releaseAttempts && retryLater(() -> releaseAttempt(token, attempt + 1, done),
+                  backoffMillis(attempt))) {
+                return;
+              } else {
+                LOGGER.log(Level.WARNING, "Releasing " + token + " failed; left to the sweep", error);
+                done.complete();
+              }
+            });
+  }
+
+  /** Schedules {@code task}; false if it can't be, the timer being shut down. */
+  private boolean retryLater(Runnable task, long delayMillis) {
+    try {
+      ScheduledFuture<?> unused = timer.schedule(task, delayMillis, MILLIS);
+      return true;
+    } catch (RejectedExecutionException e) {
+      return false;
+    }
+  }
+
+  private static boolean isNothingToRelease(@Nullable Throwable error) {
+    Throwable cause = error == null ? null : Transactions.unwrap(error);
+    return cause instanceof OwnershipLostException || cause instanceof NoSuchElementException;
+  }
+
+  private static long backoffMillis(int attempt) {
+    long max = Math.min(2_000L, 50L << Math.min(attempt - 1, 10));
+    return ThreadLocalRandom.current().nextLong(max / 2, max + 1);
+  }
+
+  // ---------------- Internal: pick-up ----------------
+
+  /**
+   * One round of pick-up: due candidates nobody owns, read a page at a time, each acquired in a transaction of its
+   * own, until this process's capacity is filled or there are no more candidates. Candidates it skips (deferred
+   * after a failed resume, run by an execution here, reserved) don't count, so they never starve the ones after
+   * them.
+   */
+  void pickUp() {
+    Node current = currentNode();
+    int capacity = maxRunning - reservations.size();
+    if (current == null || capacity <= 0 || reservations.isClosed() || flowTypeNames.isEmpty()) {
+      return;
+    }
+    if (!pickingUp.compareAndSet(false, true)) {
+      return;
+    }
+    List<Future<Void>> acquisitions = new ArrayList<>();
+    pickUpPage(current, capacity, null, 0, acquisitions)
+        .compose(ignored -> Future.join(new ArrayList<>(acquisitions)))
+        .onComplete(
+            done -> {
+              pickingUp.set(false);
+              if (done.failed()) {
+                LOGGER.log(Level.WARNING, "Picking up Flows failed", done.cause());
+              }
+            });
+  }
+
+  /**
+   * Reads the page of candidates after ({@code afterDue}, {@code afterKey}), or the first if {@code afterDue} is
+   * null, reserves and starts acquiring up to {@code capacity} of them, and goes on to the next page while there's
+   * capacity left and the page was full.
+   */
+  private Future<Void> pickUpPage(
+      Node current,
+      int capacity,
+      @Nullable LocalDateTime afterDue,
+      long afterKey,
+      List<Future<Void>> acquisitions) {
+    Tuple args = Tuple.tuple();
+    for (String name : flowTypeNames) {
+      args.addString(name);
+    }
+    if (afterDue != null) {
+      args.addLocalDateTime(afterDue).addLocalDateTime(afterDue).addLong(afterKey);
+    }
+    args.addInteger(pickUpPageSize);
+    return pool.preparedQuery(afterDue == null ? pickUpFirstSql : pickUpNextSql)
+        .execute(args)
+        .compose(
+            rows -> {
+              int left = capacity;
+              LocalDateTime lastDue = null;
+              long lastKey = 0;
+              Instant now = Instant.now();
+              for (Row row : rows) {
+                lastDue = row.getLocalDateTime("due");
+                lastKey = row.getLong("flow_key");
+                if (left > 0 && eligible(row.getString("flow_id"), now)) {
+                  Reservations.Reservation reservation = reservations.tryReserve(row.getString("flow_id"));
+                  if (reservation != null) {
+                    acquisitions.add(acquire(current, reservation, lastKey));
+                    left--;
+                  }
+                }
+              }
+              boolean more = rows.size() == pickUpPageSize && left > 0 && lastDue != null;
+              return more
+                  ? pickUpPage(current, left, lastDue, lastKey, acquisitions)
+                  : Future.<Void>succeededFuture();
+            });
+  }
+
+  /** Whether pick-up may try {@code flowId} now: not deferred after a failed resume, nor run by an execution here. */
+  private boolean eligible(String flowId, Instant now) {
+    Instant until = unresumableUntil.get(flowId);
+    if (until != null) {
+      if (now.isBefore(until)) {
+        return false;
+      }
+      unresumableUntil.remove(flowId, until);
+    }
+    return !liveExecutions.containsKey(flowId);
+  }
+
+  /**
+   * Acquires a reserved Flow, and resumes it. One transaction: Ephemra's fence of this node, F-Locker's lock of the
+   * Flow's resource, and the Flow's row, read {@code FOR UPDATE}, still RUNNING. Never fails: a Flow that can't be
+   * acquired is left to others, or the next round.
+   */
+  private Future<Void> acquire(Node current, Reservations.Reservation reservation, long flowKey) {
+    AtomicReference<OwnershipToken> tentative = new AtomicReference<>();
+    return Transactions.run(
+            pool,
+            tx ->
+                Future.fromCompletionStage(ephemraStore.fence(tx, current.nodeId()))
+                    .compose(
+                        exists ->
+                            exists
+                                ? flocker.lockResource(tx, flowKey, current.lockId())
+                                : Future.failedFuture(
+                                    new IllegalStateException("Node " + current.nodeId() + " is gone")))
+                    .compose(locked -> ClusterStoreHook.tokenOf(locked, flowKey, current.lockId()))
+                    .compose(
+                        token -> {
+                          tentative.set(token);
+                          return store.getForUpdate(tx, flowKey);
+                        })
+                    .compose(
+                        stored ->
+                            stored.isPresent()
+                                    && stored.get().status() == FlowStatus.RUNNING
+                                    && stored.get().flowId().equals(reservation.flowId)
+                                ? Future.succeededFuture(stored.get())
+                                : Future.failedFuture(
+                                    new IllegalStateException("Flow " + reservation.flowId + " isn't RUNNING"))))
+        .transform(
+            acquired -> {
+              OwnershipToken token = tentative.get();
+              if (acquired.succeeded() && token != null) {
+                resume(reservation, token, acquired.result());
+              } else if (acquired.cause() instanceof CommitOutcomeUnknownException && token != null) {
+                // Maybe acquired: release exactly the tentative token, then the reservation
+                reservations.uncertain(reservation, token);
+                settle(reservation, true);
+              } else {
+                reservations.remove(reservation);
+              }
+              return Future.succeededFuture();
+            });
+  }
+
+  private void resume(Reservations.Reservation reservation, OwnershipToken token, StoredFlow stored) {
+    if (!reservations.publish(reservation, token)) {
+      // Shutting down: no work starts from it
+      settle(reservation, true);
+      return;
+    }
+    ClusterExecutionContext execution = new ClusterExecutionContext(this, reservation);
+    try {
+      // Its end releases the Flow, or not if it finishes it
+      persistence.resume(stored, execution);
+    } catch (FlowResumeException e) {
+      // Ended by the refusal, so released
+      if (isAlreadyRunning(e)) {
+        // Temporary, not the Flow's fault: an execution of this process still runs it, without its ownership
+        // (gone, so its next write fails, and it ends). Not deferred: pick-up skips the Flow until it ends.
+        LOGGER.log(Level.INFO, "Flow " + stored.flowId() + " is still run here by an earlier execution; released");
+        return;
+      }
+      // It can't be rebuilt here: not picked up again by this process for a while, nor retried in a loop
+      unresumableUntil.put(stored.flowId(), Instant.now().plus(unresumableBackoff));
+      try {
+        onUnresumable.accept(stored, e);
+      } catch (RuntimeException reportFailed) {
+        LOGGER.log(Level.WARNING, "onUnresumable threw; ignored", reportFailed);
+      }
+    } catch (RuntimeException e) {
+      LOGGER.log(Level.WARNING, "Resuming Flow " + stored.flowId() + " failed", e);
+      settle(reservation, true);
+    }
+  }
+
+  /** Whether the engine refused the resume because a Flow with its FlowId is running: a typed refusal. */
+  static boolean isAlreadyRunning(Throwable error) {
+    Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (Throwable cause = error; cause != null && seen.add(cause); cause = cause.getCause()) {
+      if (cause instanceof FlowAlreadyRunningException) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // ---------------- Internal: sweep ----------------
+
+  /**
+   * Releases Flows this process's lock holds that no reservation covers: releases given up, bookkeeping lost. The
+   * rows are read first, the registry checked after: any acquisition that could have produced a row read took its
+   * reservation before the row existed.
+   */
+  void sweep() {
+    Node current = currentNode();
+    if (current == null || reservations.isClosed() || !sweeping.compareAndSet(false, true)) {
+      return;
+    }
+    pool.preparedQuery(sweepSql)
+        .execute(Tuple.of(current.lockId()))
+        .compose(
+            rows -> {
+              List<Future<Void>> releases = new ArrayList<>();
+              for (Row row : rows) {
+                Reservations.Reservation reservation = reservations.tryReserve(row.getString("flow_id"));
+                if (reservation == null) {
+                  continue;
+                }
+                OwnershipToken orphan =
+                    new OwnershipToken(
+                        row.getLong("resource_id"), current.lockId(), row.getLong("ownership_generation"));
+                LOGGER.log(Level.INFO, "Sweep: releasing " + reservation.flowId + ", held without an execution");
+                releases.add(release(orphan).onComplete(done -> reservations.remove(reservation)));
+              }
+              return Future.join(releases);
+            })
+        .onComplete(
+            done -> {
+              sweeping.set(false);
+              if (done.failed()) {
+                LOGGER.log(Level.WARNING, "Sweep failed", done.cause());
+              }
+            });
+  }
+
+  // ---------------- Shutdown ----------------
+
+  /**
+   * Shuts down, in the order of "Shutdown" in flower-persistence-mysql's docs/design.md:
+   *
+   * <ol>
+   *   <li>closes the reservations: no more pick-ups or starts, and an acquisition committing from now on is
+   *       released rather than started;
+   *   <li>stops the Flows' scheduler, and waits for it to terminate: no execution starts a write after that;
+   *   <li>drains the reservations, with the database still needed: waits for acquisitions in flight to settle, and
+   *       releases the Flows of executions that haven't ended, up to the drain timeout;
+   *   <li>closes this process's Ephemra node, and waits for it: its loss hook releases whatever is left;
+   *   <li>stops Ephemra's engine.
+   * </ol>
+   *
+   * <p>Close the pool only once a returned future completes successfully. One fails with {@link
+   * IncompleteShutdownException} if the node didn't close within twice the drain timeout: it may still be closing,
+   * with its loss hook needing the database. Call {@code shutdown()} again to wait for it anew: once the close
+   * completes, Ephemra's engine is stopped, and every call returns a future completing successfully. If the close
+   * failed, every call fails. Safe to call any number of times, from any thread, also before {@link #start()}:
+   * then the executor can't be started any more.
+   */
+  public CompletableFuture<Void> shutdown() {
+    boolean first;
+    synchronized (lifecycle) {
+      first = !shuttingDown;
+      shuttingDown = true;
+    }
+    if (first) {
+      // Outside the lock, worker first: failing ready runs the application's callbacks, which may call shutdown()
+      // and wait for it
+      Thread thread = new Thread(this::runShutdown, "flower-cluster-shutdown");
+      thread.setDaemon(true);
+      thread.start();
+      // A start() still waiting for the node never gets it now
+      ready.completeExceptionally(new IllegalStateException("The executor was shut down before it was ready"));
+    }
+    // Each call waits for the node's close anew: a later call sees a close that completed after an earlier timeout
+    return closing.thenCompose(ignored -> withCloseTimeout(terminated));
+  }
+
+  /** {@code terminated}, failing with {@link IncompleteShutdownException} if it isn't done within the close timeout. */
+  private CompletableFuture<Void> withCloseTimeout(CompletableFuture<Void> terminated) {
+    Duration closeTimeout = drainTimeout.multipliedBy(2);
+    CompletableFuture<Void> result = new CompletableFuture<>();
+    CompletableFuture<Void> unused =
+        terminated
+          .copy()
+          .orTimeout(closeTimeout.toMillis(), MILLIS)
+          .whenComplete(
+              (done, error) -> {
+                if (error == null) {
+                  result.complete(null);
+                  return;
+                }
+                Throwable cause = Transactions.unwrap(error);
+                result.completeExceptionally(
+                    cause instanceof TimeoutException
+                        ? new IncompleteShutdownException(
+                            "This executor's Ephemra node didn't close within " + closeTimeout + ": keep the pool"
+                                + " open, as its loss hook may still be releasing Flows; call shutdown() again to"
+                                + " wait for it",
+                            cause)
+                        : cause);
+              });
+    return result;
+  }
+
+  private void runShutdown() {
+    try {
+      drain();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      LOGGER.log(Level.WARNING, "Shutdown interrupted while draining; closing the node", e);
+    } catch (RuntimeException e) {
+      LOGGER.log(Level.WARNING, "Draining failed; closing the node", e);
+    }
+    timer.shutdownNow();
+    EphemeralNode ephemeral;
+    synchronized (lifecycle) {
+      ephemeral = ephemeralNode;
+    }
+    CompletableFuture<Void> closed;
+    try {
+      closed = ephemeral == null ? CompletableFuture.completedFuture(null) : ephemeral.close();
+    } catch (RuntimeException e) {
+      closed = CompletableFuture.failedFuture(e);
+    }
+    // Off Ephemra's threads, as it stops Ephemra's engine
+    CompletableFuture<Void> unused =
+        closed.whenCompleteAsync(
+          (done, error) -> {
+            // Only once the node closed, however long it took: its wrap-up and loss hook run on Ephemra's engine
+            ephemraEngine.shutdownScheduler();
+            if (error == null) {
+              terminated.complete(null);
+            } else {
+              terminated.completeExceptionally(
+                  new IncompleteShutdownException(
+                      "Closing this executor's Ephemra node failed: its Flows are released once voters delete it",
+                      Transactions.unwrap(error)));
+            }
+          });
+    closing.complete(null);
+  }
+
+  /**
+   * Closes the reservations, stops the Flows' scheduler, and settles the reservations, each step bounded by the
+   * drain timeout.
+   */
+  private void drain() throws InterruptedException {
+    reservations.close();
+    flowScheduler.shutdownNow();
+    if (!flowScheduler.awaitTermination(drainTimeout.toMillis(), TimeUnit.MILLISECONDS)) {
+      LOGGER.log(Level.WARNING, "The Flows' scheduler didn't terminate within " + drainTimeout);
+    }
+    long deadline = System.nanoTime() + drainTimeout.toNanos();
+    while (true) {
+      for (Reservations.Reservation reservation : reservations.snapshot()) {
+        // LIVE ones are executions that won't run again; UNCERTAIN ones are released by their recovery too, and
+        // only once. PENDING ones settle on their own, as their acquisitions complete.
+        if (reservations.state(reservation) != Reservations.State.PENDING) {
+          settle(reservation, true);
+        } else if (reservations.token(reservation) != null) {
+          // Committed while closing, published for release
+          settle(reservation, true);
+        }
+      }
+      long left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+      if (left <= 0 || reservations.awaitEmpty(Math.min(left, 100))) {
+        break;
+      }
+    }
+    if (reservations.size() > 0) {
+      LOGGER.log(
+          Level.WARNING,
+          reservations.size() + " reservations not settled within " + drainTimeout + ": left to the node's release");
+    }
+  }
+
+  // ---------------- Builder ----------------
+
+  /** Builds a {@link ClusterExecutor}. */
+  public static final class Builder {
+    private final Pool pool;
+    private final String executorId;
+    private ClusterTables tables = ClusterTables.DEFAULT;
+    private List<Class<?>> flowTypes = List.of();
+    private EphemraConfig ephemraConfig = EphemraConfig.DEFAULTS;
+    private boolean voting = true;
+    private int threads = TaskCheckingExecutor.DEFAULT_CORE_POOL_SIZE;
+    private Duration pollInterval = Duration.ofSeconds(1);
+    private Duration sweepInterval = Duration.ofMinutes(1);
+    private Duration drainTimeout = Duration.ofSeconds(30);
+    private Duration unresumableBackoff = Duration.ofMinutes(5);
+    private int maxRunning = 1_000;
+    private int releaseAttempts = 10;
+    private int pickUpPageSize = 100;
+    private Set<Checkpoint> checkpoints = FlowerPersistence.DEFAULT_CHECKPOINTS;
+    private Clock clock = Clock.systemUTC();
+    private RetryPolicy retry = RetryPolicy.DEFAULT;
+    private BiConsumer<StoredFlow, FlowResumeException> onUnresumable =
+        (stored, error) ->
+            LOGGER.log(Level.WARNING, "Flow " + stored.flowId() + " can't be resumed here; released", error);
+
+    private Builder(Pool pool, String executorId) {
+      this.pool = Objects.requireNonNull(pool, "pool");
+      this.executorId = Objects.requireNonNull(executorId, "executorId");
+    }
+
+    public Builder tables(ClusterTables value) {
+      tables = Objects.requireNonNull(value);
+      return this;
+    }
+
+    /**
+     * The FlowTypes this executor runs: registered on its engine, started with {@link ClusterExecutor#start(Object)},
+     * and picked up. Each must be {@code @Persistent}: {@link #build()} refuses one that isn't.
+     */
+    public Builder flowTypes(Class<?>... value) {
+      flowTypes = List.of(value);
+      return this;
+    }
+
+    /**
+     * Ephemra's timings. Its {@code deleteHookVersion} is set to {@link #DELETE_HOOK_VERSION}, and its wrap-up
+     * policy to {@code KEEP_WAITING}, which shutdown relies on.
+     */
+    public Builder ephemraConfig(EphemraConfig value) {
+      ephemraConfig = Objects.requireNonNull(value);
+      return this;
+    }
+
+    /** Whether this executor's node votes on expiring other executors' nodes. Defaults to true. */
+    public Builder voting(boolean value) {
+      voting = value;
+      return this;
+    }
+
+    /** The Flows' scheduler threads. */
+    public Builder threads(int value) {
+      threads = requirePositive(value, "threads");
+      return this;
+    }
+
+    /** How often to look for Flows to pick up. Defaults to 1 second. */
+    public Builder pollInterval(Duration value) {
+      pollInterval = requirePositive(value, "pollInterval");
+      return this;
+    }
+
+    /** How often to sweep Flows held without an execution. Defaults to 1 minute. */
+    public Builder sweepInterval(Duration value) {
+      sweepInterval = requirePositive(value, "sweepInterval");
+      return this;
+    }
+
+    /** How long shutdown waits for the scheduler, and then for reservations to settle. Defaults to 30 seconds. */
+    public Builder drainTimeout(Duration value) {
+      drainTimeout = requirePositive(value, "drainTimeout");
+      return this;
+    }
+
+    /** How long a Flow that couldn't be resumed here isn't picked up again by this process. Defaults to 5 min. */
+    public Builder unresumableBackoff(Duration value) {
+      unresumableBackoff = requirePositive(value, "unresumableBackoff");
+      return this;
+    }
+
+    /** The most Flows this process holds at once: pick-up stops at it; starts don't. Defaults to 1000. */
+    public Builder maxRunning(int value) {
+      maxRunning = requirePositive(value, "maxRunning");
+      return this;
+    }
+
+    /** How many candidates pick-up reads per query; it reads more pages while it has capacity. Defaults to 100. */
+    public Builder pickUpPageSize(int value) {
+      pickUpPageSize = requirePositive(value, "pickUpPageSize");
+      return this;
+    }
+
+    /** Attempts at releasing a Flow before leaving it to the sweep. Defaults to 10. */
+    public Builder releaseAttempts(int value) {
+      releaseAttempts = requirePositive(value, "releaseAttempts");
+      return this;
+    }
+
+    /** The checkpoints saved; see {@link FlowerPersistence#install}. */
+    public Builder checkpoints(Set<Checkpoint> value) {
+      checkpoints = Set.copyOf(value);
+      return this;
+    }
+
+    /** The clock Transition due times are computed with. */
+    public Builder clock(Clock value) {
+      clock = Objects.requireNonNull(value);
+      return this;
+    }
+
+    /** How the store retries conflicting writes. */
+    public Builder retry(RetryPolicy value) {
+      retry = Objects.requireNonNull(value);
+      return this;
+    }
+
+    /** Told of each Flow picked up that couldn't be resumed here. Must not block. Defaults to logging. */
+    public Builder onUnresumable(BiConsumer<StoredFlow, FlowResumeException> value) {
+      onUnresumable = Objects.requireNonNull(value);
+      return this;
+    }
+
+    /**
+     * The executor, not started yet.
+     *
+     * @throws IllegalArgumentException if {@code executorId} isn't a valid Ephemra entity id, or a FlowType isn't
+     *     {@code @Persistent}
+     */
+    public ClusterExecutor build() {
+      return new ClusterExecutor(this);
+    }
+
+    private static int requirePositive(int value, String name) {
+      if (value <= 0) {
+        throw new IllegalArgumentException(name + " must be positive: " + value);
+      }
+      return value;
+    }
+
+    private static Duration requirePositive(Duration value, String name) {
+      if (value.isNegative() || value.isZero()) {
+        throw new IllegalArgumentException(name + " must be positive: " + value);
+      }
+      return value;
+    }
+  }
+}
