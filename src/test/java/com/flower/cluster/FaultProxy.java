@@ -14,6 +14,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 
@@ -36,6 +37,9 @@ import javax.annotation.Nullable;
  * <p>It can also {@link #hold} a statement: the first one containing a marker, on any connection, is held before
  * it's forwarded, until the test releases it. E.g. to keep a recovery's release from reaching the database while
  * the test checks what happens meanwhile. Or {@link #holdCommit} a transaction's COMMIT, picked like a fault's.
+ *
+ * <p>And it can take the database {@link #down}: every connection is cut, and new ones are closed as soon as
+ * they're accepted, until it's back {@link #up}.
  *
  * <p>It reads the MySQL protocol's packets without TLS or compression, Vert.x's defaults: commands are the packets
  * with sequence number 0. Each arming applies once. Everything else passes through unchanged.
@@ -101,6 +105,8 @@ final class FaultProxy implements AutoCloseable {
   private final AtomicReference<Hold> holding = new AtomicReference<>();
   private final Set<Hold> holds = ConcurrentHashMap.newKeySet();
   private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
+  private volatile boolean down;
+  private final AtomicInteger refused = new AtomicInteger();
 
   FaultProxy(String targetHost, int targetPort) throws IOException {
     this.targetHost = targetHost;
@@ -244,6 +250,24 @@ final class FaultProxy implements AutoCloseable {
     }
   }
 
+  /** The database becomes unreachable: every connection is cut, and new ones are refused, until {@link #up}. */
+  void down() {
+    down = true;
+    for (Socket socket : sockets) {
+      closeQuietly(socket);
+    }
+  }
+
+  /** The database is reachable again: new connections pass, as before {@link #down}. */
+  void up() {
+    down = false;
+  }
+
+  /** How many connections were refused while {@link #down}. */
+  int refused() {
+    return refused.get();
+  }
+
   @Override
   public void close() throws IOException {
     releaseHolds();
@@ -257,11 +281,25 @@ final class FaultProxy implements AutoCloseable {
     while (!listener.isClosed()) {
       try {
         Socket client = listener.accept();
+        if (down) {
+          refused.incrementAndGet();
+          closeQuietly(client);
+          continue;
+        }
         Socket server = new Socket(targetHost, targetPort);
         client.setTcpNoDelay(true);
         server.setTcpNoDelay(true);
         sockets.add(client);
         sockets.add(server);
+        // Again: down() may have closed the registered sockets before these two were
+        if (down) {
+          refused.incrementAndGet();
+          sockets.remove(client);
+          sockets.remove(server);
+          closeQuietly(client);
+          closeQuietly(server);
+          continue;
+        }
         new Link(client, server).start();
       } catch (IOException e) {
         // Closed, or the server refused: the client sees its connection fail

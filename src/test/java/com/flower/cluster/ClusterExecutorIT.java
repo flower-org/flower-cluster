@@ -2,8 +2,8 @@ package com.flower.cluster;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -926,6 +926,65 @@ public class ClusterExecutorIT {
     assertEquals(1, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", node.lockId()));
   }
 
+  // ---------------- Database unavailable during shutdown ----------------
+
+  /**
+   * An executor shut down while its database is unreachable, owning a Flow that waits out its delay: its drain
+   * can't release the Flow, nor its node's loss hook, which is best effort, so the shutdown completes with the Flow
+   * still held. With the quorum of two recommended in production, one voter can't delete its node: the Flow stays
+   * held. Once a second voter joins, they delete the node: their delete hook releases its Flow and deletes its
+   * executor row and lock, and one of them resumes the Flow from its checkpoint.
+   */
+  @Test
+  void anExecutorShutDownWithoutItsDatabaseIsCleanedUpByTheVoters() throws Exception {
+    EphemraConfig quorumOfTwo = FAST.toBuilder().minQuorum(2).build();
+    ClusterExecutor second = started("it-b", builder -> builder.ephemraConfig(quorumOfTwo));
+    withProxiedExecutor(
+        proxy -> {},
+        // A short drain: its release can't succeed anyway
+        builder -> builder.ephemraConfig(quorumOfTwo).drainTimeout(Duration.ofSeconds(2)),
+        (executor, proxy) -> {
+          ClusterExecutor.Node node = Objects.requireNonNull(executor.currentNode());
+          String flowId = executor.start(new ClusterItFlow(1_000)).getFlowId().toString();
+          awaitTrue(() -> delayed(executor, flowId), "saved with a due time");
+          long flowKey = flowKey(flowId);
+          assertEquals(
+              node.lockId(),
+              count("SELECT lock_id FROM {flocker_resource} WHERE resource_id = ?", flowKey),
+              "owned by the executor about to lose its database");
+
+          proxy.down();
+          executor.shutdown().get(60, TimeUnit.SECONDS);
+          assertTrue(proxy.refused() > 0, "the executor tried to reach its database");
+          // Nothing of it cleaned up: one voter isn't a quorum
+          assertEquals(FlowStatus.RUNNING, status(second, flowId));
+          assertEquals(
+              1,
+              count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id = ?",
+                  flowKey, node.lockId()),
+              "still held by the shut down executor's lock");
+          assertEquals(1, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", node.nodeId()));
+          assertEquals(1, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", node.lockId()));
+          assertEquals(1, ClusterItFlow.A_RUNS.get(), "step a");
+          assertEquals(0, ClusterItFlow.B_RUNS.get(), "step b");
+
+          ClusterExecutor third = started("it-c", builder -> builder.ephemraConfig(quorumOfTwo));
+          // Voted out: the node's row, and in the delete hook's transaction its executor row and lock
+          awaitTrue(
+              () -> count("SELECT COUNT(*) FROM {ephemeral_node} WHERE ephemeral_node_id = ?", node.nodeId()) == 0,
+              "the node deleted by the voters");
+          assertEquals(0, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", node.nodeId()));
+          assertEquals(0, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", node.lockId()));
+
+          awaitTrue(() -> status(second, flowId) == FlowStatus.FINISHED, "finished by a voter");
+          assertEquals("ab", finalState(Objects.requireNonNull(stored(second, flowId))).trail);
+          assertEquals(1, ClusterItFlow.A_RUNS.get(), "step a");
+          assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b");
+          assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+          awaitTrue(() -> second.reservedFlows() == 0 && third.reservedFlows() == 0, "reservations settled");
+        });
+  }
+
   /** Finished with each step run once, nothing left held. */
   private static void assertFinishedOnce(ClusterExecutor executor, String flowId) throws Exception {
     assertEquals("ab", finalState(Objects.requireNonNull(stored(executor, flowId))).trail);
@@ -1115,8 +1174,9 @@ public class ClusterExecutorIT {
           executor.start().get(30, TimeUnit.SECONDS);
           test.run(executor, proxy);
         } finally {
-          // Before its pool closes, and with nothing held, as a failed test may have left it
+          // Before its pool closes, with nothing held and the database up, as a failed test may have left it
           proxy.releaseHolds();
+          proxy.up();
           executor.shutdown().get(60, TimeUnit.SECONDS);
         }
       } finally {

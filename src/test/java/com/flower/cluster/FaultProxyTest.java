@@ -144,6 +144,38 @@ public class FaultProxyTest {
     }
   }
 
+  /** Down, it cuts every connection and refuses new ones; up again, new ones pass. */
+  @Test
+  void aDownDatabaseCutsAndRefusesConnections() throws Exception {
+    try (Client open = new Client(proxy.port())) {
+      open.query("SELECT 1");
+      proxy.down();
+      assertThrows(
+          IOException.class,
+          () -> {
+            open.send(3, "SELECT 2");
+            open.reply();
+          });
+    }
+    try (Client refused = new Client(proxy.port())) {
+      assertThrows(
+          IOException.class,
+          () -> {
+            refused.send(3, "SELECT 3");
+            refused.reply();
+          });
+    }
+    assertEquals(1, proxy.refused());
+    assertFalse(server.commands.contains("Q:SELECT 2"));
+    assertFalse(server.commands.contains("Q:SELECT 3"));
+
+    proxy.up();
+    try (Client client = new Client(proxy.port())) {
+      client.query("SELECT 4");
+    }
+    assertTrue(server.commands.contains("Q:SELECT 4"));
+  }
+
   /** The hold set by a fault is in place once the connection is cut: the retry it waits for is held. */
   @Test
   void aFaultHoldsTheRetryOfItsTransaction() throws Exception {
