@@ -23,6 +23,7 @@ import com.flower.ephemra.EphemraConfig;
 import com.flower.persistence.Checkpoint;
 import com.flower.persistence.FlowSave;
 import com.flower.persistence.FlowStatus;
+import com.flower.persistence.FlowerPersistence;
 import com.flower.persistence.PersistentStateMapping;
 import com.flower.persistence.StoredFlow;
 import com.flower.persistence.anno.Persist;
@@ -54,6 +55,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -518,6 +520,92 @@ public class ClusterExecutorIT {
         });
   }
 
+  // ---------------- Unknown outcomes of saves ----------------
+
+  /** A save's transaction: the store's UPDATE of the Flow's row. */
+  private static final String SAVE = "UPDATE " + ClusterTables.quote(TABLES.flows().flow()) + " SET";
+
+  /** The default checkpoints: after each Step iteration, so a save follows each Step. */
+  private static final Set<Checkpoint> AFTER_ITERATIONS = FlowerPersistence.DEFAULT_CHECKPOINTS;
+
+  /**
+   * Before each Step, and no save after one: the save following the last Step is the final one, FINISHED, and the
+   * last checkpoint before it is before that Step.
+   */
+  private static final Set<Checkpoint> BEFORE_STEPS =
+      Set.of(Checkpoint.BEFORE_FLOW, Checkpoint.BEFORE_STEP, Checkpoint.AFTER_FLOW, Checkpoint.FLOW_EXCEPTION);
+
+  /** The checkpoint after step b committed, its reply lost: resumed from it, so only c remains to run. */
+  @Test
+  void aCheckpointWhoseCommitReplyIsLostIsResumedFromIt() throws Exception {
+    saveWithUnknownOutcome(AFTER_ITERATIONS, "b", FaultProxy.Fault.LOSE_COMMIT_REPLY, 1, 1, 1);
+  }
+
+  /** The checkpoint after step b rolled back: resumed from the one after a, so b runs again, on a's state. */
+  @Test
+  void aCheckpointWhoseCommitIsDroppedIsResumedFromThePreviousOne() throws Exception {
+    saveWithUnknownOutcome(AFTER_ITERATIONS, "b", FaultProxy.Fault.DROP_COMMIT, 1, 2, 1);
+  }
+
+  /** The final save committed, its reply lost: the Flow is FINISHED, its resource deleted; nothing resumes it. */
+  @Test
+  void aFinishWhoseCommitReplyIsLostStaysFinished() throws Exception {
+    saveWithUnknownOutcome(BEFORE_STEPS, "c", FaultProxy.Fault.LOSE_COMMIT_REPLY, 1, 1, 1);
+  }
+
+  /** The final save rolled back: resumed from the checkpoint before c, so c runs again, and the Flow finishes. */
+  @Test
+  void aFinishWhoseCommitIsDroppedIsResumedAndFinished() throws Exception {
+    saveWithUnknownOutcome(BEFORE_STEPS, "c", FaultProxy.Fault.DROP_COMMIT, 1, 1, 2);
+  }
+
+  /**
+   * Starts a {@link ClusterItThreeStepFlow} saving at {@code checkpoints}, and cuts the commit of the save following
+   * {@code step}: the step arms the proxy just before it returns, so no other save can be the one cut. The
+   * execution fails with the unknown outcome, without recording a failure; recovery releases its Flow, unless
+   * finished, and the executor resumes it from the checkpoint that actually committed. Each step must have run as
+   * often as given, and the state must be a, b and c's, once each.
+   */
+  private void saveWithUnknownOutcome(
+      Set<Checkpoint> checkpoints, String step, FaultProxy.Fault fault, int aRuns, int bRuns, int cRuns)
+      throws Exception {
+    withProxiedExecutor(
+        proxy -> {},
+        builder -> builder.flowTypes(ClusterItThreeStepFlow.class).checkpoints(checkpoints),
+        (executor, proxy) -> {
+          ClusterItThreeStepFlow.reset();
+          AtomicReference<CompletableFuture<Void>> applied = new AtomicReference<>();
+          ClusterItThreeStepFlow.BEFORE_RETURNING.put(step, () -> applied.set(proxy.arm(fault, SAVE)));
+          FlowFuture<ClusterItThreeStepFlow> running = executor.start(new ClusterItThreeStepFlow());
+          String flowId = running.getFlowId().toString();
+
+          ExecutionException e =
+              assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
+          assertTrue(hasCause(e, CommitOutcomeUnknownException.class), causes(e));
+          Objects.requireNonNull(applied.get(), "the proxy wasn't armed").get(30, TimeUnit.SECONDS);
+
+          awaitTrue(() -> status(executor, flowId) == FlowStatus.FINISHED, "finished");
+          // Nothing more: no further pick-up resumes it
+          long rounds = executor.pickUpRounds();
+          awaitTrue(() -> executor.pickUpRounds() >= rounds + 5, "pick-up rounds after it finished");
+          StoredFlow finished = Objects.requireNonNull(stored(executor, flowId));
+          assertEquals(FlowStatus.FINISHED, finished.status(), "never FAILED");
+          assertEquals("abc", threeStepState(finished).trail);
+          assertEquals(aRuns, ClusterItThreeStepFlow.A_RUNS.get(), "step a");
+          assertEquals(bRuns, ClusterItThreeStepFlow.B_RUNS.get(), "step b");
+          assertEquals(cRuns, ClusterItThreeStepFlow.C_RUNS.get(), "step c");
+          assertSettled(executor, flowId);
+        });
+  }
+
+  private static ClusterItThreeStepFlow threeStepState(StoredFlow stored) {
+    PersistentStateMapping mapping = Objects.requireNonNull(PersistentStateMapping.of(ClusterItThreeStepFlow.class));
+    byte[] checkpoint = Objects.requireNonNull(stored.checkpoint(), "missing checkpoint for " + stored.flowId());
+    ClusterItThreeStepFlow state = new ClusterItThreeStepFlow();
+    mapping.restore(state, mapping.serializer().deserializeCheckpoint(checkpoint).flowState());
+    return state;
+  }
+
   // ---------------- Shutdown racing an acquisition ----------------
 
   /**
@@ -884,6 +972,56 @@ class ClusterItFlow {
   static Transition b(@InOut(throwIfNull = true) InOutPrm<String> trail, @Terminal Transition end) {
     B_RUNS.incrementAndGet();
     trail.setOutValue(trail.getInValue() + "b");
+    return end;
+  }
+}
+
+/**
+ * Three steps, a, b and c, without delays, each adding its letter to the state. A test can run an action inside a
+ * step, once, right before it returns: e.g. to arm a proxy for the save that follows it.
+ */
+@FlowType(name = "ClusterIT_ThreeStep", firstStep = "a")
+@Persistent
+class ClusterItThreeStepFlow {
+  static final AtomicInteger A_RUNS = new AtomicInteger();
+  static final AtomicInteger B_RUNS = new AtomicInteger();
+  static final AtomicInteger C_RUNS = new AtomicInteger();
+  /** By step name: run once, by the next run of that step. */
+  static final Map<String, Runnable> BEFORE_RETURNING = new ConcurrentHashMap<>();
+
+  @State @Persist String trail = "";
+
+  static void reset() {
+    A_RUNS.set(0);
+    B_RUNS.set(0);
+    C_RUNS.set(0);
+    BEFORE_RETURNING.clear();
+  }
+
+  private static void ran(String step, AtomicInteger runs, InOutPrm<String> trail) {
+    runs.incrementAndGet();
+    trail.setOutValue(trail.getInValue() + step);
+    Runnable action = BEFORE_RETURNING.remove(step);
+    if (action != null) {
+      action.run();
+    }
+  }
+
+  @SimpleStepFunction
+  static Transition a(@InOut(throwIfNull = true) InOutPrm<String> trail, @StepRef Transition b) {
+    ran("a", A_RUNS, trail);
+    return b;
+  }
+
+  @SimpleStepFunction
+  static Transition b(@InOut(throwIfNull = true) InOutPrm<String> trail, @StepRef Transition c) {
+    ran("b", B_RUNS, trail);
+    return c;
+  }
+
+  @SimpleStepFunction
+  static Transition c(@InOut(throwIfNull = true) InOutPrm<String> trail, @Terminal Transition end) {
+    ran("c", C_RUNS, trail);
     return end;
   }
 }
