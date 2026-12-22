@@ -118,6 +118,27 @@ public class FaultProxyTest {
     assertTrue(server.commands.contains("Q:UPDATE r SET fence = fence + 1"));
   }
 
+  /** A held COMMIT reaches the server once released, and commits as usual; other connections go on meanwhile. */
+  @Test
+  void aHeldCommitIsForwardedOnceReleased() throws Exception {
+    FaultProxy.Hold hold = proxy.holdCommit("marker");
+    try (Client held = new Client(proxy.port());
+        Client other = new Client(proxy.port())) {
+      held.query("BEGIN");
+      held.query("UPDATE t SET marker = 1");
+      held.send(3, "COMMIT");
+      hold.reached.get(5, TimeUnit.SECONDS);
+      other.query("BEGIN");
+      other.query("SELECT 1");
+      other.query("COMMIT");
+      assertEquals(1, server.commands.stream().filter("Q:COMMIT"::equals).count(), "only the other's");
+
+      hold.release();
+      assertEquals(0, held.reply()[0]);
+    }
+    assertEquals(2, server.commands.stream().filter("Q:COMMIT"::equals).count());
+  }
+
   /** A statement prepared before the transaction, executed in it: matched by its id. */
   @Test
   void aPreparedStatementIsMatchedWhenExecuted() throws Exception {

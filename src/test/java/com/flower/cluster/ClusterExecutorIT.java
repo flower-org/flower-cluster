@@ -1,6 +1,7 @@
 package com.flower.cluster;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -57,6 +58,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import javax.annotation.Nullable;
@@ -516,6 +518,121 @@ public class ClusterExecutorIT {
         });
   }
 
+  // ---------------- Shutdown racing an acquisition ----------------
+
+  /**
+   * Shutdown while a create's COMMIT is pending: its acquisition done, its reservation PENDING. Shutdown waits for
+   * it, with its node open. Once the commit goes through, the Flow doesn't start here: no step runs, and its token
+   * is released. Shutdown then completes, and another executor finishes the Flow from its first checkpoint.
+   */
+  @Test
+  void shutdownWaitsForAPendingCreateAndReleasesIt() throws Exception {
+    AtomicReference<String> createdFlowId = new AtomicReference<>();
+    withProxiedExecutor(
+        proxy -> {},
+        // The held commit keeps the node's row locked, from Ephemra's fence, and with it the node's heartbeats
+        builder ->
+            builder
+                .drainTimeout(Duration.ofSeconds(30))
+                .ephemraConfig(FAST.toBuilder().expiryThreshold(Duration.ofSeconds(10)).build()),
+        (executor, proxy) -> {
+          FaultProxy.Hold commit = proxy.holdCommit(CREATE);
+          ClusterExecutor.Node node = Objects.requireNonNull(executor.currentNode());
+          FlowFuture<ClusterItFlow> running = executor.start(new ClusterItFlow(1));
+          String flowId = running.getFlowId().toString();
+          createdFlowId.set(flowId);
+          commit.reached.get(30, TimeUnit.SECONDS);
+
+          CompletableFuture<Void> shutdown = executor.shutdown();
+          Thread.sleep(1_000);
+          assertFalse(shutdown.isDone(), "shutdown waits for the pending create");
+          assertEquals(1, executor.reservedFlows());
+          assertEquals(1, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", node.nodeId()));
+
+          commit.release();
+          shutdown.get(60, TimeUnit.SECONDS);
+          // Only now: until the create commits, other connections can't see its row
+          long flowKey = flowKey(flowId);
+          // Committed, then released before shutdown completed; the Flow never ran here
+          assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
+          StoredFlow stored = Objects.requireNonNull(stored(executor, flowId));
+          assertEquals(FlowStatus.RUNNING, stored.status());
+          assertEquals(1, stored.version());
+          assertEquals(
+              0,
+              count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id IS NOT NULL", flowKey),
+              "released");
+          // By settlement, releasing exactly its token, which fences it: not by the node's close, which doesn't
+          assertEquals(1, count("SELECT fence_count FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+          assertEquals(0, ClusterItFlow.A_RUNS.get(), "step a");
+          assertEquals(0, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", node.nodeId()));
+          assertEquals(0, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", node.lockId()));
+        });
+
+    String flowId = Objects.requireNonNull(createdFlowId.get());
+    ClusterExecutor other = started("it-b");
+    awaitTrue(() -> status(other, flowId) == FlowStatus.FINISHED, "finished by another executor");
+    assertEquals("ab", finalState(Objects.requireNonNull(stored(other, flowId))).trail);
+    assertEquals(1, ClusterItFlow.A_RUNS.get(), "step a");
+    assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b");
+    assertSettled(other, flowId);
+  }
+
+  /**
+   * Shutdown while recovery from a pick-up's unknown outcome is pending: its release held before its fence reaches
+   * the database. Shutdown waits for it, with its node open; once the release goes through, it completes, and
+   * everything this executor held is released. Another executor finishes the Flow.
+   */
+  @Test
+  void shutdownWaitsForRecoveryFromAnUnknownPickUp() throws Exception {
+    String flowId = releasedFlow();
+    long flowKey = flowKey(flowId);
+    AtomicReference<CompletableFuture<Void>> applied = new AtomicReference<>();
+    AtomicReference<FaultProxy.Hold> recovery = new AtomicReference<>();
+    withProxiedExecutor(
+        proxy -> {
+          applied.set(proxy.arm(FaultProxy.Fault.LOSE_COMMIT_REPLY, PICK_UP));
+          recovery.set(proxy.hold(FENCE));
+        },
+        builder -> builder.drainTimeout(Duration.ofSeconds(30)),
+        (executor, proxy) -> {
+          ClusterExecutor.Node node = Objects.requireNonNull(executor.currentNode());
+          Objects.requireNonNull(applied.get()).get(30, TimeUnit.SECONDS);
+          FaultProxy.Hold release = Objects.requireNonNull(recovery.get());
+          release.reached.get(30, TimeUnit.SECONDS);
+          long fences = count("SELECT fence_count FROM {flocker_resource} WHERE resource_id = ?", flowKey);
+
+          CompletableFuture<Void> shutdown = executor.shutdown();
+          Thread.sleep(1_000);
+          assertFalse(shutdown.isDone(), "shutdown waits for recovery");
+          assertEquals(1, executor.reservedFlows());
+          assertEquals(1, count("SELECT COUNT(*) FROM {ephemeral_node} WHERE ephemeral_node_id = ?", node.nodeId()));
+          assertEquals(1, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", node.nodeId()));
+          // Still held by the uncertain acquisition: the release hasn't reached the database
+          assertEquals(
+              node.lockId(), count("SELECT lock_id FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+
+          release.release();
+          shutdown.get(60, TimeUnit.SECONDS);
+          assertEquals(0, executor.reservedFlows());
+          assertEquals(
+              0,
+              count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id IS NOT NULL", flowKey),
+              "released");
+          // By recovery, releasing exactly the tentative token, which fences it: not by the node's close
+          assertEquals(fences + 1, count("SELECT fence_count FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+          assertEquals(0, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", node.nodeId()));
+          assertEquals(0, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", node.lockId()));
+          assertEquals(0, ClusterItFlow.B_RUNS.get(), "step b");
+        });
+
+    ClusterExecutor other = started("it-b");
+    awaitTrue(() -> status(other, flowId) == FlowStatus.FINISHED, "finished by another executor");
+    assertEquals("ab", finalState(Objects.requireNonNull(stored(other, flowId))).trail);
+    assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b");
+    assertSettled(other, flowId);
+  }
+
   /**
    * A test with an executor connected through a {@link FaultProxy}, armed before the executor starts, and holding
    * the first statement with a marker, if any.
@@ -531,24 +648,46 @@ public class ClusterExecutorIT {
 
   private void withProxy(FaultProxy.Fault fault, String marker, @Nullable String holdMarker, ProxiedTest test)
       throws Exception {
+    AtomicReference<CompletableFuture<Void>> applied = new AtomicReference<>();
+    AtomicReference<FaultProxy.Hold> hold = new AtomicReference<>();
+    withProxiedExecutor(
+        proxy -> {
+          applied.set(proxy.arm(fault, marker));
+          hold.set(holdMarker == null ? null : proxy.hold(holdMarker));
+        },
+        builder -> {},
+        (executor, proxy) -> test.run(executor, Objects.requireNonNull(applied.get()), hold.get()));
+  }
+
+  /** A test with an executor connected through a {@link FaultProxy}. */
+  private interface ProxiedExecutorTest {
+    void run(ClusterExecutor executor, FaultProxy proxy) throws Exception;
+  }
+
+  /**
+   * Runs {@code test} with an executor, {@code it-proxied}, connected through a {@link FaultProxy}: armed by {@code
+   * beforeStart} before the executor starts, configured by {@code configure}. Its sweep is off: only recovery may
+   * release what a lost commit acquired. Resets {@link ClusterItFlow}'s step counts.
+   */
+  private void withProxiedExecutor(
+      Consumer<FaultProxy> beforeStart, Consumer<ClusterExecutor.Builder> configure, ProxiedExecutorTest test)
+      throws Exception {
     MySQLConnectOptions direct = Objects.requireNonNull(options);
     try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
       MySQLConnectOptions proxied = new MySQLConnectOptions(direct).setHost("127.0.0.1").setPort(proxy.port());
       Pool proxiedPool =
           MySQLBuilder.pool().with(new PoolOptions().setMaxSize(8)).connectingTo(proxied).using(vertx).build();
       try {
-        CompletableFuture<Void> applied = proxy.arm(fault, marker);
-        FaultProxy.Hold hold = holdMarker == null ? null : proxy.hold(holdMarker);
+        beforeStart.accept(proxy);
         ClusterExecutor.Builder builder =
-            configured(proxiedPool, "it-proxied")
-                // Only recovery may release what the lost commit acquired
-                .sweepInterval(Duration.ofMinutes(10));
+            configured(proxiedPool, "it-proxied").sweepInterval(Duration.ofMinutes(10));
+        configure.accept(builder);
         ClusterExecutor executor = builder.build();
         try {
           ClusterItFlow.A_RUNS.set(0);
           ClusterItFlow.B_RUNS.set(0);
           executor.start().get(30, TimeUnit.SECONDS);
-          test.run(executor, applied, hold);
+          test.run(executor, proxy);
         } finally {
           // Before its pool closes, and with nothing held, as a failed test may have left it
           proxy.releaseHolds();

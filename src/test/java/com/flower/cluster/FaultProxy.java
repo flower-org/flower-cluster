@@ -35,7 +35,7 @@ import javax.annotation.Nullable;
  *
  * <p>It can also {@link #hold} a statement: the first one containing a marker, on any connection, is held before
  * it's forwarded, until the test releases it. E.g. to keep a recovery's release from reaching the database while
- * the test checks what happens meanwhile.
+ * the test checks what happens meanwhile. Or {@link #holdCommit} a transaction's COMMIT, picked like a fault's.
  *
  * <p>It reads the MySQL protocol's packets without TLS or compression, Vert.x's defaults: commands are the packets
  * with sequence number 0. Each arming applies once. Everything else passes through unchanged.
@@ -52,14 +52,19 @@ final class FaultProxy implements AutoCloseable {
   private static final int COM_STMT_PREPARE = 0x16;
   private static final int COM_STMT_EXECUTE = 0x17;
 
-  /** An arming, waiting for its transaction; {@code applied} completes once it has cut the connection. */
+  /**
+   * An arming, waiting for its transaction: a fault, whose {@code applied} completes once it has cut the
+   * connection, or a hold of the transaction's COMMIT.
+   */
   private static final class Armed {
-    final Fault fault;
+    @Nullable final Fault fault;
+    @Nullable final Hold commitHold;
     final String marker;
     final CompletableFuture<Void> applied = new CompletableFuture<>();
 
-    Armed(Fault fault, String marker) {
+    Armed(@Nullable Fault fault, @Nullable Hold commitHold, String marker) {
       this.fault = fault;
+      this.commitHold = commitHold;
       this.marker = marker;
     }
   }
@@ -93,11 +98,26 @@ final class FaultProxy implements AutoCloseable {
    * @throws IllegalStateException if it's armed already
    */
   CompletableFuture<Void> arm(Fault fault, String marker) {
-    Armed arming = new Armed(fault, marker);
+    Armed arming = new Armed(fault, null, marker);
     if (!armed.compareAndSet(null, arming)) {
       throw new IllegalStateException("Already armed");
     }
     return arming.applied;
+  }
+
+  /**
+   * Holds the COMMIT of the next transaction sending {@code marker}, then forwards it as usual once released: a
+   * commit that's slow, with everything the transaction did so far in place. Uses the same arming as {@link #arm}.
+   *
+   * @throws IllegalStateException if it's armed already
+   */
+  Hold holdCommit(String marker) {
+    Hold hold = new Hold(marker);
+    if (!armed.compareAndSet(null, new Armed(null, hold, marker))) {
+      throw new IllegalStateException("Already armed");
+    }
+    holds.add(hold);
+    return hold;
   }
 
   /** A held statement: {@link #reached} once it's held; forwarded once {@link #release}d. */
@@ -285,7 +305,7 @@ final class FaultProxy implements AutoCloseable {
     }
 
     /** Tracks the transaction; applies a fault on its COMMIT. False if the packet mustn't be forwarded. */
-    private boolean onCommand(byte[] packet) {
+    private boolean onCommand(byte[] packet) throws IOException {
       int command = packet[4] & 0xff;
       if (command == COM_QUERY) {
         String sql = text(packet, 5);
@@ -297,7 +317,10 @@ final class FaultProxy implements AutoCloseable {
           Armed fault = taken;
           inTransaction = false;
           taken = null;
-          if (fault != null) {
+          if (fault != null && fault.commitHold != null) {
+            fault.commitHold.reached.complete(null);
+            fault.commitHold.await();
+          } else if (fault != null) {
             if (fault.fault == Fault.DROP_COMMIT) {
               cut();
               fault.applied.complete(null);
