@@ -1,23 +1,12 @@
 package com.flower.cluster;
 
-import java.util.concurrent.CompletableFuture;
-import java.util.Objects;
-import io.vertx.sqlclient.Transaction;
-import io.vertx.sqlclient.SqlConnection;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
-import java.util.function.Consumer;
-import java.util.concurrent.CopyOnWriteArrayList;
-import com.flower.persistence.mysql.MySqlFlowStore;
-import com.flower.persistence.PersistentStateMapping;
-import com.flower.persistence.FlowSave;
-import com.flower.persistence.Checkpoint;
-import com.flower.engine.FlowerId;
-import com.flocker.mysql.MySqlFLockerEngine;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import com.flocker.mysql.MySqlFLockerEngine;
 import com.flower.anno.flow.FlowType;
 import com.flower.anno.flow.State;
 import com.flower.anno.functions.SimpleStepFunction;
@@ -28,11 +17,16 @@ import com.flower.anno.params.transit.Terminal;
 import com.flower.conf.FlowFuture;
 import com.flower.conf.InOutPrm;
 import com.flower.conf.Transition;
+import com.flower.engine.FlowerId;
 import com.flower.ephemra.EphemraConfig;
+import com.flower.persistence.Checkpoint;
+import com.flower.persistence.FlowSave;
 import com.flower.persistence.FlowStatus;
+import com.flower.persistence.PersistentStateMapping;
 import com.flower.persistence.StoredFlow;
 import com.flower.persistence.anno.Persist;
 import com.flower.persistence.anno.Persistent;
+import com.flower.persistence.mysql.MySqlFlowStore;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.mysqlclient.MySQLBuilder;
@@ -41,14 +35,24 @@ import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.RowSet;
+import io.vertx.sqlclient.SqlConnection;
+import io.vertx.sqlclient.Transaction;
 import io.vertx.sqlclient.Tuple;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -310,17 +314,81 @@ public class ClusterExecutorIT {
     assertEquals(0, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", crashed.nodeId));
     assertEquals(0, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", crashed.lockId));
 
-    PersistentStateMapping mapping = PersistentStateMapping.of(ClusterItFlow.class);
     for (String flowId : crashed.flowIds) {
       awaitTrue(() -> status(second, flowId) == FlowStatus.FINISHED, "Flow " + flowId + " finished by a survivor");
       StoredFlow finished = second.store().get(flowId).get().orElseThrow();
-      byte[] checkpoint = Objects.requireNonNull(finished.checkpoint(), "missing checkpoint for " + flowId);
-      ClusterItFlow restored = new ClusterItFlow();
-      mapping.restore(restored, mapping.serializer().deserializeCheckpoint(checkpoint).flowState());
-      assertEquals("ab", restored.trail, "restored trail for " + flowId);
+      assertEquals("ab", finalState(finished).trail, "restored trail for " + flowId);
       assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey(flowId)));
     }
     awaitTrue(() -> second.reservedFlows() == 0 && third.reservedFlows() == 0, "reservations settled");
+  }
+
+  /**
+   * An executor process frozen (SIGSTOP) while its Flows wait for their due time, its connections still open: as in
+   * a long pause. Two voters, running no FlowTypes, vote its node out: their delete hook releases its Flows and
+   * deletes its lock. Nobody else resumes the Flows, so when it's thawed (SIGCONT) its executions save with the
+   * current version, and only F-Locker's fence can refuse them: each must fail with {@code OwnershipLostException}.
+   * The thawed executor finds its node gone, comes back as a new instance with a new lock, and once its old
+   * executions have ended, resumes the Flows and finishes them.
+   */
+  @Test
+  void aPausedExecutorsStaleWritesAreFencedOut() throws Exception {
+    EphemraConfig quorumOfTwo = FAST.toBuilder().minQuorum(2).build();
+    // Voters only: no FlowTypes, so they never pick up the paused executor's Flows
+    ClusterExecutor second = started("it-b", builder -> builder.ephemraConfig(quorumOfTwo).flowTypes());
+    started("it-c", builder -> builder.ephemraConfig(quorumOfTwo).flowTypes());
+
+    int flowCount = 3;
+    CrashingExecutor.Started paused = CrashingExecutor.launch(flowCount, 8_000);
+    try {
+      assertEquals(flowCount, paused.flowIds.size(), "reported FlowIds");
+      assertEquals(flowCount, paused.flowIds.stream().distinct().count(), "distinct FlowIds");
+      Map<String, Long> versions = new HashMap<>();
+      for (String flowId : paused.flowIds) {
+        versions.put(flowId, Objects.requireNonNull(stored(second, flowId)).version());
+      }
+      paused.pause();
+
+      awaitTrue(
+          () -> count("SELECT COUNT(*) FROM {ephemeral_node} WHERE ephemeral_node_id = ?", paused.nodeId) == 0,
+          "the paused node deleted by the voters");
+      assertEquals(0, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", paused.nodeId));
+      assertEquals(0, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", paused.lockId));
+      for (String flowId : paused.flowIds) {
+        assertEquals(
+            0,
+            count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id IS NOT NULL",
+                flowKey(flowId)),
+            "released by the delete hook");
+        // Untouched since: the thawed executions' saves pass the version check
+        StoredFlow stored = Objects.requireNonNull(stored(second, flowId));
+        assertEquals(FlowStatus.RUNNING, stored.status());
+        assertEquals(versions.get(flowId), stored.version());
+      }
+
+      paused.resume();
+      List<String> ended = paused.awaitLines(CrashingExecutor.ENDED, flowCount, Duration.ofSeconds(60));
+      Set<String> endedFlowIds = new HashSet<>();
+      for (String line : ended) {
+        assertTrue(line.contains(" FAILED ") && line.contains("OwnershipLostException"), line);
+        endedFlowIds.add(line.substring(0, line.indexOf(' ')));
+      }
+      // Each of the original executions, once
+      assertEquals(Set.copyOf(paused.flowIds), endedFlowIds, ended.toString());
+
+      // Its new instance resumes them: nobody else runs the FlowType
+      for (String flowId : paused.flowIds) {
+        awaitTrue(() -> status(second, flowId) == FlowStatus.FINISHED, "Flow " + flowId + " finished");
+        assertEquals("ab", finalState(Objects.requireNonNull(stored(second, flowId))).trail);
+        assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey(flowId)));
+      }
+      assertTrue(
+          count("SELECT COUNT(*) FROM {ephemeral_node} WHERE owner_entity_id = 'it-crash' AND ephemeral_node_id <> ?",
+              paused.nodeId) >= 1,
+          "the paused executor came back as a new instance");
+    } finally {
+      paused.kill();
+    }
   }
 
   // ---------------- Helpers ----------------
@@ -396,6 +464,15 @@ public class ClusterExecutorIT {
     } catch (Exception e) {
       throw new AssertionError(e);
     }
+  }
+
+  /** The Flow's state, from its stored checkpoint. */
+  private static ClusterItFlow finalState(StoredFlow stored) {
+    PersistentStateMapping mapping = Objects.requireNonNull(PersistentStateMapping.of(ClusterItFlow.class));
+    byte[] checkpoint = Objects.requireNonNull(stored.checkpoint(), "missing checkpoint for " + stored.flowId());
+    ClusterItFlow state = new ClusterItFlow();
+    mapping.restore(state, mapping.serializer().deserializeCheckpoint(checkpoint).flowState());
+    return state;
   }
 
   private static long flowKey(String flowId) throws Exception {
