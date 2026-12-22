@@ -118,6 +118,33 @@ public class FaultProxyTest {
     assertTrue(server.commands.contains("Q:UPDATE r SET fence = fence + 1"));
   }
 
+  /** The hold set by a fault is in place once the connection is cut: the retry it waits for is held. */
+  @Test
+  void aFaultHoldsTheRetryOfItsTransaction() throws Exception {
+    for (FaultProxy.Fault fault : FaultProxy.Fault.values()) {
+      server.commands.clear();
+      FaultProxy.ArmedThenHeld armed = proxy.armThenHold(fault, "marker", "marker");
+      try (Client client = new Client(proxy.port())) {
+        client.query("BEGIN");
+        client.query("UPDATE t SET marker = 1");
+        client.send(3, "COMMIT");
+        assertThrows(EOFException.class, client::reply);
+      }
+      armed.applied().get(5, TimeUnit.SECONDS);
+      try (Client retry = new Client(proxy.port())) {
+        retry.query("BEGIN");
+        retry.send(3, "UPDATE t SET marker = 2");
+        armed.then().reached.get(5, TimeUnit.SECONDS);
+        assertFalse(server.commands.contains("Q:UPDATE t SET marker = 2"), fault + ": held");
+
+        armed.then().release();
+        assertEquals(0, retry.reply()[0]);
+        retry.query("COMMIT");
+      }
+      assertTrue(server.commands.contains("Q:UPDATE t SET marker = 2"), fault + ": forwarded once released");
+    }
+  }
+
   /** A held COMMIT reaches the server once released, and commits as usual; other connections go on meanwhile. */
   @Test
   void aHeldCommitIsForwardedOnceReleased() throws Exception {

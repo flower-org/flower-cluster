@@ -59,15 +59,21 @@ final class FaultProxy implements AutoCloseable {
   private static final class Armed {
     @Nullable final Fault fault;
     @Nullable final Hold commitHold;
+    /** Set as the fault is applied, before the cut: see {@link #armThenHold}. */
+    @Nullable final Hold then;
     final String marker;
     final CompletableFuture<Void> applied = new CompletableFuture<>();
 
-    Armed(@Nullable Fault fault, @Nullable Hold commitHold, String marker) {
+    Armed(@Nullable Fault fault, @Nullable Hold commitHold, @Nullable Hold then, String marker) {
       this.fault = fault;
       this.commitHold = commitHold;
+      this.then = then;
       this.marker = marker;
     }
   }
+
+  /** A fault armed by {@link #armThenHold}, and the hold set as it's applied. */
+  record ArmedThenHeld(CompletableFuture<Void> applied, Hold then) {}
 
   private final String targetHost;
   private final int targetPort;
@@ -98,11 +104,34 @@ final class FaultProxy implements AutoCloseable {
    * @throws IllegalStateException if it's armed already
    */
   CompletableFuture<Void> arm(Fault fault, String marker) {
-    Armed arming = new Armed(fault, null, marker);
+    Armed arming = new Armed(fault, null, null, marker);
     if (!armed.compareAndSet(null, arming)) {
       throw new IllegalStateException("Already armed");
     }
     return arming.applied;
+  }
+
+  /**
+   * {@link #arm}s {@code fault}, and as it's applied, before the connection is cut, holds the next statement
+   * containing {@code holdMarker}, as {@link #hold} does: e.g. the cut transaction's retry, which can't start before
+   * the client sees the cut, so it's always held. If a hold is set already by then, the fault is still applied, but
+   * {@code applied} fails.
+   *
+   * @throws IllegalStateException if it's armed already
+   */
+  ArmedThenHeld armThenHold(Fault fault, String marker, String holdMarker) {
+    Hold then = new Hold(holdMarker);
+    Armed arming = new Armed(fault, null, then, marker);
+    if (!armed.compareAndSet(null, arming)) {
+      throw new IllegalStateException("Already armed");
+    }
+    holds.add(then);
+    return new ArmedThenHeld(arming.applied, then);
+  }
+
+  /** Sets {@code fault}'s hold, if any, before it cuts the connection; false if a hold was set already. */
+  private boolean holdThen(Armed fault) {
+    return fault.then == null || holding.compareAndSet(null, fault.then);
   }
 
   /**
@@ -113,7 +142,7 @@ final class FaultProxy implements AutoCloseable {
    */
   Hold holdCommit(String marker) {
     Hold hold = new Hold(marker);
-    if (!armed.compareAndSet(null, new Armed(null, hold, marker))) {
+    if (!armed.compareAndSet(null, new Armed(null, hold, null, marker))) {
       throw new IllegalStateException("Already armed");
     }
     holds.add(hold);
@@ -250,8 +279,11 @@ final class FaultProxy implements AutoCloseable {
           Armed losing = losingReply;
           if (losing != null) {
             // The COMMIT's reply: lost
+            boolean held = holdThen(losing);
             cut();
-            if (payloadLength(packet) > 0 && packet[4] == 0) {
+            if (!held) {
+              losing.applied.completeExceptionally(new IllegalStateException("Already holding"));
+            } else if (payloadLength(packet) > 0 && packet[4] == 0) {
               // OK: committed
               losing.applied.complete(null);
             } else {
@@ -322,8 +354,13 @@ final class FaultProxy implements AutoCloseable {
             fault.commitHold.await();
           } else if (fault != null) {
             if (fault.fault == Fault.DROP_COMMIT) {
+              boolean held = holdThen(fault);
               cut();
-              fault.applied.complete(null);
+              if (held) {
+                fault.applied.complete(null);
+              } else {
+                fault.applied.completeExceptionally(new IllegalStateException("Already holding"));
+              }
               return false;
             }
             losingReply = fault;

@@ -63,6 +63,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
@@ -727,6 +728,145 @@ public class ClusterExecutorIT {
     return false;
   }
 
+  // ---------------- Unknown outcomes of releases ----------------
+
+  /** The release committed, its reply lost: retried with the same token, which finds nothing left to release. */
+  @Test
+  void aReleaseWhoseReplyIsLostIsRetriedAsANoOp() throws Exception {
+    releaseWithUnknownOutcome(FaultProxy.Fault.LOSE_COMMIT_REPLY, false);
+  }
+
+  /** The release rolled back: retried with the same token, which releases the Flow. */
+  @Test
+  void aReleaseWhoseCommitIsDroppedIsRetried() throws Exception {
+    releaseWithUnknownOutcome(FaultProxy.Fault.DROP_COMMIT, false);
+  }
+
+  /**
+   * The release committed, its reply lost, and another executor acquires the Flow before the retry fences: the
+   * retry's token is stale, so it leaves the newer owner's ownership alone.
+   */
+  @Test
+  void aRetriedReleaseLeavesANewerAcquisitionAlone() throws Exception {
+    releaseWithUnknownOutcome(FaultProxy.Fault.LOSE_COMMIT_REPLY, true);
+  }
+
+  /**
+   * Starts a {@link ClusterItFlow} on a proxied executor, waits for it to wait out its delay after step a, and
+   * shuts the executor down: its execution ends without finishing the Flow, so its token is released, and that
+   * release's commit is cut. Shutdown waits for the retries; the Flow must be released exactly once, by a fence of
+   * the token, not left to the node's close, which doesn't fence. Then another executor finishes it, running each
+   * step once.
+   *
+   * <p>The retry's fence is held, by a hold set before the cut, so it's always caught: a lost reply's retry
+   * changes nothing, so only the hold shows it ran.
+   *
+   * @param racing whether to keep the retry held until the other executor has acquired the Flow, and is running
+   *     step b: the retry must then change nothing, neither the owner, nor the generation, nor the fence count
+   */
+  private void releaseWithUnknownOutcome(FaultProxy.Fault fault, boolean racing) throws Exception {
+    withProxiedExecutor(
+        proxy -> {},
+        builder -> builder.drainTimeout(Duration.ofSeconds(60)),
+        (executor, proxy) -> {
+          ClusterExecutor.Node node = Objects.requireNonNull(executor.currentNode());
+          String flowId = executor.start(new ClusterItFlow(1_000)).getFlowId().toString();
+          awaitTrue(() -> delayed(executor, flowId), "saved with a due time");
+          long flowKey = flowKey(flowId);
+          long generation =
+              count("SELECT ownership_generation FROM {flocker_resource} WHERE resource_id = ?", flowKey);
+          long fences = count("SELECT fence_count FROM {flocker_resource} WHERE resource_id = ?", flowKey);
+
+          // The retry's fence is held, set before the cut: proof the retry ran, and room for the race
+          FaultProxy.ArmedThenHeld armed = proxy.armThenHold(fault, FENCE, FENCE);
+          CompletableFuture<Void> shutdown = executor.shutdown();
+          armed.applied().get(30, TimeUnit.SECONDS);
+          FaultProxy.Hold held = armed.then();
+          held.reached.get(30, TimeUnit.SECONDS);
+          if (fault == FaultProxy.Fault.LOSE_COMMIT_REPLY) {
+            assertEquals(
+                0,
+                count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id IS NOT NULL",
+                    flowKey),
+                "released by the attempt whose reply was lost");
+            assertEquals(
+                fences + 1, count("SELECT fence_count FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+          } else {
+            assertEquals(
+                1,
+                count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id = ?"
+                    + " AND ownership_generation = ? AND fence_count = ?",
+                    flowKey, node.lockId(), generation, fences),
+                "the dropped attempt rolled back");
+          }
+          assertFalse(shutdown.isDone(), "shutdown waits for the retry");
+
+          if (!racing) {
+            held.release();
+            shutdown.get(90, TimeUnit.SECONDS);
+            assertEquals(
+                fences + 1,
+                count("SELECT fence_count FROM {flocker_resource} WHERE resource_id = ?", flowKey),
+                "fenced by exactly one committed release");
+            assertEquals(
+                0,
+                count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id IS NOT NULL",
+                    flowKey));
+            assertEquals(0, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", node.nodeId()));
+            assertEquals(0, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", node.lockId()));
+            ClusterExecutor second = started("it-b");
+            awaitTrue(() -> status(second, flowId) == FlowStatus.FINISHED, "finished by the other executor");
+            assertFinishedOnce(second, flowId);
+            return;
+          }
+
+          CountDownLatch gate = new CountDownLatch(1);
+          ClusterItFlow.bGate = gate;
+          try {
+            ClusterExecutor second = started("it-b");
+            awaitTrue(() -> ClusterItFlow.B_RUNS.get() == 1, "step b running on the other executor");
+            ClusterExecutor.Node newer = Objects.requireNonNull(second.currentNode());
+            assertEquals(
+                1,
+                count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id = ?",
+                    flowKey, newer.lockId()),
+                "acquired by the other executor");
+            long newerGeneration =
+                count("SELECT ownership_generation FROM {flocker_resource} WHERE resource_id = ?", flowKey);
+            assertTrue(newerGeneration > generation, "a newer generation");
+            long newerFences = count("SELECT fence_count FROM {flocker_resource} WHERE resource_id = ?", flowKey);
+            assertEquals(fences + 1, newerFences, "fenced once, by the first attempt");
+
+            held.release();
+            shutdown.get(90, TimeUnit.SECONDS);
+            assertEquals(
+                1,
+                count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id = ?"
+                    + " AND ownership_generation = ? AND fence_count = ?",
+                    flowKey, newer.lockId(), newerGeneration, newerFences),
+                "the retry left the newer ownership alone");
+            assertEquals(0, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", node.nodeId()));
+            assertEquals(0, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", node.lockId()));
+            assertEquals(1, second.reservedFlows(), "still run by the other executor");
+
+            gate.countDown();
+            awaitTrue(() -> status(second, flowId) == FlowStatus.FINISHED, "finished by the other executor");
+            assertFinishedOnce(second, flowId);
+          } finally {
+            gate.countDown();
+            ClusterItFlow.bGate = null;
+          }
+        });
+  }
+
+  /** Finished with each step run once, nothing left held. */
+  private static void assertFinishedOnce(ClusterExecutor executor, String flowId) throws Exception {
+    assertEquals("ab", finalState(Objects.requireNonNull(stored(executor, flowId))).trail);
+    assertEquals(1, ClusterItFlow.A_RUNS.get(), "step a");
+    assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b");
+    assertSettled(executor, flowId);
+  }
+
   private static ClusterItThreeStepFlow threeStepState(StoredFlow stored) {
     PersistentStateMapping mapping = Objects.requireNonNull(PersistentStateMapping.of(ClusterItThreeStepFlow.class));
     byte[] checkpoint = Objects.requireNonNull(stored.checkpoint(), "missing checkpoint for " + stored.flowId());
@@ -1081,6 +1221,8 @@ class ClusterItFlow {
   /** How many times each step ran in this JVM: a resumed Flow runs only what's left. */
   static final AtomicInteger A_RUNS = new AtomicInteger();
   static final AtomicInteger B_RUNS = new AtomicInteger();
+  /** If set, step b waits for it before returning: its execution keeps the Flow meanwhile. */
+  static volatile @Nullable CountDownLatch bGate;
 
   @State @Persist String trail = "";
   @State @Persist long delayMillis = 1;
@@ -1103,6 +1245,17 @@ class ClusterItFlow {
   static Transition b(@InOut(throwIfNull = true) InOutPrm<String> trail, @Terminal Transition end) {
     B_RUNS.incrementAndGet();
     trail.setOutValue(trail.getInValue() + "b");
+    CountDownLatch gate = bGate;
+    if (gate != null) {
+      try {
+        if (!gate.await(60, TimeUnit.SECONDS)) {
+          throw new IllegalStateException("step b's gate wasn't opened");
+        }
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException(e);
+      }
+    }
     return end;
   }
 }
