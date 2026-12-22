@@ -48,4 +48,5 @@ before `start()`. Configure the pool's connections with an idle timeout; see flo
 `gradle :flower-cluster:test`. The database tests, `ClusterExecutorIT`, run only when `FLOWER_MYSQL_HOST` is set.
 They also read `FLOWER_MYSQL_PORT` (default 3306), and `FLOWER_MYSQL_DATABASE`, `FLOWER_MYSQL_USER` and
 `FLOWER_MYSQL_PASSWORD` (all `flower` by default). They drop and recreate tables prefixed `cluster_it_`, so use a
-scratch database.
+scratch database. The crash test runs an executor in a child JVM (`CrashingExecutor`), with the test's classpath
+and environment, and kills it.

@@ -67,8 +67,8 @@ import org.junit.jupiter.api.Timeout;
  */
 @Timeout(value = 120, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 public class ClusterExecutorIT {
-  private static final ClusterTables TABLES = ClusterTables.withPrefix("cluster_it_");
-  private static final EphemraConfig FAST =
+  static final ClusterTables TABLES = ClusterTables.withPrefix("cluster_it_");
+  static final EphemraConfig FAST =
       EphemraConfig.builder()
           .heartbeatInterval(Duration.ofMillis(100))
           .expiryThreshold(Duration.ofSeconds(2))
@@ -86,15 +86,7 @@ public class ClusterExecutorIT {
     String host = System.getenv("FLOWER_MYSQL_HOST");
     assumeTrue(host != null, "FLOWER_MYSQL_HOST not set");
     vertx = Vertx.vertx();
-    options =
-        new MySQLConnectOptions()
-            .setHost(host)
-            .setPort(Integer.parseInt(env("FLOWER_MYSQL_PORT", "3306")))
-            .setDatabase(env("FLOWER_MYSQL_DATABASE", "flower"))
-            .setUser(env("FLOWER_MYSQL_USER", "flower"))
-            .setPassword(env("FLOWER_MYSQL_PASSWORD", "flower"))
-            .setIdleTimeout(30)
-            .setIdleTimeoutUnit(TimeUnit.SECONDS);
+    options = connectOptions(host);
     pool = MySQLBuilder.pool().with(new PoolOptions().setMaxSize(16)).connectingTo(options).using(vertx).build();
     for (String table :
         List.of(
@@ -285,7 +277,76 @@ public class ClusterExecutorIT {
     assertEquals(0, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", nodeId));
   }
 
+  /**
+   * An executor process killed outright (SIGKILL), with Flows it owns waiting for their due time: nothing of it
+   * cleans up. The two survivors vote its node out, with the quorum of two recommended in production; their delete
+   * hook releases its Flows and deletes its lock; one of them resumes each Flow from its checkpoint.
+   */
+  @Test
+  void aCrashedExecutorsFlowsAreResumedByTheSurvivors() throws Exception {
+    EphemraConfig quorumOfTwo = FAST.toBuilder().minQuorum(2).build();
+    ClusterExecutor second = started("it-b", builder -> builder.ephemraConfig(quorumOfTwo));
+    ClusterExecutor third = started("it-c", builder -> builder.ephemraConfig(quorumOfTwo));
+
+    int flowCount = 3;
+    CrashingExecutor.Started crashed = CrashingExecutor.launch(flowCount, 2_000);
+    try {
+      assertEquals(flowCount, crashed.flowIds.size(), "reported FlowIds");
+      assertEquals(flowCount, crashed.flowIds.stream().distinct().count(), "distinct FlowIds");
+      for (String flowId : crashed.flowIds) {
+        assertEquals(
+            crashed.lockId,
+            count("SELECT lock_id FROM {flocker_resource} WHERE resource_id = ?", flowKey(flowId)),
+            "owned by the executor about to crash");
+      }
+    } finally {
+      crashed.kill();
+    }
+
+    // Voted out: the node's row, and in the delete hook's transaction its executor row and lock
+    awaitTrue(
+        () -> count("SELECT COUNT(*) FROM {ephemeral_node} WHERE ephemeral_node_id = ?", crashed.nodeId) == 0,
+        "the crashed node deleted by the voters");
+    assertEquals(0, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", crashed.nodeId));
+    assertEquals(0, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", crashed.lockId));
+
+    PersistentStateMapping mapping = PersistentStateMapping.of(ClusterItFlow.class);
+    for (String flowId : crashed.flowIds) {
+      awaitTrue(() -> status(second, flowId) == FlowStatus.FINISHED, "Flow " + flowId + " finished by a survivor");
+      StoredFlow finished = second.store().get(flowId).get().orElseThrow();
+      byte[] checkpoint = Objects.requireNonNull(finished.checkpoint(), "missing checkpoint for " + flowId);
+      ClusterItFlow restored = new ClusterItFlow();
+      mapping.restore(restored, mapping.serializer().deserializeCheckpoint(checkpoint).flowState());
+      assertEquals("ab", restored.trail, "restored trail for " + flowId);
+      assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey(flowId)));
+    }
+    awaitTrue(() -> second.reservedFlows() == 0 && third.reservedFlows() == 0, "reservations settled");
+  }
+
   // ---------------- Helpers ----------------
+
+  /** The database's connection options, from the environment; shared with {@link CrashingExecutor}. */
+  static MySQLConnectOptions connectOptions(String host) {
+    return new MySQLConnectOptions()
+        .setHost(host)
+        .setPort(Integer.parseInt(env("FLOWER_MYSQL_PORT", "3306")))
+        .setDatabase(env("FLOWER_MYSQL_DATABASE", "flower"))
+        .setUser(env("FLOWER_MYSQL_USER", "flower"))
+        .setPassword(env("FLOWER_MYSQL_PASSWORD", "flower"))
+        .setIdleTimeout(30)
+        .setIdleTimeoutUnit(TimeUnit.SECONDS);
+  }
+
+  /** An executor of these tests' tables and Flow, with fast timings; shared with {@link CrashingExecutor}. */
+  static ClusterExecutor.Builder configured(Pool pool, String executorId) {
+    return ClusterExecutor.builder(pool, executorId)
+        .tables(TABLES)
+        .flowTypes(ClusterItFlow.class)
+        .ephemraConfig(FAST)
+        .pollInterval(Duration.ofMillis(100))
+        .sweepInterval(Duration.ofSeconds(1))
+        .drainTimeout(Duration.ofSeconds(10));
+  }
 
   private ClusterExecutor started(String executorId) throws Exception {
     return started(executorId, builder -> {});
@@ -298,14 +359,7 @@ public class ClusterExecutorIT {
   }
 
   private ClusterExecutor built(String executorId, Consumer<ClusterExecutor.Builder> configure) {
-    ClusterExecutor.Builder builder =
-        ClusterExecutor.builder(pool, executorId)
-            .tables(TABLES)
-            .flowTypes(ClusterItFlow.class)
-            .ephemraConfig(FAST)
-            .pollInterval(Duration.ofMillis(100))
-            .sweepInterval(Duration.ofSeconds(1))
-            .drainTimeout(Duration.ofSeconds(10));
+    ClusterExecutor.Builder builder = configured(pool, executorId);
     configure.accept(builder);
     ClusterExecutor executor = builder.build();
     executors.add(executor);
@@ -375,7 +429,7 @@ public class ClusterExecutorIT {
     return future.toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
   }
 
-  private static String env(String name, String fallback) {
+  static String env(String name, String fallback) {
     String value = System.getenv(name);
     return value == null ? fallback : value;
   }
