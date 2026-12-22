@@ -2,12 +2,18 @@ package com.flower.cluster;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.flocker.mysql.MySqlFLockerEngine;
+import com.flower.anno.event.Concurrency;
+import com.flower.anno.event.EventFunction;
+import com.flower.anno.event.EventProfileContainer;
+import com.flower.anno.event.EventProfiles;
+import com.flower.anno.event.EventType;
 import com.flower.anno.flow.FlowType;
 import com.flower.anno.flow.State;
 import com.flower.anno.functions.SimpleStepFunction;
@@ -44,8 +50,10 @@ import io.vertx.sqlclient.Tuple;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -59,6 +67,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -598,6 +607,126 @@ public class ClusterExecutorIT {
         });
   }
 
+  // ---------------- Unknown outcomes of FAILED records ----------------
+
+  /**
+   * The FLOW_EXCEPTION save, FAILED, committed with its reply lost: final, its resource deleted. The Flow's error
+   * carries the unknown outcome, suppressed, so no other failure is recorded; nothing resumes it.
+   */
+  @Test
+  void aFlowExceptionSaveWhoseReplyIsLostStaysFailed() throws Exception {
+    failureWithUnknownOutcome(false, FaultProxy.Fault.LOSE_COMMIT_REPLY, 1);
+  }
+
+  /**
+   * The FLOW_EXCEPTION save rolled back: the Flow is released at its last checkpoint, after a, and resumed; b fails
+   * again, and this time its FLOW_EXCEPTION save commits.
+   */
+  @Test
+  void aFlowExceptionSaveWhoseCommitIsDroppedFailsAgainWhenResumed() throws Exception {
+    failureWithUnknownOutcome(false, FaultProxy.Fault.DROP_COMMIT, 2);
+  }
+
+  /**
+   * {@code FlowStore.fail}, after the Flow ended, committed with its reply lost: final, its resource deleted. The
+   * Flow's error is its own; the unknown outcome is only logged. Nothing resumes it.
+   */
+  @Test
+  void aFailWriteWhoseReplyIsLostStaysFailed() throws Exception {
+    failureWithUnknownOutcome(true, FaultProxy.Fault.LOSE_COMMIT_REPLY, 1);
+  }
+
+  /**
+   * {@code FlowStore.fail} rolled back: the Flow is released at its last checkpoint, after a, and resumed; b fails
+   * again, and this time its failure is recorded.
+   */
+  @Test
+  void aFailWriteWhoseCommitIsDroppedFailsAgainWhenResumed() throws Exception {
+    failureWithUnknownOutcome(true, FaultProxy.Fault.DROP_COMMIT, 2);
+  }
+
+  /**
+   * Starts a {@link ClusterItThreeStepFlow} whose step b fails, and cuts the commit of the write recording its
+   * failure: the FLOW_EXCEPTION save, or with {@code brokenCleanup}, {@code FlowStore.fail}, as the Flow's failing
+   * cleanup skips that save. Step b arms the proxy just before it throws, and no other write follows it. The Flow
+   * must end FAILED, with b's failure, b having run {@code bRuns} times and c never; nothing may be left held.
+   *
+   * <p>Only the FLOW_EXCEPTION save's unknown outcome reaches the Flow's error, suppressed: {@code FlowStore.fail}
+   * runs after the Flow ended, so its error is only logged.
+   */
+  private void failureWithUnknownOutcome(boolean brokenCleanup, FaultProxy.Fault fault, int bRuns)
+      throws Exception {
+    withProxiedExecutor(
+        proxy -> {},
+        builder -> builder.flowTypes(ClusterItThreeStepFlow.class),
+        (executor, proxy) -> {
+          ClusterItThreeStepFlow.reset();
+          ClusterItThreeStepFlow.FAILING.add("b");
+          ClusterItBrokenCleanup.BROKEN.set(brokenCleanup);
+          AtomicReference<CompletableFuture<Void>> applied = new AtomicReference<>();
+          ClusterItThreeStepFlow.BEFORE_RETURNING.put("b", () -> applied.set(proxy.arm(fault, SAVE)));
+          FlowFuture<ClusterItThreeStepFlow> running = executor.start(new ClusterItThreeStepFlow());
+          String flowId = running.getFlowId().toString();
+
+          ExecutionException e =
+              assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
+          // b's failure stays the Flow's own: the rest is at most suppressed
+          assertTrue(hasCause(e, ClusterItThreeStepFlow.StepFailure.class), causes(e));
+          assertFalse(hasCause(e, CommitOutcomeUnknownException.class), causes(e));
+          assertEquals(!brokenCleanup, hasCauseOrSuppressed(e, CommitOutcomeUnknownException.class), causes(e));
+          assertEquals(brokenCleanup, hasCauseOrSuppressed(e, ClusterItBrokenCleanup.CleanupFailure.class), causes(e));
+          Objects.requireNonNull(applied.get(), "the proxy wasn't armed").get(30, TimeUnit.SECONDS);
+
+          awaitTrue(() -> status(executor, flowId) == FlowStatus.FAILED, "failed");
+          long rounds = executor.pickUpRounds();
+          awaitTrue(() -> executor.pickUpRounds() >= rounds + 5, "pick-up rounds after it failed");
+          StoredFlow failed = Objects.requireNonNull(stored(executor, flowId));
+          assertEquals(FlowStatus.FAILED, failed.status());
+          // FlowStore.fail records the failure next to the record; a FLOW_EXCEPTION save, in its checkpoint
+          String failure;
+          if (brokenCleanup) {
+            assertNull(failed.at());
+            assertNull(failed.checkpoint());
+            failure = Objects.requireNonNull(failed.failure(), "no failure recorded");
+          } else {
+            assertEquals(Checkpoint.FLOW_EXCEPTION, failed.at());
+            assertNull(failed.failure());
+            PersistentStateMapping mapping =
+                Objects.requireNonNull(PersistentStateMapping.of(ClusterItThreeStepFlow.class));
+            byte[] checkpoint = Objects.requireNonNull(failed.checkpoint(), "no checkpoint");
+            failure = Objects.requireNonNull(
+                mapping.serializer().deserializeCheckpoint(checkpoint).error(), "no error in the checkpoint");
+          }
+          assertTrue(failure.contains("step b fails"), failure);
+          assertEquals(1, ClusterItThreeStepFlow.A_RUNS.get(), "step a");
+          assertEquals(bRuns, ClusterItThreeStepFlow.B_RUNS.get(), "step b");
+          assertEquals(0, ClusterItThreeStepFlow.C_RUNS.get(), "step c");
+          assertSettled(executor, flowId);
+        });
+  }
+
+  /** Whether {@code error}, its causes or their suppressed exceptions, at any depth, include a {@code type}. */
+  private static boolean hasCauseOrSuppressed(Throwable error, Class<? extends Throwable> type) {
+    Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+    Deque<Throwable> pending = new ArrayDeque<>(List.of(error));
+    while (!pending.isEmpty()) {
+      Throwable next = pending.pop();
+      if (!seen.add(next)) {
+        continue;
+      }
+      if (type.isInstance(next)) {
+        return true;
+      }
+      if (next.getCause() != null) {
+        pending.push(next.getCause());
+      }
+      for (Throwable suppressed : next.getSuppressed()) {
+        pending.push(suppressed);
+      }
+    }
+    return false;
+  }
+
   private static ClusterItThreeStepFlow threeStepState(StoredFlow stored) {
     PersistentStateMapping mapping = Objects.requireNonNull(PersistentStateMapping.of(ClusterItThreeStepFlow.class));
     byte[] checkpoint = Objects.requireNonNull(stored.checkpoint(), "missing checkpoint for " + stored.flowId());
@@ -771,6 +900,8 @@ public class ClusterExecutorIT {
             configured(proxiedPool, "it-proxied").sweepInterval(Duration.ofMinutes(10));
         configure.accept(builder);
         ClusterExecutor executor = builder.build();
+        // ClusterItThreeStepFlow's; unused by the other FlowTypes
+        executor.engine().registerEventProfile(ClusterItBrokenCleanup.class);
         try {
           ClusterItFlow.A_RUNS.set(0);
           ClusterItFlow.B_RUNS.set(0);
@@ -978,9 +1109,11 @@ class ClusterItFlow {
 
 /**
  * Three steps, a, b and c, without delays, each adding its letter to the state. A test can run an action inside a
- * step, once, right before it returns: e.g. to arm a proxy for the save that follows it.
+ * step, once, right before it returns: e.g. to arm a proxy for the save that follows it. And make steps fail, every
+ * time they run, after that action.
  */
 @FlowType(name = "ClusterIT_ThreeStep", firstStep = "a")
+@EventProfiles(ClusterItBrokenCleanup.class)
 @Persistent
 class ClusterItThreeStepFlow {
   static final AtomicInteger A_RUNS = new AtomicInteger();
@@ -988,6 +1121,17 @@ class ClusterItThreeStepFlow {
   static final AtomicInteger C_RUNS = new AtomicInteger();
   /** By step name: run once, by the next run of that step. */
   static final Map<String, Runnable> BEFORE_RETURNING = new ConcurrentHashMap<>();
+  /** Steps that throw {@link StepFailure}, each time they run. */
+  static final Set<String> FAILING = ConcurrentHashMap.newKeySet();
+
+  /** What a failing step throws. */
+  static final class StepFailure extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    StepFailure(String step) {
+      super("step " + step + " fails, as the test wants");
+    }
+  }
 
   @State @Persist String trail = "";
 
@@ -996,6 +1140,8 @@ class ClusterItThreeStepFlow {
     B_RUNS.set(0);
     C_RUNS.set(0);
     BEFORE_RETURNING.clear();
+    FAILING.clear();
+    ClusterItBrokenCleanup.BROKEN.set(false);
   }
 
   private static void ran(String step, AtomicInteger runs, InOutPrm<String> trail) {
@@ -1004,6 +1150,9 @@ class ClusterItThreeStepFlow {
     Runnable action = BEFORE_RETURNING.remove(step);
     if (action != null) {
       action.run();
+    }
+    if (FAILING.contains(step)) {
+      throw new StepFailure(step);
     }
   }
 
@@ -1023,5 +1172,33 @@ class ClusterItThreeStepFlow {
   static Transition c(@InOut(throwIfNull = true) InOutPrm<String> trail, @Terminal Transition end) {
     ran("c", C_RUNS, trail);
     return end;
+  }
+}
+
+/**
+ * A cleanup of {@link ClusterItThreeStepFlow}'s, whose FLOW_EXCEPTION finalizer fails while {@link #BROKEN}: that
+ * skips PersistenceProfile's FLOW_EXCEPTION save, which runs last, so the Flow's failure is recorded after it ends,
+ * with {@code FlowStore.fail}.
+ */
+@EventProfileContainer(name = "ClusterIT_BrokenCleanup")
+class ClusterItBrokenCleanup {
+  static final AtomicBoolean BROKEN = new AtomicBoolean();
+
+  /** What the cleanup throws. */
+  static final class CleanupFailure extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    CleanupFailure() {
+      super("the cleanup fails, as the test wants");
+    }
+  }
+
+  public ClusterItBrokenCleanup() {}
+
+  @EventFunction(types = EventType.FLOW_EXCEPTION, concurrency = Concurrency.FINALIZER)
+  static void cleanUp() {
+    if (BROKEN.get()) {
+      throw new CleanupFailure();
+    }
   }
 }
