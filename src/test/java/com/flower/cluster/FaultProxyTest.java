@@ -176,6 +176,39 @@ public class FaultProxyTest {
     assertTrue(server.commands.contains("Q:SELECT 4"));
   }
 
+  /** Down, it spares a connection whose COMMIT is held: forwarded once released, then cut at its next command. */
+  @Test
+  void aDownDatabaseSparesAHeldCommitUntilItsReply() throws Exception {
+    FaultProxy.Hold hold = proxy.holdCommit("marker");
+    try (Client held = new Client(proxy.port());
+        Client other = new Client(proxy.port())) {
+      held.query("BEGIN");
+      held.query("UPDATE t SET marker = 1");
+      other.query("SELECT 1");
+      held.send(3, "COMMIT");
+      hold.reached.get(5, TimeUnit.SECONDS);
+      proxy.down();
+      assertThrows(
+          IOException.class,
+          () -> {
+            other.send(3, "SELECT 2");
+            other.reply();
+          });
+
+      hold.release();
+      assertEquals(0, held.reply()[0], "the COMMIT's reply");
+      assertTrue(server.commands.contains("Q:COMMIT"));
+      assertThrows(
+          IOException.class,
+          () -> {
+            held.send(3, "SELECT 3");
+            held.reply();
+          });
+    }
+    assertFalse(server.commands.contains("Q:SELECT 2"));
+    assertFalse(server.commands.contains("Q:SELECT 3"));
+  }
+
   /** The hold set by a fault is in place once the connection is cut: the retry it waits for is held. */
   @Test
   void aFaultHoldsTheRetryOfItsTransaction() throws Exception {

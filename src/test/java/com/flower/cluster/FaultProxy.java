@@ -105,6 +105,7 @@ final class FaultProxy implements AutoCloseable {
   private final AtomicReference<Hold> holding = new AtomicReference<>();
   private final Set<Hold> holds = ConcurrentHashMap.newKeySet();
   private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
+  private final Set<Link> links = ConcurrentHashMap.newKeySet();
   private volatile boolean down;
   private final AtomicInteger refused = new AtomicInteger();
 
@@ -250,11 +251,18 @@ final class FaultProxy implements AutoCloseable {
     }
   }
 
-  /** The database becomes unreachable: every connection is cut, and new ones are refused, until {@link #up}. */
+  /**
+   * The database becomes unreachable: every connection is cut, and new ones are refused, until {@link #up}. Except
+   * a connection whose statement is held: it's left open, as if the network failed right after that statement
+   * went out, so once released, the statement is forwarded and its reply returned. The connection is cut at its
+   * next command.
+   */
   void down() {
     down = true;
-    for (Socket socket : sockets) {
-      closeQuietly(socket);
+    for (Link link : links) {
+      if (!link.held) {
+        link.cut();
+      }
     }
   }
 
@@ -291,16 +299,15 @@ final class FaultProxy implements AutoCloseable {
         server.setTcpNoDelay(true);
         sockets.add(client);
         sockets.add(server);
-        // Again: down() may have closed the registered sockets before these two were
+        Link link = new Link(client, server);
+        links.add(link);
+        // Again: down() may have cut the registered links before this one was
         if (down) {
           refused.incrementAndGet();
-          sockets.remove(client);
-          sockets.remove(server);
-          closeQuietly(client);
-          closeQuietly(server);
+          link.cut();
           continue;
         }
-        new Link(client, server).start();
+        link.start();
       } catch (IOException e) {
         // Closed, or the server refused: the client sees its connection fail
       }
@@ -320,6 +327,8 @@ final class FaultProxy implements AutoCloseable {
     @Nullable Armed taken;
     /** Set once the COMMIT went through under LOSE_COMMIT_REPLY: the next server packet is its reply. */
     @Nullable volatile Armed losingReply;
+    /** Whether a statement of it is held: {@link #down} spares it meanwhile. */
+    volatile boolean held;
 
     Link(Socket client, Socket server) {
       this.client = client;
@@ -340,6 +349,10 @@ final class FaultProxy implements AutoCloseable {
           OutputStream out = server.getOutputStream()) {
         while (true) {
           byte[] packet = readPacket(in);
+          if (down) {
+            // Spared while held: cut at its next command
+            return;
+          }
           if (isCommand(packet)) {
             holdIfMarked(packet);
             if (!onCommand(packet)) {
@@ -408,8 +421,18 @@ final class FaultProxy implements AutoCloseable {
       }
       String sql = sqlOf(packet);
       if (sql != null && sql.contains(hold.marker) && holding.compareAndSet(hold, null)) {
+        awaitHeld(hold);
+      }
+    }
+
+    /** Waits for {@code hold}'s release; spared by {@link #down} meanwhile. */
+    private void awaitHeld(Hold hold) throws IOException {
+      held = true;
+      try {
         hold.reached.complete(null);
         hold.await();
+      } finally {
+        held = false;
       }
     }
 
@@ -440,8 +463,7 @@ final class FaultProxy implements AutoCloseable {
           inTransaction = false;
           taken = null;
           if (fault != null && fault.commitHold != null) {
-            fault.commitHold.reached.complete(null);
-            fault.commitHold.await();
+            awaitHeld(fault.commitHold);
           } else if (fault != null) {
             if (fault.fault == Fault.DROP_COMMIT) {
               boolean held = holdThen(fault);
@@ -494,11 +516,12 @@ final class FaultProxy implements AutoCloseable {
       }
     }
 
-    private void cut() {
+    void cut() {
       closeQuietly(client);
       closeQuietly(server);
       sockets.remove(client);
       sockets.remove(server);
+      links.remove(this);
     }
   }
 

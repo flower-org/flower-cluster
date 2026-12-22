@@ -27,6 +27,7 @@ import com.flower.conf.Transition;
 import com.flower.engine.FlowerId;
 import com.flower.ephemra.EphemraConfig;
 import com.flower.persistence.Checkpoint;
+import com.flower.persistence.FlowPersistenceException;
 import com.flower.persistence.FlowSave;
 import com.flower.persistence.FlowStatus;
 import com.flower.persistence.FlowerPersistence;
@@ -36,10 +37,12 @@ import com.flower.persistence.anno.Persist;
 import com.flower.persistence.anno.Persistent;
 import com.flower.persistence.mysql.CommitOutcomeUnknownException;
 import com.flower.persistence.mysql.MySqlFlowStore;
+import com.flower.persistence.mysql.RetryPolicy;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.mysqlclient.MySQLBuilder;
 import io.vertx.mysqlclient.MySQLConnectOptions;
+import io.vertx.mysqlclient.MySQLException;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
 import io.vertx.sqlclient.Row;
@@ -63,9 +66,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1015,12 +1018,8 @@ public class ClusterExecutorIT {
    * @param member1Wins whether member 1's COMMIT is released first
    */
   private void acquisitionRaceAcrossMembers(boolean member1Wins) throws Exception {
-    String host2 = System.getenv("FLOWER_GALERA_HOST_2");
-    assumeTrue(host2 != null, "FLOWER_GALERA_HOST_2 not set");
     MySQLConnectOptions member1 = Objects.requireNonNull(options);
-    MySQLConnectOptions member2 =
-        connectOptions(host2)
-            .setPort(Integer.parseInt(env("FLOWER_GALERA_PORT_2", String.valueOf(member1.getPort()))));
+    MySQLConnectOptions member2 = galeraMember2();
     EphemraConfig patient = FAST.toBuilder().expiryThreshold(Duration.ofSeconds(10)).build();
     AtomicReference<FaultProxy.Hold> commit1 = new AtomicReference<>();
     AtomicReference<FaultProxy.Hold> commit2 = new AtomicReference<>();
@@ -1084,6 +1083,191 @@ public class ClusterExecutorIT {
                   assertSettled(winner, flowId);
                   assertEquals(0, loser.reservedFlows());
                 }));
+  }
+
+  /** The second Galera member's options; skips the test unless {@code FLOWER_GALERA_HOST_2} is set. */
+  private static MySQLConnectOptions galeraMember2() {
+    String host2 = System.getenv("FLOWER_GALERA_HOST_2");
+    assumeTrue(host2 != null, "FLOWER_GALERA_HOST_2 not set");
+    return connectOptions(host2)
+        .setPort(
+            Integer.parseInt(
+                env("FLOWER_GALERA_PORT_2", String.valueOf(Objects.requireNonNull(options).getPort()))));
+  }
+
+  /**
+   * The voters' deletion commits first: the save, certified after it, is refused, so the saver never owned the Flow
+   * past its deletion. The voters resume it from its checkpoint before the save, replaying b.
+   */
+  @Test
+  void onGaleraADeletionCommittedFirstRefusesTheSave() throws Exception {
+    saveRacingDeletionAcrossMembers(false);
+  }
+
+  /**
+   * The save commits first, while the saver still owns the Flow: the deletion, certified after it, is refused, and
+   * done again. The voters resume the Flow from the saved checkpoint, b not replayed.
+   */
+  @Test
+  void onGaleraASaveCommittedFirstIsKeptAndTheDeletionFollows() throws Exception {
+    saveRacingDeletionAcrossMembers(true);
+  }
+
+  /**
+   * A fenced save by an executor on member 1 races the voters' deletion of its node on member 2. The save after
+   * step b of a {@link ClusterItThreeStepFlow} is held at its COMMIT; then the saver loses its database, but for
+   * that held connection: its heartbeats stop, and the two voters, with the quorum of two, delete its node. Their
+   * delete hook unlocks the Flow's resource, which the save fences, and is held at its COMMIT too. Galera doesn't
+   * replicate row locks, so both wrote the resource's row, each on its own member. The first released commits; the
+   * other's COMMIT fails with error 1213. Either way the Flow is owned by exactly one side at a time: a save
+   * committed after the deletion would be a stale owner's write.
+   *
+   * @param saveWins whether the save's COMMIT is released first
+   */
+  private void saveRacingDeletionAcrossMembers(boolean saveWins) throws Exception {
+    MySQLConnectOptions member2 = galeraMember2();
+    EphemraConfig quorumOfTwo = FAST.toBuilder().minQuorum(2).build();
+    String deleteHook = TABLES.render("DELETE FROM {executor_node} WHERE ephemeral_node_id = ?");
+    try (FaultProxy votersProxy = new FaultProxy(member2.getHost(), member2.getPort())) {
+      MySQLConnectOptions proxied =
+          new MySQLConnectOptions(member2).setHost("127.0.0.1").setPort(votersProxy.port());
+      Pool votersPool =
+          MySQLBuilder.pool().with(new PoolOptions().setMaxSize(16)).connectingTo(proxied).using(vertx).build();
+      List<ClusterExecutor> voters = new ArrayList<>();
+      try {
+        FaultProxy.Hold deletion = votersProxy.holdCommit(deleteHook);
+        for (String voterId : List.of("it-voter-1", "it-voter-2")) {
+          ClusterExecutor voter =
+              configured(votersPool, voterId)
+                  .flowTypes(ClusterItThreeStepFlow.class)
+                  .ephemraConfig(quorumOfTwo)
+                  .build();
+          voter.engine().registerEventProfile(ClusterItBrokenCleanup.class);
+          voters.add(voter);
+          voter.start().get(30, TimeUnit.SECONDS);
+        }
+        ClusterExecutor voter = voters.get(0);
+        withProxiedExecutor(
+            Objects.requireNonNull(options),
+            "it-saver",
+            proxy -> {},
+            // Not retried: a refused save stays refused, with its 1213, rather than failing again on the outage
+            builder ->
+                builder
+                    .flowTypes(ClusterItThreeStepFlow.class)
+                    .ephemraConfig(quorumOfTwo)
+                    .retry(RetryPolicy.NONE),
+            (saver, proxy) -> {
+              ClusterItThreeStepFlow.reset();
+              ClusterExecutor.Node node = Objects.requireNonNull(saver.currentNode());
+              AtomicReference<FaultProxy.Hold> save = new AtomicReference<>();
+              // The voters' run of b, if they replay it, waits: the refused save's effects are checked first
+              CountDownLatch replay = new CountDownLatch(1);
+              ClusterItThreeStepFlow.BEFORE_RETURNING.put(
+                  "b",
+                  () -> {
+                    save.set(proxy.holdCommit(SAVE));
+                    ClusterItThreeStepFlow.BEFORE_RETURNING.put("b", () -> awaitQuietly(replay));
+                  });
+              try {
+                FlowFuture<ClusterItThreeStepFlow> running = saver.start(new ClusterItThreeStepFlow());
+                String flowId = running.getFlowId().toString();
+                awaitTrue(() -> save.get() != null, "the save after b armed");
+                FaultProxy.Hold saving = Objects.requireNonNull(save.get());
+                saving.reached.get(30, TimeUnit.SECONDS);
+                // Only now: the Flow's first save, its INSERT, committed before step a ran
+                long flowKey = flowKey(flowId);
+
+                proxy.down();
+                deletion.reached.get(30, TimeUnit.SECONDS);
+                // Neither committed: the saver's node and ownership, the checkpoint after a
+                assertEquals(
+                    1, count("SELECT COUNT(*) FROM {ephemeral_node} WHERE ephemeral_node_id = ?", node.nodeId()));
+                assertEquals(
+                    1,
+                    count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id = ?",
+                        flowKey, node.lockId()));
+                assertEquals("a", threeStepState(Objects.requireNonNull(stored(voter, flowId))).trail);
+
+                if (saveWins) {
+                  saving.release();
+                  awaitTrue(
+                      () -> "ab".equals(threeStepState(Objects.requireNonNull(stored(voter, flowId))).trail),
+                      "the save committed, and replicated to member 2");
+                  // Committed, so its fence matched the saver's lock and generation: it owned the Flow then. Not
+                  // checked further: the other voter's deletion, waiting behind the aborted one, may commit now
+                  // It runs c, but can't save it: its database is down
+                  ExecutionException e =
+                      assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
+                  assertTrue(hasCause(e, FlowPersistenceException.class), causes(e));
+                  deletion.release();
+                } else {
+                  deletion.release();
+                  awaitTrue(
+                      () -> count("SELECT COUNT(*) FROM {ephemeral_node} WHERE ephemeral_node_id = ?",
+                          node.nodeId()) == 0,
+                      "the node deleted, and the deletion replicated to member 1");
+                  saving.release();
+                  ExecutionException e =
+                      assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
+                  assertTrue(hasMySqlError(e, 1213), causes(e));
+                  // Refused: the record is still at the checkpoint after a, whatever the voters do meanwhile
+                  assertEquals("a", threeStepState(Objects.requireNonNull(stored(voter, flowId))).trail);
+                  replay.countDown();
+                }
+
+                // The node deleted, in the delete hook's transaction its executor row and lock
+                awaitTrue(
+                    () -> count("SELECT COUNT(*) FROM {ephemeral_node} WHERE ephemeral_node_id = ?",
+                        node.nodeId()) == 0,
+                    "the node deleted");
+                assertEquals(
+                    0, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", node.nodeId()));
+                assertEquals(0, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", node.lockId()));
+
+                awaitTrue(() -> status(voter, flowId) == FlowStatus.FINISHED, "finished by a voter");
+                assertEquals("abc", threeStepState(Objects.requireNonNull(stored(voter, flowId))).trail);
+                assertEquals(1, ClusterItThreeStepFlow.A_RUNS.get(), "step a");
+                // A refused save's step replayed; a committed one's next step run by both, saved by the voters
+                assertEquals(saveWins ? 1 : 2, ClusterItThreeStepFlow.B_RUNS.get(), "step b");
+                assertEquals(saveWins ? 2 : 1, ClusterItThreeStepFlow.C_RUNS.get(), "step c");
+                assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+                awaitTrue(
+                    () -> voters.stream().allMatch(each -> each.reservedFlows() == 0), "reservations settled");
+              } finally {
+                replay.countDown();
+              }
+            });
+      } finally {
+        votersProxy.releaseHolds();
+        for (ClusterExecutor voter : voters) {
+          voter.shutdown().get(60, TimeUnit.SECONDS);
+        }
+        await(votersPool.close());
+      }
+    }
+  }
+
+  /** Whether {@code error} or one of its causes is a MySQL error with {@code code}. */
+  private static boolean hasMySqlError(Throwable error, int code) {
+    Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (Throwable cause = error; cause != null && seen.add(cause); cause = cause.getCause()) {
+      if (cause instanceof MySQLException && ((MySQLException) cause).getErrorCode() == code) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static void awaitQuietly(CountDownLatch latch) {
+    try {
+      if (!latch.await(60, TimeUnit.SECONDS)) {
+        throw new IllegalStateException("not opened");
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(e);
+    }
   }
 
   /** Finished with each step run once, nothing left held. */
