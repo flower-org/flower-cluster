@@ -88,6 +88,9 @@ import org.junit.jupiter.api.Timeout;
  * <p>Runs only when {@code FLOWER_MYSQL_HOST} is set; also reads {@code FLOWER_MYSQL_PORT} (3306), {@code
  * FLOWER_MYSQL_DATABASE}, {@code FLOWER_MYSQL_USER} and {@code FLOWER_MYSQL_PASSWORD} (all {@code flower} by
  * default). It drops and recreates its tables, all prefixed {@code cluster_it_}, so use a scratch database.
+ *
+ * <p>The Galera tests also need {@code FLOWER_GALERA_HOST_2} (and {@code FLOWER_GALERA_PORT_2}, by default the
+ * first member's port): a second member of the same cluster as {@code FLOWER_MYSQL_HOST}.
  */
 @Timeout(value = 120, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 public class ClusterExecutorIT {
@@ -985,6 +988,104 @@ public class ClusterExecutorIT {
         });
   }
 
+  // ---------------- Galera: races across members ----------------
+
+  /** Member 1 commits its acquisition first: member 2's, certified after it, is refused. */
+  @Test
+  void onGaleraAnAcquisitionCommittedFirstOnMember1Wins() throws Exception {
+    acquisitionRaceAcrossMembers(true);
+  }
+
+  /** Member 2 commits its acquisition first: member 1's, certified after it, is refused. */
+  @Test
+  void onGaleraAnAcquisitionCommittedFirstOnMember2Wins() throws Exception {
+    acquisitionRaceAcrossMembers(false);
+  }
+
+  /**
+   * Two executors, each connected to its own Galera member, pick up the same released Flow. Each acquisition locks
+   * the Flow's resource on its own member, where nothing else holds it: Galera doesn't replicate row locks, so both
+   * reach their COMMIT, held there by their proxies. The first released commits; when its write set reaches the
+   * other member, it conflicts with the other acquisition, whose COMMIT fails with error 1213: a known rollback, so
+   * the loser owns nothing, drops its reservation, and never runs the Flow. The winner finishes it.
+   *
+   * <p>The held COMMITs keep their nodes' rows locked, by the acquisitions' fences, so their heartbeats wait: a
+   * longer expiry keeps the nodes alive meanwhile.
+   *
+   * @param member1Wins whether member 1's COMMIT is released first
+   */
+  private void acquisitionRaceAcrossMembers(boolean member1Wins) throws Exception {
+    String host2 = System.getenv("FLOWER_GALERA_HOST_2");
+    assumeTrue(host2 != null, "FLOWER_GALERA_HOST_2 not set");
+    MySQLConnectOptions member1 = Objects.requireNonNull(options);
+    MySQLConnectOptions member2 =
+        connectOptions(host2)
+            .setPort(Integer.parseInt(env("FLOWER_GALERA_PORT_2", String.valueOf(member1.getPort()))));
+    EphemraConfig patient = FAST.toBuilder().expiryThreshold(Duration.ofSeconds(10)).build();
+    AtomicReference<FaultProxy.Hold> commit1 = new AtomicReference<>();
+    AtomicReference<FaultProxy.Hold> commit2 = new AtomicReference<>();
+    withProxiedExecutor(
+        member1,
+        "it-member-1",
+        proxy -> commit1.set(proxy.holdCommit(PICK_UP)),
+        builder -> builder.ephemraConfig(patient),
+        (onMember1, proxy1) ->
+            withProxiedExecutor(
+                member2,
+                "it-member-2",
+                proxy -> commit2.set(proxy.holdCommit(PICK_UP)),
+                builder -> builder.ephemraConfig(patient),
+                (onMember2, proxy2) -> {
+                  String flowId = releasedFlow();
+                  long flowKey = flowKey(flowId);
+                  FaultProxy.Hold held1 = Objects.requireNonNull(commit1.get());
+                  FaultProxy.Hold held2 = Objects.requireNonNull(commit2.get());
+                  held1.reached.get(30, TimeUnit.SECONDS);
+                  held2.reached.get(30, TimeUnit.SECONDS);
+                  // Both acquired it on their own member, neither committed
+                  assertEquals(1, onMember1.reservedFlows());
+                  assertEquals(1, onMember2.reservedFlows());
+                  assertEquals(
+                      0,
+                      count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id IS NOT NULL",
+                          flowKey));
+
+                  ClusterExecutor winner = member1Wins ? onMember1 : onMember2;
+                  ClusterExecutor loser = member1Wins ? onMember2 : onMember1;
+                  ClusterExecutor.Node winnerNode = Objects.requireNonNull(winner.currentNode());
+                  // The winner keeps the Flow in step b until its ownership is checked: it finishes it in ms
+                  CountDownLatch gate = new CountDownLatch(1);
+                  ClusterItFlow.bGate = gate;
+                  try {
+                    (member1Wins ? held1 : held2).release();
+                    awaitTrue(
+                        () -> count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id = ?",
+                            flowKey, winnerNode.lockId()) == 1,
+                        "acquired by the winner");
+                    (member1Wins ? held2 : held1).release();
+                    awaitTrue(() -> loser.reservedFlows() == 0, "the loser's acquisition refused");
+                    assertEquals(
+                        1,
+                        count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id = ?",
+                            flowKey, winnerNode.lockId()),
+                        "still the winner's");
+                    gate.countDown();
+                  } finally {
+                    gate.countDown();
+                    ClusterItFlow.bGate = null;
+                  }
+
+                  awaitTrue(() -> status(winner, flowId) == FlowStatus.FINISHED, "finished by the winner");
+                  long rounds = loser.pickUpRounds();
+                  awaitTrue(() -> loser.pickUpRounds() >= rounds + 5, "pick-up rounds of the loser");
+                  assertEquals("ab", finalState(Objects.requireNonNull(stored(winner, flowId))).trail);
+                  assertEquals(1, ClusterItFlow.A_RUNS.get(), "step a");
+                  assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b: by the winner only");
+                  assertSettled(winner, flowId);
+                  assertEquals(0, loser.reservedFlows());
+                }));
+  }
+
   /** Finished with each step run once, nothing left held. */
   private static void assertFinishedOnce(ClusterExecutor executor, String flowId) throws Exception {
     assertEquals("ab", finalState(Objects.requireNonNull(stored(executor, flowId))).trail);
@@ -1155,7 +1256,17 @@ public class ClusterExecutorIT {
   private void withProxiedExecutor(
       Consumer<FaultProxy> beforeStart, Consumer<ClusterExecutor.Builder> configure, ProxiedExecutorTest test)
       throws Exception {
-    MySQLConnectOptions direct = Objects.requireNonNull(options);
+    withProxiedExecutor(Objects.requireNonNull(options), "it-proxied", beforeStart, configure, test);
+  }
+
+  /** {@link #withProxiedExecutor}, with the executor {@code executorId}, its proxy in front of {@code direct}. */
+  private void withProxiedExecutor(
+      MySQLConnectOptions direct,
+      String executorId,
+      Consumer<FaultProxy> beforeStart,
+      Consumer<ClusterExecutor.Builder> configure,
+      ProxiedExecutorTest test)
+      throws Exception {
     try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
       MySQLConnectOptions proxied = new MySQLConnectOptions(direct).setHost("127.0.0.1").setPort(proxy.port());
       Pool proxiedPool =
@@ -1163,7 +1274,7 @@ public class ClusterExecutorIT {
       try {
         beforeStart.accept(proxy);
         ClusterExecutor.Builder builder =
-            configured(proxiedPool, "it-proxied").sweepInterval(Duration.ofMinutes(10));
+            configured(proxiedPool, executorId).sweepInterval(Duration.ofMinutes(10));
         configure.accept(builder);
         ClusterExecutor executor = builder.build();
         // ClusterItThreeStepFlow's; unused by the other FlowTypes
