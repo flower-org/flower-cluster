@@ -1,0 +1,414 @@
+package com.flower.cluster;
+
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
+import javax.annotation.Nullable;
+
+/**
+ * A TCP proxy in front of a MySQL server, for tests, that can lose a transaction's commit acknowledgement: the
+ * client's {@code COMMIT} finds its connection closed, so it can't tell whether the transaction committed.
+ *
+ * <p>Armed with a {@link Fault} and a marker, it picks the next transaction on any of its connections that sends a
+ * statement containing the marker (as a query, or a statement prepared or executed), and when that transaction
+ * sends {@code COMMIT}. A transaction that rolls back instead, or whose connection closes, hands the arming on to the
+ * next one with the marker. On {@code COMMIT}:
+ *
+ * <ul>
+ *   <li>{@link Fault#DROP_COMMIT}: closes both sides without forwarding it, so the server rolls back;
+ *   <li>{@link Fault#LOSE_COMMIT_REPLY}: forwards it, waits for the server's reply, and closes both sides without
+ *       forwarding it. The reply must be OK, so the commit has happened: an error (e.g. a Galera certification
+ *       failure, 1213) fails the arming's future with it, as the test wouldn't be testing what it means to.
+ * </ul>
+ *
+ * <p>It can also {@link #hold} a statement: the first one containing a marker, on any connection, is held before
+ * it's forwarded, until the test releases it. E.g. to keep a recovery's release from reaching the database while
+ * the test checks what happens meanwhile.
+ *
+ * <p>It reads the MySQL protocol's packets without TLS or compression, Vert.x's defaults: commands are the packets
+ * with sequence number 0. Each arming applies once. Everything else passes through unchanged.
+ */
+final class FaultProxy implements AutoCloseable {
+  enum Fault {
+    /** The commit never reaches the server: it rolls back the transaction when the connection closes. */
+    DROP_COMMIT,
+    /** The server commits; its reply is lost. */
+    LOSE_COMMIT_REPLY
+  }
+
+  private static final int COM_QUERY = 0x03;
+  private static final int COM_STMT_PREPARE = 0x16;
+  private static final int COM_STMT_EXECUTE = 0x17;
+
+  /** An arming, waiting for its transaction; {@code applied} completes once it has cut the connection. */
+  private static final class Armed {
+    final Fault fault;
+    final String marker;
+    final CompletableFuture<Void> applied = new CompletableFuture<>();
+
+    Armed(Fault fault, String marker) {
+      this.fault = fault;
+      this.marker = marker;
+    }
+  }
+
+  private final String targetHost;
+  private final int targetPort;
+  private final ServerSocket listener;
+  private final AtomicReference<Armed> armed = new AtomicReference<>();
+  private final AtomicReference<Hold> holding = new AtomicReference<>();
+  private final Set<Hold> holds = ConcurrentHashMap.newKeySet();
+  private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
+
+  FaultProxy(String targetHost, int targetPort) throws IOException {
+    this.targetHost = targetHost;
+    this.targetPort = targetPort;
+    this.listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+    Thread acceptor = new Thread(this::accept, "fault-proxy-accept");
+    acceptor.setDaemon(true);
+    acceptor.start();
+  }
+
+  /** The local port to connect to, on the loopback address. */
+  int port() {
+    return listener.getLocalPort();
+  }
+
+  /**
+   * Arms {@code fault} for the next transaction sending {@code marker}.
+   *
+   * @return completes once the fault has been applied: the connection is cut
+   * @throws IllegalStateException if it's armed already
+   */
+  CompletableFuture<Void> arm(Fault fault, String marker) {
+    Armed arming = new Armed(fault, marker);
+    if (!armed.compareAndSet(null, arming)) {
+      throw new IllegalStateException("Already armed");
+    }
+    return arming.applied;
+  }
+
+  /** A held statement: {@link #reached} once it's held; forwarded once {@link #release}d. */
+  static final class Hold {
+    final String marker;
+    final CompletableFuture<Void> reached = new CompletableFuture<>();
+    private final CountDownLatch released = new CountDownLatch(1);
+
+    Hold(String marker) {
+      this.marker = marker;
+    }
+
+    /** Forwards the held statement, or lets the next one with the marker through. */
+    void release() {
+      released.countDown();
+    }
+
+    void await() throws IOException {
+      try {
+        released.await();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted while held", e);
+      }
+    }
+  }
+
+  /**
+   * Holds the next statement containing {@code marker}, on any connection, before forwarding it.
+   *
+   * @throws IllegalStateException if a hold is set already
+   */
+  Hold hold(String marker) {
+    Hold hold = new Hold(marker);
+    if (!holding.compareAndSet(null, hold)) {
+      throw new IllegalStateException("Already holding");
+    }
+    holds.add(hold);
+    return hold;
+  }
+
+  /** Releases every hold, e.g. before shutting down what's using the proxy. */
+  void releaseHolds() {
+    for (Hold hold : holds) {
+      hold.release();
+    }
+  }
+
+  @Override
+  public void close() throws IOException {
+    releaseHolds();
+    listener.close();
+    for (Socket socket : sockets) {
+      closeQuietly(socket);
+    }
+  }
+
+  private void accept() {
+    while (!listener.isClosed()) {
+      try {
+        Socket client = listener.accept();
+        Socket server = new Socket(targetHost, targetPort);
+        client.setTcpNoDelay(true);
+        server.setTcpNoDelay(true);
+        sockets.add(client);
+        sockets.add(server);
+        new Link(client, server).start();
+      } catch (IOException e) {
+        // Closed, or the server refused: the client sees its connection fail
+      }
+    }
+  }
+
+  /** One proxied connection: a pump each way. */
+  private final class Link {
+    final Socket client;
+    final Socket server;
+    /** Statements prepared on this connection, by id: an execute names its statement by id. */
+    final Map<Long, String> prepared = new ConcurrentHashMap<>();
+    /** The SQL of a prepare whose reply, with its id, hasn't come yet. */
+    @Nullable volatile String pendingPrepare;
+    boolean inTransaction;
+    /** The arming this connection's current transaction took. */
+    @Nullable Armed taken;
+    /** Set once the COMMIT went through under LOSE_COMMIT_REPLY: the next server packet is its reply. */
+    @Nullable volatile Armed losingReply;
+
+    Link(Socket client, Socket server) {
+      this.client = client;
+      this.server = server;
+    }
+
+    void start() {
+      Thread up = new Thread(this::clientToServer, "fault-proxy-up");
+      Thread down = new Thread(this::serverToClient, "fault-proxy-down");
+      up.setDaemon(true);
+      down.setDaemon(true);
+      up.start();
+      down.start();
+    }
+
+    private void clientToServer() {
+      try (InputStream in = client.getInputStream();
+          OutputStream out = server.getOutputStream()) {
+        while (true) {
+          byte[] packet = readPacket(in);
+          if (isCommand(packet)) {
+            holdIfMarked(packet);
+            if (!onCommand(packet)) {
+              return;
+            }
+          }
+          out.write(packet);
+          out.flush();
+        }
+      } catch (IOException e) {
+        // Either side closed
+      } finally {
+        // Closed mid-transaction: rolled back
+        giveBack();
+        cut();
+      }
+    }
+
+    private void serverToClient() {
+      try (InputStream in = server.getInputStream();
+          OutputStream out = client.getOutputStream()) {
+        while (true) {
+          byte[] packet = readPacket(in);
+          Armed losing = losingReply;
+          if (losing != null) {
+            // The COMMIT's reply: lost
+            cut();
+            if (payloadLength(packet) > 0 && packet[4] == 0) {
+              // OK: committed
+              losing.applied.complete(null);
+            } else {
+              losing.applied.completeExceptionally(
+                  new IllegalStateException("COMMIT didn't succeed: " + reply(packet)));
+            }
+            return;
+          }
+          String sql = pendingPrepare;
+          if (sql != null && sequence(packet) == 1) {
+            pendingPrepare = null;
+            // COM_STMT_PREPARE_OK: 0x00, then the statement id
+            if (payloadLength(packet) >= 5 && packet[4] == 0) {
+              prepared.put(readUint32(packet, 5), sql);
+            }
+          }
+          out.write(packet);
+          out.flush();
+        }
+      } catch (IOException e) {
+        // Either side closed
+      } finally {
+        cut();
+      }
+    }
+
+    /** Waits for the hold's release if the packet is the statement it's waiting for. */
+    private void holdIfMarked(byte[] packet) throws IOException {
+      Hold hold = holding.get();
+      if (hold == null) {
+        return;
+      }
+      String sql = sqlOf(packet);
+      if (sql != null && sql.contains(hold.marker) && holding.compareAndSet(hold, null)) {
+        hold.reached.complete(null);
+        hold.await();
+      }
+    }
+
+    /** The SQL a command sends: a query's, a prepare's, or the prepared statement an execute runs. */
+    @Nullable
+    private String sqlOf(byte[] packet) {
+      int command = packet[4] & 0xff;
+      if (command == COM_QUERY || command == COM_STMT_PREPARE) {
+        return text(packet, 5);
+      }
+      if (command == COM_STMT_EXECUTE && payloadLength(packet) >= 5) {
+        return prepared.get(readUint32(packet, 5));
+      }
+      return null;
+    }
+
+    /** Tracks the transaction; applies a fault on its COMMIT. False if the packet mustn't be forwarded. */
+    private boolean onCommand(byte[] packet) {
+      int command = packet[4] & 0xff;
+      if (command == COM_QUERY) {
+        String sql = text(packet, 5);
+        String statement = sql.strip().toUpperCase(Locale.ROOT);
+        if (statement.equals("BEGIN") || statement.startsWith("START TRANSACTION")) {
+          giveBack();
+          inTransaction = true;
+        } else if (statement.equals("COMMIT")) {
+          Armed fault = taken;
+          inTransaction = false;
+          taken = null;
+          if (fault != null) {
+            if (fault.fault == Fault.DROP_COMMIT) {
+              cut();
+              fault.applied.complete(null);
+              return false;
+            }
+            losingReply = fault;
+          }
+        } else if (statement.equals("ROLLBACK")) {
+          // E.g. a write retried after a deadlock: its retry is the transaction to cut
+          giveBack();
+          inTransaction = false;
+        } else {
+          sent(sql);
+        }
+      } else if (command == COM_STMT_PREPARE) {
+        String sql = text(packet, 5);
+        pendingPrepare = sql;
+        sent(sql);
+      } else if (command == COM_STMT_EXECUTE && payloadLength(packet) >= 5) {
+        String sql = prepared.get(readUint32(packet, 5));
+        if (sql != null) {
+          sent(sql);
+        }
+      }
+      return true;
+    }
+
+    /** A statement of the current transaction: takes the arming if it carries the marker. */
+    private void sent(String sql) {
+      Armed arming = armed.get();
+      if (inTransaction && taken == null && arming != null && sql.contains(arming.marker)
+          && armed.compareAndSet(arming, null)) {
+        taken = arming;
+      }
+    }
+
+    /** The current transaction won't commit: its arming waits for the next transaction with the marker. */
+    private void giveBack() {
+      Armed arming = taken;
+      taken = null;
+      if (arming != null) {
+        armed.compareAndSet(null, arming);
+      }
+    }
+
+    private void cut() {
+      closeQuietly(client);
+      closeQuietly(server);
+      sockets.remove(client);
+      sockets.remove(server);
+    }
+  }
+
+  /** A whole packet: its 4-byte header (3-byte length, sequence number), then its payload. */
+  private static byte[] readPacket(InputStream in) throws IOException {
+    byte[] header = in.readNBytes(4);
+    if (header.length < 4) {
+      throw new EOFException();
+    }
+    int length = (header[0] & 0xff) | (header[1] & 0xff) << 8 | (header[2] & 0xff) << 16;
+    byte[] packet = new byte[4 + length];
+    System.arraycopy(header, 0, packet, 0, 4);
+    if (in.readNBytes(packet, 4, length) < length) {
+      throw new EOFException();
+    }
+    return packet;
+  }
+
+  /** A reply, for messages: OK, or an error's code, state and message. */
+  private static String reply(byte[] packet) {
+    if (payloadLength(packet) == 0) {
+      return "an empty packet";
+    }
+    int first = packet[4] & 0xff;
+    if (first != 0xff || payloadLength(packet) < 3) {
+      return String.format("a packet starting 0x%02x", first);
+    }
+    int code = (packet[5] & 0xff) | (packet[6] & 0xff) << 8;
+    // After the code: '#', the 5-character SQL state, then the message
+    return "error " + code + ": " + text(packet, Math.min(packet.length, 7));
+  }
+
+  private static int payloadLength(byte[] packet) {
+    return packet.length - 4;
+  }
+
+  private static int sequence(byte[] packet) {
+    return packet[3] & 0xff;
+  }
+
+  /** A client packet starting a command: sequence number 0, as no handshake or auth packet has. */
+  private static boolean isCommand(byte[] packet) {
+    return sequence(packet) == 0 && payloadLength(packet) > 0;
+  }
+
+  private static String text(byte[] packet, int offset) {
+    return new String(packet, offset, packet.length - offset, StandardCharsets.UTF_8);
+  }
+
+  private static long readUint32(byte[] packet, int offset) {
+    return (packet[offset] & 0xffL)
+        | (packet[offset + 1] & 0xffL) << 8
+        | (packet[offset + 2] & 0xffL) << 16
+        | (packet[offset + 3] & 0xffL) << 24;
+  }
+
+  private static void closeQuietly(Socket socket) {
+    try {
+      socket.close();
+    } catch (IOException e) {
+      // Closing anyway
+    }
+  }
+}

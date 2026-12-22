@@ -26,6 +26,7 @@ import com.flower.persistence.PersistentStateMapping;
 import com.flower.persistence.StoredFlow;
 import com.flower.persistence.anno.Persist;
 import com.flower.persistence.anno.Persistent;
+import com.flower.persistence.mysql.CommitOutcomeUnknownException;
 import com.flower.persistence.mysql.MySqlFlowStore;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
@@ -38,10 +39,14 @@ import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Transaction;
 import io.vertx.sqlclient.Tuple;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -51,6 +56,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import javax.annotation.Nullable;
@@ -391,6 +397,204 @@ public class ClusterExecutorIT {
     }
   }
 
+  // ---------------- Unknown commit outcomes ----------------
+
+  /** The create's transaction: the first save's INSERT. */
+  private static final String CREATE = "INSERT INTO " + ClusterTables.quote(TABLES.flows().flow());
+
+  /** The pick-up's transaction: its read of the Flow's row, {@code MySqlFlowStore.getForUpdate}. */
+  private static final String PICK_UP = "WHERE flow_key = ? FOR UPDATE";
+
+  /**
+   * F-Locker's fence, on its resource table: after a pick-up's lost commit, the first is recovery's release.
+   * Ephemra's node fence sends the same {@code SET}, on its node table.
+   */
+  private static final String FENCE = TABLES.render("UPDATE {flocker_resource} SET fence_count = fence_count + 1");
+
+  /**
+   * A create whose commit happened, its acknowledgement lost: the Flow exists, owned by the tentative token, and the
+   * start fails. Recovery releases exactly that token when the execution ends, so the Flow is picked up and finished
+   * from its first checkpoint: before step a, so each step runs once. The sweep is off: only recovery releases it.
+   */
+  @Test
+  void aCreateWhoseCommitReplyIsLostIsReleasedAndResumed() throws Exception {
+    withProxy(
+        FaultProxy.Fault.LOSE_COMMIT_REPLY,
+        CREATE,
+        (executor, fault, hold) -> {
+          FlowFuture<ClusterItFlow> running = executor.start(new ClusterItFlow(1));
+          ExecutionException e =
+              assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
+          assertTrue(hasCause(e, CommitOutcomeUnknownException.class), causes(e));
+          fault.get(30, TimeUnit.SECONDS);
+          String flowId = running.getFlowId().toString();
+
+          awaitTrue(() -> status(executor, flowId) == FlowStatus.FINISHED, "finished after recovery");
+          assertEquals("ab", finalState(Objects.requireNonNull(stored(executor, flowId))).trail);
+          assertEquals(1, ClusterItFlow.A_RUNS.get(), "step a");
+          assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b");
+          assertSettled(executor, flowId);
+        });
+  }
+
+  /**
+   * A create whose COMMIT never reached the server: rolled back, its outcome unknown to the executor. Recovery's
+   * release of the tentative token finds nothing to release. Nothing is left: no record, no resource held.
+   */
+  @Test
+  void aCreateWhoseCommitIsDroppedLeavesNothing() throws Exception {
+    withProxy(
+        FaultProxy.Fault.DROP_COMMIT,
+        CREATE,
+        (executor, fault, hold) -> {
+          FlowFuture<ClusterItFlow> running = executor.start(new ClusterItFlow(1));
+          ExecutionException e =
+              assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
+          assertTrue(hasCause(e, CommitOutcomeUnknownException.class), causes(e));
+          fault.get(30, TimeUnit.SECONDS);
+          String flowId = running.getFlowId().toString();
+
+          awaitTrue(() -> executor.reservedFlows() == 0, "reservation settled");
+          assertEquals(Optional.empty(), executor.store().get(flowId).get());
+          long lockId = Objects.requireNonNull(executor.currentNode()).lockId();
+          assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE lock_id = ?", lockId));
+          assertEquals(0, ClusterItFlow.A_RUNS.get(), "step a");
+          assertEquals(0, ClusterItFlow.B_RUNS.get(), "step b");
+        });
+  }
+
+  /**
+   * A pick-up whose commit happened, its acknowledgement lost: the executor holds the Flow without knowing it. No
+   * execution starts from it; recovery releases exactly the tentative token, and a later pick-up resumes the Flow:
+   * step b runs once. Recovery's release is held while pick-up rounds run, which must not acquire the Flow.
+   */
+  @Test
+  void aPickUpWhoseCommitReplyIsLostIsReleasedAndResumedOnce() throws Exception {
+    pickUpWithUnknownOutcome(FaultProxy.Fault.LOSE_COMMIT_REPLY);
+  }
+
+  /**
+   * A pick-up whose COMMIT never reached the server: rolled back. Recovery's release of the tentative token is a
+   * no-op, but while it's pending, the Flow is unowned and due: pick-up rounds must not acquire it, as the next
+   * acquisition gets the tentative token's generation again, and the pending release would release it. Recovery's
+   * release is held while rounds run, so they would: only the reservation keeps them apart. The Flow is then
+   * resumed once.
+   */
+  @Test
+  void aPickUpWhoseCommitIsDroppedIsAcquiredAgainAndResumedOnce() throws Exception {
+    pickUpWithUnknownOutcome(FaultProxy.Fault.DROP_COMMIT);
+  }
+
+  private void pickUpWithUnknownOutcome(FaultProxy.Fault fault) throws Exception {
+    String flowId = releasedFlow();
+    long flowKey = flowKey(flowId);
+    withProxy(
+        fault,
+        PICK_UP,
+        FENCE,
+        (executor, applied, recovery) -> {
+          applied.get(30, TimeUnit.SECONDS);
+          // Recovery's release, held before its fence reaches the database
+          Objects.requireNonNull(recovery).reached.get(30, TimeUnit.SECONDS);
+          long generation = count("SELECT ownership_generation FROM {flocker_resource} WHERE resource_id = ?", flowKey);
+          long rounds = executor.pickUpRounds();
+          awaitTrue(() -> executor.pickUpRounds() >= rounds + 5, "pick-up rounds while recovery is held");
+          // None acquired it: the uncertain acquisition's reservation still covers the Flow
+          assertEquals(
+              generation,
+              count("SELECT ownership_generation FROM {flocker_resource} WHERE resource_id = ?", flowKey),
+              "acquired while recovery was pending");
+          assertEquals(0, ClusterItFlow.B_RUNS.get(), "step b, while recovery was pending");
+          assertEquals(1, executor.reservedFlows());
+
+          recovery.release();
+          awaitTrue(() -> status(executor, flowId) == FlowStatus.FINISHED, "finished after recovery");
+          assertEquals("ab", finalState(Objects.requireNonNull(stored(executor, flowId))).trail);
+          assertEquals(0, ClusterItFlow.A_RUNS.get(), "step a, run before the pick-up");
+          assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b");
+          assertSettled(executor, flowId);
+        });
+  }
+
+  /**
+   * A test with an executor connected through a {@link FaultProxy}, armed before the executor starts, and holding
+   * the first statement with a marker, if any.
+   */
+  private interface ProxiedTest {
+    void run(ClusterExecutor executor, CompletableFuture<Void> fault, @Nullable FaultProxy.Hold hold)
+        throws Exception;
+  }
+
+  private void withProxy(FaultProxy.Fault fault, String marker, ProxiedTest test) throws Exception {
+    withProxy(fault, marker, null, test);
+  }
+
+  private void withProxy(FaultProxy.Fault fault, String marker, @Nullable String holdMarker, ProxiedTest test)
+      throws Exception {
+    MySQLConnectOptions direct = Objects.requireNonNull(options);
+    try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+      MySQLConnectOptions proxied = new MySQLConnectOptions(direct).setHost("127.0.0.1").setPort(proxy.port());
+      Pool proxiedPool =
+          MySQLBuilder.pool().with(new PoolOptions().setMaxSize(8)).connectingTo(proxied).using(vertx).build();
+      try {
+        CompletableFuture<Void> applied = proxy.arm(fault, marker);
+        FaultProxy.Hold hold = holdMarker == null ? null : proxy.hold(holdMarker);
+        ClusterExecutor.Builder builder =
+            configured(proxiedPool, "it-proxied")
+                // Only recovery may release what the lost commit acquired
+                .sweepInterval(Duration.ofMinutes(10));
+        ClusterExecutor executor = builder.build();
+        try {
+          ClusterItFlow.A_RUNS.set(0);
+          ClusterItFlow.B_RUNS.set(0);
+          executor.start().get(30, TimeUnit.SECONDS);
+          test.run(executor, applied, hold);
+        } finally {
+          // Before its pool closes, and with nothing held, as a failed test may have left it
+          proxy.releaseHolds();
+          executor.shutdown().get(60, TimeUnit.SECONDS);
+        }
+      } finally {
+        await(proxiedPool.close());
+      }
+    }
+  }
+
+  /** A Flow that ran step a, then was released by its executor's shutdown: RUNNING, unowned, soon due. */
+  private String releasedFlow() throws Exception {
+    ClusterExecutor first = started("it-a");
+    String flowId = first.start(new ClusterItFlow(1_000)).getFlowId().toString();
+    awaitTrue(() -> delayed(first, flowId), "saved with a due time");
+    first.shutdown().get(60, TimeUnit.SECONDS);
+    assertEquals(
+        0,
+        count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id IS NOT NULL",
+            flowKey(flowId)));
+    return flowId;
+  }
+
+  /** Nothing left of the finished Flow: no resource, no reservation. */
+  private static void assertSettled(ClusterExecutor executor, String flowId) throws Exception {
+    assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey(flowId)));
+    awaitTrue(() -> executor.reservedFlows() == 0, "reservations settled");
+  }
+
+  private static boolean hasCause(Throwable error, Class<? extends Throwable> type) {
+    Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (Throwable cause = error; cause != null && seen.add(cause); cause = cause.getCause()) {
+      if (type.isInstance(cause)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static String causes(Throwable error) {
+    StringWriter trace = new StringWriter();
+    error.printStackTrace(new PrintWriter(trace));
+    return trace.toString();
+  }
+
   // ---------------- Helpers ----------------
 
   /** The database's connection options, from the environment; shared with {@link CrashingExecutor}. */
@@ -516,6 +720,10 @@ public class ClusterExecutorIT {
 @FlowType(name = "ClusterIT_TwoStep", firstStep = "a")
 @Persistent
 class ClusterItFlow {
+  /** How many times each step ran in this JVM: a resumed Flow runs only what's left. */
+  static final AtomicInteger A_RUNS = new AtomicInteger();
+  static final AtomicInteger B_RUNS = new AtomicInteger();
+
   @State @Persist String trail = "";
   @State @Persist long delayMillis = 1;
 
@@ -528,12 +736,14 @@ class ClusterItFlow {
   @SimpleStepFunction
   static Transition a(
       @InOut(throwIfNull = true) InOutPrm<String> trail, @In long delayMillis, @StepRef Transition b) {
+    A_RUNS.incrementAndGet();
     trail.setOutValue(trail.getInValue() + "a");
     return b.setDelay(Duration.ofMillis(delayMillis));
   }
 
   @SimpleStepFunction
   static Transition b(@InOut(throwIfNull = true) InOutPrm<String> trail, @Terminal Transition end) {
+    B_RUNS.incrementAndGet();
     trail.setOutValue(trail.getInValue() + "b");
     return end;
   }

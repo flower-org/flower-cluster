@@ -50,6 +50,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.logging.Level;
@@ -146,6 +147,8 @@ public final class ClusterExecutor {
   private final AtomicReference<Node> node = new AtomicReference<>();
   private final AtomicBoolean started = new AtomicBoolean();
   private final AtomicBoolean pickingUp = new AtomicBoolean();
+  /** Pick-up rounds completed, for tests: that rounds ran while something was held. */
+  private final AtomicLong pickUpRounds = new AtomicLong();
   private final AtomicBoolean sweeping = new AtomicBoolean();
   /** Guards starting against shutting down: {@link #shuttingDown} and {@link #ephemeralNode}. */
   private final Object lifecycle = new Object();
@@ -549,10 +552,16 @@ public final class ClusterExecutor {
         .onComplete(
             done -> {
               pickingUp.set(false);
+              pickUpRounds.incrementAndGet();
               if (done.failed()) {
                 LOGGER.log(Level.WARNING, "Picking up Flows failed", done.cause());
               }
             });
+  }
+
+  /** How many pick-up rounds have completed, each having read candidates and tried to acquire them. */
+  long pickUpRounds() {
+    return pickUpRounds.get();
   }
 
   /**
