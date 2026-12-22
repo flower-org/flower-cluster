@@ -3,12 +3,14 @@ package com.flower.cluster;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.flocker.mysql.MySqlFLockerEngine;
+import com.flocker.mysql.OwnershipLostException;
 import com.flower.anno.event.Concurrency;
 import com.flower.anno.event.EventFunction;
 import com.flower.anno.event.EventProfileContainer;
@@ -988,6 +990,80 @@ public class ClusterExecutorIT {
           assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b");
           assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey));
           awaitTrue(() -> second.reservedFlows() == 0 && third.reservedFlows() == 0, "reservations settled");
+        });
+  }
+
+  // ---------------- Network partition and reconnection ----------------
+
+  /**
+   * An executor cut off from its database, its process still running, owning a Flow that waits out a delay. It
+   * can't heartbeat, so it loses its node locally, and the voters, with the quorum of two, delete it: their delete
+   * hook releases the Flow and deletes the node's executor row and lock. Reconnected, the executor rejoins as a new
+   * node, with a new lock. Its execution of the Flow, from before, still runs: at its due time it runs step b, and
+   * its save is refused by the fence, as a stale owner's. The voters run no FlowTypes, so nothing finishes the Flow
+   * before that save: the rejoined executor resumes it once the stale execution ends, from its checkpoint, and
+   * finishes it.
+   */
+  @Test
+  void anExecutorReconnectedAfterAPartitionRejoinsAsANewNode() throws Exception {
+    EphemraConfig quorumOfTwo = FAST.toBuilder().minQuorum(2).build();
+    // Voters only: a Flow finished by one of them first would fail the stale save on its version, not the fence
+    ClusterExecutor second = started("it-b", builder -> builder.ephemraConfig(quorumOfTwo).flowTypes());
+    ClusterExecutor third = started("it-c", builder -> builder.ephemraConfig(quorumOfTwo).flowTypes());
+    withProxiedExecutor(
+        proxy -> {},
+        builder -> builder.ephemraConfig(quorumOfTwo),
+        (executor, proxy) -> {
+          ClusterExecutor.Node old = Objects.requireNonNull(executor.currentNode());
+          // Due well after the voters have deleted the node, and the executor has rejoined
+          FlowFuture<ClusterItFlow> stale = executor.start(new ClusterItFlow(10_000));
+          String flowId = stale.getFlowId().toString();
+          awaitTrue(() -> delayed(executor, flowId), "saved with a due time");
+          long flowKey = flowKey(flowId);
+          assertEquals(old.lockId(), count("SELECT lock_id FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+
+          proxy.down();
+          awaitTrue(
+              () -> count("SELECT COUNT(*) FROM {ephemeral_node} WHERE ephemeral_node_id = ?", old.nodeId()) == 0,
+              "the node deleted by the voters");
+          assertEquals(0, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", old.nodeId()));
+          assertEquals(0, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", old.lockId()));
+          assertEquals(
+              1,
+              count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id IS NULL", flowKey),
+              "released, not yet due");
+          assertNull(executor.currentNode(), "lost locally too");
+          assertFalse(stale.getFuture().isDone(), "its execution still waits out the delay");
+
+          proxy.up();
+          awaitTrue(() -> executor.currentNode() != null, "rejoined");
+          ClusterExecutor.Node rejoined = Objects.requireNonNull(executor.currentNode());
+          assertNotEquals(old.nodeId(), rejoined.nodeId(), "a new node");
+          assertNotEquals(old.lockId(), rejoined.lockId(), "with a new lock");
+          assertEquals(
+              1, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", rejoined.nodeId()));
+          assertEquals(1, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", rejoined.lockId()));
+          assertFalse(stale.getFuture().isDone(), "its execution still waits out the delay");
+
+          // Due: the stale execution runs b, and its save is refused
+          ExecutionException e =
+              assertThrows(ExecutionException.class, () -> stale.getFuture().get(30, TimeUnit.SECONDS));
+          assertTrue(hasCause(e, OwnershipLostException.class), causes(e));
+
+          awaitTrue(
+              () -> status(executor, flowId) == FlowStatus.FINISHED,
+              "finished by the rejoined executor, from its checkpoint");
+          assertEquals("ab", finalState(Objects.requireNonNull(stored(executor, flowId))).trail);
+          assertEquals(1, ClusterItFlow.A_RUNS.get(), "step a");
+          assertEquals(2, ClusterItFlow.B_RUNS.get(), "step b: by the stale execution, then by the rejoined executor");
+          assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+          awaitTrue(
+              () -> executor.reservedFlows() == 0 && second.reservedFlows() == 0 && third.reservedFlows() == 0,
+              "reservations settled");
+
+          // The rejoined executor runs new Flows, owned by its new lock
+          assertEquals("ab", executor.start(new ClusterItFlow(1)).getFuture().get(30, TimeUnit.SECONDS).trail);
+          assertEquals(rejoined, executor.currentNode(), "the same node since rejoining");
         });
   }
 
