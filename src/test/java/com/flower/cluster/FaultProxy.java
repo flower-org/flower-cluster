@@ -62,13 +62,32 @@ final class FaultProxy implements AutoCloseable {
     /** Set as the fault is applied, before the cut: see {@link #armThenHold}. */
     @Nullable final Hold then;
     final String marker;
-    final CompletableFuture<Void> applied = new CompletableFuture<>();
+    /** Applications left, this one included: see {@link #arm(Fault, String, int)}. */
+    final int remaining;
+    final CompletableFuture<Void> applied;
 
     Armed(@Nullable Fault fault, @Nullable Hold commitHold, @Nullable Hold then, String marker) {
+      this(fault, commitHold, then, marker, 1, new CompletableFuture<>());
+    }
+
+    private Armed(
+        @Nullable Fault fault,
+        @Nullable Hold commitHold,
+        @Nullable Hold then,
+        String marker,
+        int remaining,
+        CompletableFuture<Void> applied) {
       this.fault = fault;
       this.commitHold = commitHold;
       this.then = then;
       this.marker = marker;
+      this.remaining = remaining;
+      this.applied = applied;
+    }
+
+    /** The same fault, for its next transaction. */
+    Armed next() {
+      return new Armed(fault, null, null, marker, remaining - 1, applied);
     }
   }
 
@@ -104,7 +123,22 @@ final class FaultProxy implements AutoCloseable {
    * @throws IllegalStateException if it's armed already
    */
   CompletableFuture<Void> arm(Fault fault, String marker) {
-    Armed arming = new Armed(fault, null, null, marker);
+    return arm(fault, marker, 1);
+  }
+
+  /**
+   * Arms {@code fault} for each of the next {@code times} transactions sending {@code marker}: each application
+   * arms the next, before its cut, so the cut transaction's retry is the next one cut. A lost reply's fault stops
+   * if its COMMIT didn't succeed, and fails as {@link #arm} does.
+   *
+   * @return completes once the fault has been applied {@code times} times
+   * @throws IllegalStateException if it's armed already
+   */
+  CompletableFuture<Void> arm(Fault fault, String marker, int times) {
+    if (times < 1) {
+      throw new IllegalArgumentException("times must be positive: " + times);
+    }
+    Armed arming = new Armed(fault, null, null, marker, times, new CompletableFuture<>());
     if (!armed.compareAndSet(null, arming)) {
       throw new IllegalStateException("Already armed");
     }
@@ -127,6 +161,21 @@ final class FaultProxy implements AutoCloseable {
     }
     holds.add(then);
     return new ArmedThenHeld(arming.applied, then);
+  }
+
+  /**
+   * Arms {@code fault}'s next application, if any, before it cuts the connection. True if this was its last one,
+   * so its {@code applied} completes; fails {@code applied} if something else was armed meanwhile.
+   */
+  private boolean rearm(Armed fault) {
+    if (fault.remaining <= 1) {
+      return true;
+    }
+    if (!armed.compareAndSet(null, fault.next())) {
+      fault.applied.completeExceptionally(
+          new IllegalStateException("Armed again before the fault's last application"));
+    }
+    return false;
   }
 
   /** Sets {@code fault}'s hold, if any, before it cuts the connection; false if a hold was set already. */
@@ -279,13 +328,16 @@ final class FaultProxy implements AutoCloseable {
           Armed losing = losingReply;
           if (losing != null) {
             // The COMMIT's reply: lost
+            boolean committed = payloadLength(packet) > 0 && packet[4] == 0;
             boolean held = holdThen(losing);
+            boolean last = committed && rearm(losing);
             cut();
             if (!held) {
               losing.applied.completeExceptionally(new IllegalStateException("Already holding"));
-            } else if (payloadLength(packet) > 0 && packet[4] == 0) {
-              // OK: committed
-              losing.applied.complete(null);
+            } else if (committed) {
+              if (last) {
+                losing.applied.complete(null);
+              }
             } else {
               losing.applied.completeExceptionally(
                   new IllegalStateException("COMMIT didn't succeed: " + reply(packet)));
@@ -355,11 +407,12 @@ final class FaultProxy implements AutoCloseable {
           } else if (fault != null) {
             if (fault.fault == Fault.DROP_COMMIT) {
               boolean held = holdThen(fault);
+              boolean last = rearm(fault);
               cut();
-              if (held) {
-                fault.applied.complete(null);
-              } else {
+              if (!held) {
                 fault.applied.completeExceptionally(new IllegalStateException("Already holding"));
+              } else if (last) {
+                fault.applied.complete(null);
               }
               return false;
             }

@@ -859,6 +859,73 @@ public class ClusterExecutorIT {
         });
   }
 
+  /**
+   * Every attempt to release a Flow fails, until {@code releaseAttempts} run out, while the executor stays up: the
+   * Flow is left held by its lock, with no reservation, an orphan nothing picks up. The sweep releases it, with the
+   * node never lost, and the executor resumes it.
+   *
+   * <p>The save after step b is dropped, so the execution ends without finishing its Flow; then each release
+   * attempt is dropped too. Saves and releases both fence the Flow's resource, Ephemra's heartbeats don't: the
+   * proxy cuts exactly these transactions. The sweep is the executor's own, run once by the test rather than by its
+   * timer, so the orphan can be checked first.
+   */
+  @Test
+  void aReleaseGivenUpIsLeftToTheSweep() throws Exception {
+    int releaseAttempts = 3;
+    withProxiedExecutor(
+        proxy -> {},
+        builder -> builder.flowTypes(ClusterItThreeStepFlow.class).releaseAttempts(releaseAttempts),
+        (executor, proxy) -> {
+          ClusterItThreeStepFlow.reset();
+          ClusterExecutor.Node node = Objects.requireNonNull(executor.currentNode());
+          AtomicReference<CompletableFuture<Void>> applied = new AtomicReference<>();
+          ClusterItThreeStepFlow.BEFORE_RETURNING.put(
+              "b", () -> applied.set(proxy.arm(FaultProxy.Fault.DROP_COMMIT, FENCE, 1 + releaseAttempts)));
+          FlowFuture<ClusterItThreeStepFlow> running = executor.start(new ClusterItThreeStepFlow());
+          String flowId = running.getFlowId().toString();
+
+          ExecutionException e =
+              assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
+          assertTrue(hasCause(e, CommitOutcomeUnknownException.class), causes(e));
+          // The save, then every release attempt
+          Objects.requireNonNull(applied.get(), "the proxy wasn't armed").get(30, TimeUnit.SECONDS);
+          awaitTrue(() -> executor.reservedFlows() == 0, "the release given up");
+
+          // An orphan: held by this executor's lock, which nothing picks up, the node never lost
+          long flowKey = flowKey(flowId);
+          long fences = count("SELECT fence_count FROM {flocker_resource} WHERE resource_id = ?", flowKey);
+          long rounds = executor.pickUpRounds();
+          awaitTrue(() -> executor.pickUpRounds() >= rounds + 5, "pick-up rounds with the orphan");
+          assertEquals(
+              1,
+              count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id = ? AND fence_count = ?",
+                  flowKey, node.lockId(), fences),
+              "still held by this executor's lock, untouched");
+          assertEquals(0, executor.reservedFlows());
+          assertEquals(FlowStatus.RUNNING, status(executor, flowId));
+          assertEquals(1, ClusterItThreeStepFlow.B_RUNS.get(), "not resumed: b ran only before its dropped save");
+          assertNodeUp(executor, node);
+
+          executor.sweep();
+          awaitTrue(() -> status(executor, flowId) == FlowStatus.FINISHED, "released by the sweep and resumed");
+          StoredFlow finished = Objects.requireNonNull(stored(executor, flowId));
+          assertEquals("abc", threeStepState(finished).trail);
+          assertEquals(1, ClusterItThreeStepFlow.A_RUNS.get(), "step a");
+          assertEquals(2, ClusterItThreeStepFlow.B_RUNS.get(), "step b: replayed after the dropped save");
+          assertEquals(1, ClusterItThreeStepFlow.C_RUNS.get(), "step c");
+          assertSettled(executor, flowId);
+          assertNodeUp(executor, node);
+        });
+  }
+
+  /** {@code executor} still has {@code node}: established, with its rows and lock, never lost. */
+  private static void assertNodeUp(ClusterExecutor executor, ClusterExecutor.Node node) throws Exception {
+    assertEquals(node, executor.currentNode(), "the same node");
+    assertEquals(1, count("SELECT COUNT(*) FROM {ephemeral_node} WHERE ephemeral_node_id = ?", node.nodeId()));
+    assertEquals(1, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", node.nodeId()));
+    assertEquals(1, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", node.lockId()));
+  }
+
   /** Finished with each step run once, nothing left held. */
   private static void assertFinishedOnce(ClusterExecutor executor, String flowId) throws Exception {
     assertEquals("ab", finalState(Objects.requireNonNull(stored(executor, flowId))).trail);

@@ -118,6 +118,32 @@ public class FaultProxyTest {
     assertTrue(server.commands.contains("Q:UPDATE r SET fence = fence + 1"));
   }
 
+  /** A fault armed several times cuts that many transactions, one after the other; the next one passes. */
+  @Test
+  void aFaultArmedSeveralTimesCutsEachTransaction() throws Exception {
+    for (FaultProxy.Fault fault : FaultProxy.Fault.values()) {
+      server.commands.clear();
+      CompletableFuture<Void> applied = proxy.arm(fault, "marker", 3);
+      for (int i = 1; i <= 3; i++) {
+        assertFalse(applied.isDone(), fault + ": applied after " + (i - 1));
+        try (Client client = new Client(proxy.port())) {
+          client.query("BEGIN");
+          client.query("UPDATE t SET marker = " + i);
+          client.send(3, "COMMIT");
+          assertThrows(EOFException.class, client::reply);
+        }
+      }
+      applied.get(5, TimeUnit.SECONDS);
+      try (Client client = new Client(proxy.port())) {
+        client.query("BEGIN");
+        client.query("UPDATE t SET marker = 4");
+        client.query("COMMIT");
+      }
+      long commits = server.commands.stream().filter("Q:COMMIT"::equals).count();
+      assertEquals(fault == FaultProxy.Fault.DROP_COMMIT ? 1 : 4, commits, fault + ": COMMITs reaching the server");
+    }
+  }
+
   /** The hold set by a fault is in place once the connection is cut: the retry it waits for is held. */
   @Test
   void aFaultHoldsTheRetryOfItsTransaction() throws Exception {
