@@ -14,6 +14,9 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
@@ -32,7 +35,10 @@ import javax.annotation.Nullable;
  *   <li>{@link Fault#LOSE_COMMIT_REPLY}: forwards it, waits for the server's reply, and closes both sides without
  *       forwarding it. The reply must be OK, so the commit has happened: an error (e.g. a Galera certification
  *       failure, 1213) fails the arming's future with it, as the test wouldn't be testing what it means to.
+ *   <li>{@link Fault#SILENT_ROLLBACK}: sends {@code ROLLBACK} in its place, and passes the server's OK back.
  * </ul>
+ *
+ * <p>{@link Fault#HIDDEN_ROLLBACK} applies earlier: right after the statement with the marker has run.
  *
  * <p>It can also {@link #hold} a statement: the first one containing a marker, on any connection, is held before
  * it's forwarded, until the test releases it. E.g. to keep a recovery's release from reaching the database while
@@ -49,12 +55,28 @@ final class FaultProxy implements AutoCloseable {
     /** The commit never reaches the server: it rolls back the transaction when the connection closes. */
     DROP_COMMIT,
     /** The server commits; its reply is lost. */
-    LOSE_COMMIT_REPLY
+    LOSE_COMMIT_REPLY,
+    /**
+     * The server rolls the transaction back instead, and the client gets the rollback's OK: a COMMIT that succeeds
+     * without committing anything.
+     */
+    SILENT_ROLLBACK,
+    /**
+     * Once the statement with the marker has run, before the client's next command, the proxy rolls the transaction
+     * back, and swallows the server's reply: the client isn't told. Its later statements run outside any
+     * transaction, each committing on its own, and its COMMIT succeeds with nothing left to commit. As on Galera,
+     * when a conflict rolls a transaction back and the error goes to a prepared statement's close, which has no
+     * reply.
+     */
+    HIDDEN_ROLLBACK
   }
 
   private static final int COM_QUERY = 0x03;
   private static final int COM_STMT_PREPARE = 0x16;
   private static final int COM_STMT_EXECUTE = 0x17;
+
+  /** A COM_QUERY's payload: {@code ROLLBACK}. */
+  private static final byte[] ROLLBACK = query("ROLLBACK");
 
   /**
    * An arming, waiting for its transaction: a fault, whose {@code applied} completes once it has cut the
@@ -329,6 +351,10 @@ final class FaultProxy implements AutoCloseable {
     @Nullable volatile Armed losingReply;
     /** Whether a statement of it is held: {@link #down} spares it meanwhile. */
     volatile boolean held;
+    /** A {@link Fault#HIDDEN_ROLLBACK} whose statement has run: applied before the next command. */
+    @Nullable Armed hidingRollback;
+    /** Set while the proxy waits for the reply to its own ROLLBACK, which the client mustn't see. */
+    @Nullable volatile CompletableFuture<byte[]> swallowing;
 
     Link(Socket client, Socket server) {
       this.client = client;
@@ -354,10 +380,17 @@ final class FaultProxy implements AutoCloseable {
             return;
           }
           if (isCommand(packet)) {
+            Armed hiding = hidingRollback;
+            if (hiding != null) {
+              hidingRollback = null;
+              rollBackHidden(hiding, out);
+            }
             holdIfMarked(packet);
-            if (!onCommand(packet)) {
+            byte[] forwarded = onCommand(packet);
+            if (forwarded == null) {
               return;
             }
+            packet = forwarded;
           }
           out.write(packet);
           out.flush();
@@ -376,6 +409,13 @@ final class FaultProxy implements AutoCloseable {
           OutputStream out = client.getOutputStream()) {
         while (true) {
           byte[] packet = readPacket(in);
+          CompletableFuture<byte[]> swallowed = swallowing;
+          if (swallowed != null) {
+            // The reply to the proxy's own ROLLBACK
+            swallowing = null;
+            swallowed.complete(packet);
+            continue;
+          }
           Armed losing = losingReply;
           if (losing != null) {
             // The COMMIT's reply: lost
@@ -449,8 +489,12 @@ final class FaultProxy implements AutoCloseable {
       return null;
     }
 
-    /** Tracks the transaction; applies a fault on its COMMIT. False if the packet mustn't be forwarded. */
-    private boolean onCommand(byte[] packet) throws IOException {
+    /**
+     * Tracks the transaction; applies a fault on its COMMIT. Returns the packet to forward in its place: itself, or
+     * a replacement; null if nothing may be forwarded, and the connection is cut.
+     */
+    @Nullable
+    private byte[] onCommand(byte[] packet) throws IOException {
       int command = packet[4] & 0xff;
       if (command == COM_QUERY) {
         String sql = text(packet, 5);
@@ -474,7 +518,17 @@ final class FaultProxy implements AutoCloseable {
               } else if (last) {
                 fault.applied.complete(null);
               }
-              return false;
+              return null;
+            }
+            if (fault.fault == Fault.SILENT_ROLLBACK) {
+              if (rearm(fault)) {
+                fault.applied.complete(null);
+              }
+              return packet(0, ROLLBACK);
+            }
+            if (fault.fault == Fault.HIDDEN_ROLLBACK) {
+              // Applied already, or the marker's statement never ran: the COMMIT goes on
+              return packet;
             }
             losingReply = fault;
           }
@@ -484,6 +538,7 @@ final class FaultProxy implements AutoCloseable {
           inTransaction = false;
         } else {
           sent(sql);
+          ran(sql);
         }
       } else if (command == COM_STMT_PREPARE) {
         String sql = text(packet, 5);
@@ -493,9 +548,47 @@ final class FaultProxy implements AutoCloseable {
         String sql = prepared.get(readUint32(packet, 5));
         if (sql != null) {
           sent(sql);
+          ran(sql);
         }
       }
-      return true;
+      return packet;
+    }
+
+    /** A statement {@code sql} is run: if it's a hidden rollback's, the rollback follows it. */
+    private void ran(String sql) {
+      Armed fault = taken;
+      if (fault != null && fault.fault == Fault.HIDDEN_ROLLBACK && sql.contains(fault.marker)) {
+        taken = null;
+        hidingRollback = fault;
+      }
+    }
+
+    /**
+     * Rolls the transaction back, as the server would on a conflict, before the client's next command: the reply
+     * goes nowhere. The client still thinks it's in the transaction.
+     */
+    private void rollBackHidden(Armed fault, OutputStream out) throws IOException {
+      CompletableFuture<byte[]> reply = new CompletableFuture<>();
+      swallowing = reply;
+      out.write(packet(0, ROLLBACK));
+      out.flush();
+      byte[] rolledBack;
+      try {
+        rolledBack = reply.get(30, TimeUnit.SECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted while rolling back", e);
+      } catch (ExecutionException | TimeoutException e) {
+        throw new IOException("No reply to the hidden ROLLBACK", e);
+      }
+      if (payloadLength(rolledBack) > 0 && rolledBack[4] == 0) {
+        if (rearm(fault)) {
+          fault.applied.complete(null);
+        }
+      } else {
+        fault.applied.completeExceptionally(
+            new IllegalStateException("The hidden ROLLBACK failed: " + reply(rolledBack)));
+      }
     }
 
     /** A statement of the current transaction: takes the arming if it carries the marker. */
@@ -552,6 +645,26 @@ final class FaultProxy implements AutoCloseable {
     int code = (packet[5] & 0xff) | (packet[6] & 0xff) << 8;
     // After the code: '#', the 5-character SQL state, then the message
     return "error " + code + ": " + text(packet, Math.min(packet.length, 7));
+  }
+
+  /** A packet of {@code payload}, numbered {@code sequence}. */
+  private static byte[] packet(int sequence, byte[] payload) {
+    byte[] packet = new byte[4 + payload.length];
+    packet[0] = (byte) payload.length;
+    packet[1] = (byte) (payload.length >> 8);
+    packet[2] = (byte) (payload.length >> 16);
+    packet[3] = (byte) sequence;
+    System.arraycopy(payload, 0, packet, 4, payload.length);
+    return packet;
+  }
+
+  /** A COM_QUERY's payload, sending {@code sql}. */
+  private static byte[] query(String sql) {
+    byte[] text = sql.getBytes(StandardCharsets.UTF_8);
+    byte[] payload = new byte[1 + text.length];
+    payload[0] = COM_QUERY;
+    System.arraycopy(text, 0, payload, 1, text.length);
+    return payload;
   }
 
   private static int payloadLength(byte[] packet) {

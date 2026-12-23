@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -75,6 +76,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -993,6 +995,153 @@ public class ClusterExecutorIT {
         });
   }
 
+  // ---------------- Sustained contention ----------------
+
+  /**
+   * Many Flows picked up by executors of limited capacity, with small pick-up pages, while executors come and go: a
+   * seeder runs step a of each, and is shut down, releasing them all at their checkpoints, due over a short window.
+   * Four executors pick them up; half go straight on from b to c, half hold their execution for a while. Halfway, one
+   * executor is shut down and another joins. On Galera, the executors alternate between two members.
+   *
+   * <p>Every Flow must finish once: FINISHED, with the trail "abc", and as many committed saves as a Flow run
+   * without interruption, so no step's progress committed twice. A step runs again only for executions the shut down
+   * executor still held, at most one step each; step a, never. No executor holds more than its capacity, each one
+   * running takes part, and nothing is left held.
+   */
+  @Test
+  @Timeout(value = 300, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+  void manyFlowsUnderContentionEachFinishOnce() throws Exception {
+    int flowCount = 200;
+    int capacity = 5;
+    String host2 = System.getenv("FLOWER_GALERA_HOST_2");
+    Pool member2 =
+        host2 == null
+            ? null
+            : MySQLBuilder.pool()
+                .with(new PoolOptions().setMaxSize(16))
+                .connectingTo(galeraMember2())
+                .using(vertx)
+                .build();
+    List<ClusterExecutor> running = new ArrayList<>();
+    try {
+      ClusterItLoadFlow.RUNS.clear();
+      ClusterExecutor seeder = loadExecutor(pool, "it-seeder", builder -> {}, running);
+      // A Flow run without interruption: its version counts its committed saves
+      FlowFuture<ClusterItLoadFlow> reference = seeder.start(new ClusterItLoadFlow(-1, 0, 1));
+      assertEquals("abc", reference.getFuture().get(30, TimeUnit.SECONDS).trail);
+      long savesPerFlow =
+          Objects.requireNonNull(stored(seeder, reference.getFlowId().toString())).version();
+      ClusterItLoadFlow.RUNS.clear();
+
+      List<ClusterExecutor> pickers = new ArrayList<>();
+      for (int i = 1; i <= 4; i++) {
+        Pool member = i % 2 == 0 && member2 != null ? member2 : pool;
+        pickers.add(
+            loadExecutor(
+                member,
+                "it-load-" + i,
+                builder -> builder.maxRunning(capacity).pickUpPageSize(3),
+                running));
+      }
+
+      long dueAt = System.currentTimeMillis() + 10_000;
+      List<String> flowIds = new ArrayList<>();
+      for (int id = 0; id < flowCount; id++) {
+        long hold = id % 2 == 0 ? 1 : 200 + (id * 37L) % 600;
+        flowIds.add(
+            seeder.start(new ClusterItLoadFlow(id, dueAt + (id % 20) * 100L, hold)).getFlowId().toString());
+      }
+      for (String flowId : flowIds) {
+        awaitTrue(() -> delayed(seeder, flowId), "Flow " + flowId + " seeded");
+      }
+      assertTrue(System.currentTimeMillis() < dueAt, "seeded before any is due");
+      seeder.shutdown().get(60, TimeUnit.SECONDS);
+      running.remove(seeder);
+
+      Set<ClusterExecutor> tookPart = ConcurrentHashMap.newKeySet();
+      ClusterExecutor stopped = null;
+      ClusterExecutor.Node stoppedNode = null;
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(180);
+      while (ClusterItLoadFlow.finished() < flowCount) {
+        for (ClusterExecutor picker : pickers) {
+          int reserved = picker.reservedFlows();
+          assertTrue(reserved <= capacity, reserved + " reserved, past the capacity");
+          if (reserved > 0) {
+            tookPart.add(picker);
+          }
+        }
+        if (stopped == null && ClusterItLoadFlow.finished() >= flowCount / 2) {
+          stopped = pickers.get(0);
+          stoppedNode = Objects.requireNonNull(stopped.currentNode());
+          stopped.shutdown().get(60, TimeUnit.SECONDS);
+          pickers.remove(stopped);
+          running.remove(stopped);
+          pickers.add(
+              loadExecutor(
+                  member2 != null ? member2 : pool,
+                  "it-load-5",
+                  builder -> builder.maxRunning(capacity).pickUpPageSize(3),
+                  running));
+        }
+        assertTrue(
+            System.nanoTime() < deadline, ClusterItLoadFlow.finished() + " of " + flowCount + " Flows ran c");
+        Thread.sleep(20);
+      }
+      assertNotNull(stopped, "an executor shut down halfway");
+      ClusterExecutor.Node gone = Objects.requireNonNull(stoppedNode);
+
+      ClusterExecutor reader = pickers.get(0);
+      int replays = 0;
+      for (int id = 0; id < flowCount; id++) {
+        String flowId = flowIds.get(id);
+        awaitTrue(() -> status(reader, flowId) == FlowStatus.FINISHED, "Flow " + flowId + " finished");
+        StoredFlow finished = Objects.requireNonNull(stored(reader, flowId));
+        assertEquals("abc", loadState(finished).trail, "Flow " + flowId);
+        assertEquals(savesPerFlow, finished.version(), "committed saves of Flow " + flowId);
+        assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey(flowId)));
+        int[] runs = ClusterItLoadFlow.runs(id);
+        assertEquals(1, runs[0], "step a of Flow " + flowId);
+        assertTrue(runs[1] >= 1 && runs[2] >= 1, "steps b and c of Flow " + flowId);
+        replays += runs[1] - 1 + runs[2] - 1;
+      }
+      assertTrue(replays <= capacity, replays + " steps run again: more than the stopped executor held");
+      assertEquals(0, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", gone.nodeId()));
+      assertEquals(0, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", gone.lockId()));
+      for (ClusterExecutor picker : pickers) {
+        awaitTrue(() -> picker.reservedFlows() == 0, "reservations settled");
+      }
+      assertTrue(tookPart.containsAll(pickers), "every running executor took part");
+      assertTrue(tookPart.contains(stopped), "the stopped executor took part before stopping");
+    } finally {
+      for (ClusterExecutor executor : running) {
+        executor.shutdown().get(60, TimeUnit.SECONDS);
+      }
+      if (member2 != null) {
+        await(member2.close());
+      }
+    }
+  }
+
+  /** A started executor of {@link ClusterItLoadFlow}s on {@code pool}, added to {@code running}. */
+  private static ClusterExecutor loadExecutor(
+      Pool pool, String executorId, Consumer<ClusterExecutor.Builder> configure, List<ClusterExecutor> running)
+      throws Exception {
+    ClusterExecutor.Builder builder = configured(pool, executorId).flowTypes(ClusterItLoadFlow.class);
+    configure.accept(builder);
+    ClusterExecutor executor = builder.build();
+    running.add(executor);
+    executor.start().get(30, TimeUnit.SECONDS);
+    return executor;
+  }
+
+  private static ClusterItLoadFlow loadState(StoredFlow stored) {
+    PersistentStateMapping mapping = Objects.requireNonNull(PersistentStateMapping.of(ClusterItLoadFlow.class));
+    byte[] checkpoint = Objects.requireNonNull(stored.checkpoint(), "missing checkpoint for " + stored.flowId());
+    ClusterItLoadFlow state = new ClusterItLoadFlow();
+    mapping.restore(state, mapping.serializer().deserializeCheckpoint(checkpoint).flowState());
+    return state;
+  }
+
   // ---------------- Network partition and reconnection ----------------
 
   /**
@@ -1851,5 +2000,76 @@ class ClusterItBrokenCleanup {
     if (BROKEN.get()) {
       throw new CleanupFailure();
     }
+  }
+}
+
+/**
+ * A Flow for load: step a, then b once its due time comes, then c after holding its execution for a while, or at
+ * once. Each step adds its letter to the state, and counts its runs by the Flow's id.
+ */
+@FlowType(name = "ClusterIT_Load", firstStep = "a")
+@Persistent
+class ClusterItLoadFlow {
+  /** By the Flow's id: runs of a, b and c, in this JVM. */
+  static final Map<Long, AtomicIntegerArray> RUNS = new ConcurrentHashMap<>();
+
+  @State @Persist long id;
+  /** When b is due, in epoch milliseconds. */
+  @State @Persist long dueAtMillis;
+  /** The delay before c. */
+  @State @Persist long holdMillis = 1;
+  @State @Persist String trail = "";
+
+  ClusterItLoadFlow() {}
+
+  ClusterItLoadFlow(long id, long dueAtMillis, long holdMillis) {
+    this.id = id;
+    this.dueAtMillis = dueAtMillis;
+    this.holdMillis = holdMillis;
+  }
+
+  /** How many Flows ran c. */
+  static int finished() {
+    int count = 0;
+    for (AtomicIntegerArray runs : RUNS.values()) {
+      if (runs.get(2) > 0) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  /** Runs of a, b and c of the Flow {@code id}. */
+  static int[] runs(long id) {
+    AtomicIntegerArray runs = RUNS.getOrDefault(id, new AtomicIntegerArray(3));
+    return new int[] {runs.get(0), runs.get(1), runs.get(2)};
+  }
+
+  private static void ran(long id, int step, String letter, InOutPrm<String> trail) {
+    RUNS.computeIfAbsent(id, ignored -> new AtomicIntegerArray(3)).incrementAndGet(step);
+    trail.setOutValue(trail.getInValue() + letter);
+  }
+
+  @SimpleStepFunction
+  static Transition a(
+      @In long id,
+      @In long dueAtMillis,
+      @InOut(throwIfNull = true) InOutPrm<String> trail,
+      @StepRef Transition b) {
+    ran(id, 0, "a", trail);
+    return b.setDelay(Duration.ofMillis(Math.max(1, dueAtMillis - System.currentTimeMillis())));
+  }
+
+  @SimpleStepFunction
+  static Transition b(
+      @In long id, @In long holdMillis, @InOut(throwIfNull = true) InOutPrm<String> trail, @StepRef Transition c) {
+    ran(id, 1, "b", trail);
+    return c.setDelay(Duration.ofMillis(holdMillis));
+  }
+
+  @SimpleStepFunction
+  static Transition c(@In long id, @InOut(throwIfNull = true) InOutPrm<String> trail, @Terminal Transition end) {
+    ran(id, 2, "c", trail);
+    return end;
   }
 }

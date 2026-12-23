@@ -30,6 +30,10 @@ import org.junit.jupiter.api.Timeout;
  */
 @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 public class FaultProxyTest {
+  /** The faults that cut the connection at COMMIT. */
+  private static final List<FaultProxy.Fault> CUTTING =
+      List.of(FaultProxy.Fault.DROP_COMMIT, FaultProxy.Fault.LOSE_COMMIT_REPLY);
+
   private static final int STATEMENT_ID = 7;
 
   private FakeServer server;
@@ -121,7 +125,7 @@ public class FaultProxyTest {
   /** A fault armed several times cuts that many transactions, one after the other; the next one passes. */
   @Test
   void aFaultArmedSeveralTimesCutsEachTransaction() throws Exception {
-    for (FaultProxy.Fault fault : FaultProxy.Fault.values()) {
+    for (FaultProxy.Fault fault : CUTTING) {
       server.commands.clear();
       CompletableFuture<Void> applied = proxy.arm(fault, "marker", 3);
       for (int i = 1; i <= 3; i++) {
@@ -212,7 +216,7 @@ public class FaultProxyTest {
   /** The hold set by a fault is in place once the connection is cut: the retry it waits for is held. */
   @Test
   void aFaultHoldsTheRetryOfItsTransaction() throws Exception {
-    for (FaultProxy.Fault fault : FaultProxy.Fault.values()) {
+    for (FaultProxy.Fault fault : CUTTING) {
       server.commands.clear();
       FaultProxy.ArmedThenHeld armed = proxy.armThenHold(fault, "marker", "marker");
       try (Client client = new Client(proxy.port())) {
@@ -255,6 +259,56 @@ public class FaultProxyTest {
       assertEquals(0, held.reply()[0]);
     }
     assertEquals(2, server.commands.stream().filter("Q:COMMIT"::equals).count());
+  }
+
+  /** A silent rollback sends ROLLBACK for the COMMIT: the client gets OK, and nothing commits. */
+  @Test
+  void aSilentRollbackAnswersTheCommitWithTheRollbacksOk() throws Exception {
+    CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.SILENT_ROLLBACK, "marker");
+    try (Client client = new Client(proxy.port())) {
+      client.query("BEGIN");
+      client.query("UPDATE t SET marker = 1");
+      client.query("COMMIT");
+    }
+    applied.get(5, TimeUnit.SECONDS);
+    assertEquals(List.of("Q:BEGIN", "Q:UPDATE t SET marker = 1", "Q:ROLLBACK"), server.commands);
+  }
+
+  /**
+   * A hidden rollback follows the marker's statement, before the next command, its reply swallowed: the later
+   * statements and the COMMIT reach the server outside any transaction, and the client is told nothing.
+   */
+  @Test
+  void aHiddenRollbackFollowsTheMarkersStatementUnseen() throws Exception {
+    CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.HIDDEN_ROLLBACK, "marker");
+    try (Client client = new Client(proxy.port())) {
+      client.query("BEGIN");
+      client.query("UPDATE t SET marker = 1");
+      client.query("INSERT INTO u VALUES (1)");
+      client.query("COMMIT");
+    }
+    applied.get(5, TimeUnit.SECONDS);
+    assertEquals(
+        List.of("Q:BEGIN", "Q:UPDATE t SET marker = 1", "Q:ROLLBACK", "Q:INSERT INTO u VALUES (1)", "Q:COMMIT"),
+        server.commands);
+  }
+
+  /** A prepared statement's hidden rollback follows its execution, not its preparation. */
+  @Test
+  void aHiddenRollbackFollowsAPreparedStatementsExecution() throws Exception {
+    CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.HIDDEN_ROLLBACK, "marker");
+    try (Client client = new Client(proxy.port())) {
+      client.query("BEGIN");
+      client.send(0x16, "UPDATE t SET marker = ?");
+      assertEquals(STATEMENT_ID, client.reply()[1]);
+      client.execute(STATEMENT_ID);
+      assertFalse(applied.isDone(), "not before the next command");
+      client.query("COMMIT");
+    }
+    applied.get(5, TimeUnit.SECONDS);
+    assertEquals(
+        List.of("Q:BEGIN", "P:UPDATE t SET marker = ?", "E:" + STATEMENT_ID, "Q:ROLLBACK", "Q:COMMIT"),
+        server.commands);
   }
 
   /** A statement prepared before the transaction, executed in it: matched by its id. */
