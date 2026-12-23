@@ -262,6 +262,18 @@ public class FaultProxyTest {
   }
 
   /** A silent rollback sends ROLLBACK for the COMMIT: the client gets OK, and nothing commits. */
+  /** A rejected query reaches the server as one it rejects; the others, and the connection, go on. */
+  @Test
+  void aRejectedQueryIsForwardedAsOneTheServerRejects() throws Exception {
+    proxy.reject("ROLLBACK");
+    try (Client client = new Client(proxy.port())) {
+      client.query("BEGIN");
+      client.query("ROLLBACK");
+      client.query("SELECT 1");
+    }
+    assertEquals(List.of("Q:BEGIN", "Q:" + FaultProxy.REJECTS + "ROLLBACK", "Q:SELECT 1"), server.commands);
+  }
+
   @Test
   void aSilentRollbackAnswersTheCommitWithTheRollbacksOk() throws Exception {
     CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.SILENT_ROLLBACK, "marker");

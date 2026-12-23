@@ -8,11 +8,14 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -74,9 +77,12 @@ final class FaultProxy implements AutoCloseable {
   private static final int COM_QUERY = 0x03;
   private static final int COM_STMT_PREPARE = 0x16;
   private static final int COM_STMT_EXECUTE = 0x17;
+  private static final int COM_STMT_CLOSE = 0x19;
 
   /** A COM_QUERY's payload: {@code ROLLBACK}. */
   private static final byte[] ROLLBACK = query("ROLLBACK");
+  /** What a {@link #reject}ed query is forwarded as, followed by it. */
+  static final String REJECTS = "FAULTPROXY REJECTS ";
 
   /**
    * An arming, waiting for its transaction: a fault, whose {@code applied} completes once it has cut the
@@ -128,6 +134,10 @@ final class FaultProxy implements AutoCloseable {
   private final Set<Hold> holds = ConcurrentHashMap.newKeySet();
   private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
   private final Set<Link> links = ConcurrentHashMap.newKeySet();
+  private final AtomicInteger linkIds = new AtomicInteger();
+  private final Set<String> rejected = ConcurrentHashMap.newKeySet();
+  /** Every command forwarded, as "connection command": e.g. "3 Q:BEGIN", "3 E:UPDATE ...", "3 C". */
+  private final List<String> forwarded = new CopyOnWriteArrayList<>();
   private volatile boolean down;
   private final AtomicInteger refused = new AtomicInteger();
 
@@ -266,6 +276,14 @@ final class FaultProxy implements AutoCloseable {
     return hold;
   }
 
+  /**
+   * Has the server reject the query {@code sql}, each time any connection sends it, the connection staying open: it's
+   * forwarded as {@code FAULTPROXY REJECTS} and {@code sql}, which fails with a syntax error, 1064.
+   */
+  void reject(String sql) {
+    rejected.add(sql);
+  }
+
   /** Releases every hold, e.g. before shutting down what's using the proxy. */
   void releaseHolds() {
     for (Hold hold : holds) {
@@ -291,6 +309,34 @@ final class FaultProxy implements AutoCloseable {
   /** The database is reachable again: new connections pass, as before {@link #down}. */
   void up() {
     down = false;
+  }
+
+  /**
+   * The commands forwarded to the server, in order, each as its connection's number, then {@code Q:} and a query,
+   * {@code P:} and a statement prepared, {@code E:} and the statement executed, {@code C} for a statement's close,
+   * or the command's code.
+   */
+  List<String> forwarded() {
+    return List.copyOf(forwarded);
+  }
+
+  /** The commands of the connection that sent {@code first} as a query, from that one on. */
+  List<String> forwardedFrom(String first) {
+    List<String> all = forwarded();
+    for (String command : all) {
+      int space = command.indexOf(' ');
+      if (command.substring(space + 1).equals("Q:" + first)) {
+        String connection = command.substring(0, space + 1);
+        List<String> its = new ArrayList<>();
+        for (String other : all.subList(all.indexOf(command), all.size())) {
+          if (other.startsWith(connection)) {
+            its.add(other.substring(connection.length()));
+          }
+        }
+        return its;
+      }
+    }
+    return List.of();
   }
 
   /** How many connections were refused while {@link #down}. */
@@ -349,6 +395,7 @@ final class FaultProxy implements AutoCloseable {
     @Nullable Armed taken;
     /** Set once the COMMIT went through under LOSE_COMMIT_REPLY: the next server packet is its reply. */
     @Nullable volatile Armed losingReply;
+    final int id = linkIds.incrementAndGet();
     /** Whether a statement of it is held: {@link #down} spares it meanwhile. */
     volatile boolean held;
     /** A {@link Fault#HIDDEN_ROLLBACK} whose statement has run: applied before the next command. */
@@ -391,6 +438,7 @@ final class FaultProxy implements AutoCloseable {
               return;
             }
             packet = forwarded;
+            log(packet);
           }
           out.write(packet);
           out.flush();
@@ -496,6 +544,9 @@ final class FaultProxy implements AutoCloseable {
     @Nullable
     private byte[] onCommand(byte[] packet) throws IOException {
       int command = packet[4] & 0xff;
+      if (command == COM_QUERY && rejected.contains(text(packet, 5))) {
+        return packet(0, query(REJECTS + text(packet, 5)));
+      }
       if (command == COM_QUERY) {
         String sql = text(packet, 5);
         String statement = sql.strip().toUpperCase(Locale.ROOT);
@@ -554,6 +605,23 @@ final class FaultProxy implements AutoCloseable {
       return packet;
     }
 
+    private void log(byte[] packet) {
+      int command = packet[4] & 0xff;
+      String entry;
+      if (command == COM_QUERY) {
+        entry = "Q:" + text(packet, 5);
+      } else if (command == COM_STMT_PREPARE) {
+        entry = "P:" + text(packet, 5);
+      } else if (command == COM_STMT_EXECUTE && payloadLength(packet) >= 5) {
+        entry = "E:" + prepared.getOrDefault(readUint32(packet, 5), "?");
+      } else if (command == COM_STMT_CLOSE) {
+        entry = "C";
+      } else {
+        entry = String.format("0x%02x", command);
+      }
+      forwarded.add(id + " " + entry);
+    }
+
     /** A statement {@code sql} is run: if it's a hidden rollback's, the rollback follows it. */
     private void ran(String sql) {
       Armed fault = taken;
@@ -570,7 +638,9 @@ final class FaultProxy implements AutoCloseable {
     private void rollBackHidden(Armed fault, OutputStream out) throws IOException {
       CompletableFuture<byte[]> reply = new CompletableFuture<>();
       swallowing = reply;
-      out.write(packet(0, ROLLBACK));
+      byte[] rollback = packet(0, ROLLBACK);
+      log(rollback);
+      out.write(rollback);
       out.flush();
       byte[] rolledBack;
       try {

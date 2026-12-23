@@ -1511,6 +1511,32 @@ public class ClusterExecutorIT {
     return state;
   }
 
+  // ---------------- Rollbacks the database doesn't report ----------------
+
+  /** F-Locker's lock of a resource, in an acquisition. */
+  private static final String LOCK = TABLES.render("UPDATE {flocker_resource} SET lock_id = ?,");
+
+  /**
+   * An acquisition rolled back unseen right after it locks the Flow's resource, as on Galera when a conflict goes to
+   * a statement's close: its later statements run outside it, and its COMMIT succeeds. The guard fails it, so the
+   * executor doesn't run the Flow it doesn't own; the next round acquires it, and runs it once.
+   */
+  @Test
+  void anAcquisitionRolledBackUnseenIsRetriedNotRun() throws Exception {
+    String flowId = releasedFlow();
+    AtomicReference<CompletableFuture<Void>> applied = new AtomicReference<>();
+    withProxiedExecutor(
+        proxy -> applied.set(proxy.arm(FaultProxy.Fault.HIDDEN_ROLLBACK, LOCK)),
+        builder -> {},
+        (executor, proxy) -> {
+          Objects.requireNonNull(applied.get()).get(30, TimeUnit.SECONDS);
+          awaitTrue(() -> status(executor, flowId) == FlowStatus.FINISHED, "finished");
+          assertEquals("ab", finalState(Objects.requireNonNull(stored(executor, flowId))).trail);
+          assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b: once, by the acquisition that committed");
+          assertSettled(executor, flowId);
+        });
+  }
+
   // ---------------- Shutdown racing an acquisition ----------------
 
   /**

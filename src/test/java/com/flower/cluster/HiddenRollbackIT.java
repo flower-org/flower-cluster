@@ -1,22 +1,30 @@
 package com.flower.cluster;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
+import io.vertx.mysqlclient.MySQLBuilder;
 import io.vertx.mysqlclient.MySQLConnectOptions;
 import io.vertx.mysqlclient.MySQLConnection;
 import io.vertx.mysqlclient.MySQLException;
+import io.vertx.sqlclient.Pool;
+import io.vertx.sqlclient.PoolOptions;
 import io.vertx.sqlclient.PreparedStatement;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Transaction;
 import io.vertx.sqlclient.Tuple;
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
@@ -39,6 +47,9 @@ import org.junit.jupiter.api.Timeout;
  * <p>The Galera tests need {@code FLOWER_GALERA_HOST_2}, as {@link ClusterExecutorIT}'s. The others check, on any
  * database, that {@link FaultProxy}'s {@link FaultProxy.Fault#HIDDEN_ROLLBACK} and {@link
  * FaultProxy.Fault#SILENT_ROLLBACK} do the same, so tests can reproduce it anywhere.
+ *
+ * <p>Then the guard of flower-cluster's transactions ({@link Transactions#run}), against both: a hidden rollback
+ * fails the transaction, and nothing of it commits.
  *
  * <p>Uses {@link ClusterExecutorIT}'s environment, and two tables of its own, {@code cluster_it_hidden_row} and
  * {@code cluster_it_hidden_insert}.
@@ -201,6 +212,262 @@ public class HiddenRollbackIT {
     }
     assertEquals(0, value(direct));
     assertEquals(0, inserted(direct));
+  }
+
+  // ---------------- The guard of flower-cluster's transactions ----------------
+
+  private static final String INSERT = "INSERT INTO " + INSERTED + " VALUES (?)";
+  private static final String GUARD_RELEASE = "Q:RELEASE SAVEPOINT " + Transactions.GUARD;
+
+  /** Updates the row to 2, then inserts 1: two statements, prepared and closed one after the other. */
+  private static Future<Void> updateThenInsert(SqlConnection conn) {
+    return conn.preparedQuery(UPDATE)
+        .execute(Tuple.of(2))
+        .compose(ignored -> conn.preparedQuery(INSERT).execute(Tuple.of(1)))
+        .mapEmpty();
+  }
+
+  /** Undisturbed, both statements commit; the COMMIT comes right after the guard's release. */
+  @Test
+  void theGuardCommitsAnUndisturbedTransaction() throws Exception {
+    MySQLConnectOptions direct = member1();
+    try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+      Pool pool = onePool(proxied(direct, proxy));
+      try {
+        await(Transactions.run(pool, HiddenRollbackIT::updateThenInsert));
+        assertAutocommit(pool);
+      } finally {
+        await(pool.close());
+      }
+      List<String> commands = guardsCommands(proxy);
+      assertEquals("Q:BEGIN", commands.get(1), commands.toString());
+      assertEquals("Q:SAVEPOINT " + Transactions.GUARD, commands.get(2), commands.toString());
+      int release = commands.indexOf(GUARD_RELEASE);
+      assertEquals(
+          List.of(GUARD_RELEASE, "Q:COMMIT", "Q:SET autocommit = 1"),
+          commands.subList(release, release + 3),
+          "nothing between the release and the COMMIT: " + commands);
+    }
+    assertEquals(2, value(direct));
+    assertEquals(1, inserted(direct));
+  }
+
+  /**
+   * A rollback hidden after the first statement: the second runs in a transaction of its own, autocommit being off,
+   * and the guard's release finds its savepoint gone. The transaction fails with {@link HiddenRollbackException},
+   * and nothing of it commits: neither the update, rolled back unseen, nor the insert, rolled back by the guard.
+   */
+  @Test
+  void theGuardFailsATransactionRolledBackUnseenAndCommitsNothingOfIt() throws Exception {
+    MySQLConnectOptions direct = member1();
+    try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+      CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.HIDDEN_ROLLBACK, "UPDATE " + ROW);
+      Pool pool = onePool(proxied(direct, proxy));
+      try {
+        ExecutionException e =
+            assertThrows(
+                ExecutionException.class, () -> await(Transactions.run(pool, HiddenRollbackIT::updateThenInsert)));
+        assertInstanceOf(HiddenRollbackException.class, e.getCause(), String.valueOf(e.getCause()));
+        applied.get(30, TimeUnit.SECONDS);
+        assertAutocommit(pool);
+      } finally {
+        await(pool.close());
+      }
+      List<String> commands = guardsCommands(proxy);
+      int release = commands.indexOf(GUARD_RELEASE);
+      assertTrue(commands.indexOf("E:" + INSERT) < release, "the insert ran before the release: " + commands);
+      List<String> after = commands.subList(release + 1, commands.size());
+      assertTrue(after.contains("Q:ROLLBACK"), "rolled back after the release: " + commands);
+      assertFalse(after.contains("Q:COMMIT"), "never committed: " + commands);
+      assertEquals(
+          "Q:SET autocommit = 1", after.get(after.size() - 1), "autocommit restored last: " + commands);
+    }
+    assertEquals(0, value(direct), "the update rolled back unseen");
+    assertEquals(0, inserted(direct), "the insert after it rolled back by the guard: not committed on its own");
+  }
+
+  /**
+   * A real swallowed conflict, on Galera: the transaction's update on member 2 is rolled back by a commit on member
+   * 1, reported to its statement's close, then it inserts. The guard fails it, and commits nothing of it.
+   */
+  @Test
+  void onGaleraTheGuardFailsATransactionWhoseConflictWasSwallowed() throws Exception {
+    MySQLConnectOptions member2 = member2();
+    awaitSeen(member2, 0, 0);
+    Pool pool = onePool(member2);
+    try {
+      ExecutionException e =
+          assertThrows(
+              ExecutionException.class,
+              () ->
+                  await(Transactions.run(pool, conn -> swallowedConflictThenInsert(conn, member2))));
+      assertInstanceOf(HiddenRollbackException.class, e.getCause(), String.valueOf(e.getCause()));
+      assertAutocommit(pool);
+    } finally {
+      await(pool.close());
+    }
+    assertEquals(1, value(member2), "the winner's");
+    assertEquals(0, inserted(member2), "nothing of the loser's committed");
+  }
+
+  /**
+   * Updates the row to 2, with a statement kept open while member 1 commits a conflicting update, then closed:
+   * the close swallows the conflict. Then inserts 1.
+   */
+  private static Future<Void> swallowedConflictThenInsert(SqlConnection conn, MySQLConnectOptions member2) {
+    return conn.prepare(UPDATE)
+        .compose(
+            update ->
+                update
+                    .query()
+                    .execute(Tuple.of(2))
+                    .compose(ignored -> offEventLoop(() -> conflictingCommitOnMember1(member2)))
+                    .compose(ignored -> update.close()))
+        .compose(ignored -> conn.preparedQuery(INSERT).execute(Tuple.of(1)))
+        .mapEmpty();
+  }
+
+  private static Future<Void> offEventLoop(Blocking work) {
+    return Future.fromCompletionStage(
+        CompletableFuture.runAsync(
+            () -> {
+              try {
+                work.run();
+              } catch (Exception e) {
+                throw new CompletionException(e);
+              }
+            }));
+  }
+
+  private interface Blocking {
+    void run() throws Exception;
+  }
+
+  /** The guarded transaction's commands, up to its connection's next use, {@link #assertAutocommit}'s query. */
+  private static List<String> guardsCommands(FaultProxy proxy) {
+    List<String> commands = proxy.forwardedFrom("SET autocommit = 0");
+    int next = commands.indexOf("Q:" + AUTOCOMMIT);
+    return next < 0 ? commands : commands.subList(0, next);
+  }
+
+  // ---------------- The guard's cleanup ----------------
+
+  private static final String FAILURE = "the body's failure";
+
+  /** Inserts 1, then fails. */
+  private static Future<Void> insertThenFail(SqlConnection conn) {
+    return conn.preparedQuery(INSERT)
+        .execute(Tuple.of(1))
+        .compose(ignored -> Future.failedFuture(new IllegalStateException(FAILURE)));
+  }
+
+  /**
+   * The body fails, and the server rejects every ROLLBACK, its connection staying open: the guard never restores
+   * autocommit, which would commit the insert outstanding, but discards the connection, and the server rolls it
+   * back. The caller gets the body's failure; the pool's next connection is a new one, with autocommit.
+   */
+  @Test
+  void aRollbackThatFailsDiscardsTheConnectionAndCommitsNothing() throws Exception {
+    MySQLConnectOptions direct = member1();
+    try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+      proxy.reject("ROLLBACK");
+      Pool pool = onePool(proxied(direct, proxy));
+      try {
+        long before = connectionId(pool);
+        ExecutionException e =
+            assertThrows(
+                ExecutionException.class, () -> await(Transactions.run(pool, HiddenRollbackIT::insertThenFail)));
+        assertEquals(FAILURE, e.getCause().getMessage());
+        assertNotEquals(before, connectionId(pool), "the connection was discarded");
+        assertAutocommit(pool);
+      } finally {
+        await(pool.close());
+      }
+      List<String> commands = guardsCommands(proxy);
+      assertTrue(commands.contains("Q:" + FaultProxy.REJECTS + "ROLLBACK"), commands.toString());
+      assertFalse(commands.contains("Q:SET autocommit = 1"), "autocommit never restored: " + commands);
+    }
+    assertEquals(0, inserted(direct), "the insert rolled back by the server, not committed by a restore");
+  }
+
+  /**
+   * The transaction commits, and the server rejects restoring autocommit: the guard discards the connection, so the
+   * pool never gives it out with autocommit off, and the caller gets the acknowledged COMMIT's success.
+   */
+  @Test
+  void aRestoreThatFailsDiscardsTheConnectionAndKeepsTheCommit() throws Exception {
+    MySQLConnectOptions direct = member1();
+    try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+      proxy.reject("SET autocommit = 1");
+      Pool pool = onePool(proxied(direct, proxy));
+      try {
+        long before = connectionId(pool);
+        await(Transactions.run(pool, HiddenRollbackIT::updateThenInsert));
+        assertNotEquals(before, connectionId(pool), "the connection was discarded");
+        assertAutocommit(pool);
+      } finally {
+        await(pool.close());
+      }
+    }
+    assertEquals(2, value(direct));
+    assertEquals(1, inserted(direct));
+  }
+
+  /**
+   * As {@link #aRollbackThatFailsDiscardsTheConnectionAndCommitsNothing}, and the physical connection can't be closed
+   * either: it fails closed. The connection never goes back to the pool, so the pool of one has none to give, and
+   * restoring autocommit is never tried: the insert stays outstanding, uncommitted, until the connection closes.
+   */
+  @Test
+  void aConnectionThatCantBeDiscardedStaysOutOfThePool() throws Exception {
+    MySQLConnectOptions direct = member1();
+    try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+      proxy.reject("ROLLBACK");
+      Pool pool =
+          MySQLBuilder.pool()
+              .with(new PoolOptions().setMaxSize(1).setConnectionTimeout(2).setConnectionTimeoutUnit(TimeUnit.SECONDS))
+              .connectingTo(proxied(direct, proxy))
+              .using(Objects.requireNonNull(vertx))
+              .build();
+      try {
+        ExecutionException e =
+            assertThrows(
+                ExecutionException.class,
+                () ->
+                    await(
+                        Transactions.run(
+                            pool,
+                            HiddenRollbackIT::insertThenFail,
+                            conn -> Future.failedFuture(new IllegalStateException("can't close it")))));
+        assertEquals(FAILURE, e.getCause().getMessage());
+        assertThrows(ExecutionException.class, () -> await(pool.getConnection()), "none to give");
+        assertEquals(0, inserted(direct), "outstanding, not committed");
+      } finally {
+        await(pool.close());
+      }
+      assertFalse(guardsCommands(proxy).contains("Q:SET autocommit = 1"), "autocommit never restored");
+    }
+    assertEquals(0, inserted(direct), "rolled back by the server once the connection closed");
+  }
+
+  private static long connectionId(Pool pool) throws Exception {
+    return await(pool.query("SELECT CONNECTION_ID()").execute()).iterator().next().getLong(0);
+  }
+
+  private static final String AUTOCOMMIT = "SELECT @@autocommit";
+
+  /** The pool's connection is back to autocommit. */
+  private static void assertAutocommit(Pool pool) throws Exception {
+    assertEquals(1, await(pool.query(AUTOCOMMIT).execute()).iterator().next().getInteger(0));
+  }
+
+  /** A pool of one connection: each use reuses the last one's. */
+  private static Pool onePool(MySQLConnectOptions options) {
+    return MySQLBuilder.pool()
+        .with(new PoolOptions().setMaxSize(1))
+        .connectingTo(options)
+        .using(Objects.requireNonNull(vertx))
+        .build();
   }
 
   // ---------------- Helpers ----------------
