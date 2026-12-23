@@ -1,0 +1,251 @@
+# Picking up 2,000 Flows at once
+
+This benchmark measures how quickly four executors drain a backlog of persistent Flows. The Flows have
+already run step `a` and saved a delayed Transition. They become due together. Each executor competes for
+ownership, resumes a Flow, runs `b` and `c`, and persists the result. The steps do almost no application work.
+
+## First comparison after removing the node fence
+
+See the [same-harness comparison](benchmark-comparison.md) for individual SSD runs.
+
+With the updated seeder on both builds, the fenced MySQL run reached 26.5 Flows/s and the
+unfenced build with direct inserts reached 32.7 Flows/s, **23% higher**. The last step ran after
+75.38 s and 61.25 s respectively. The fenced run had four repeated steps and three pickers
+lost membership. The updated run had neither. These are single runs, and the variation between
+the two fenced measurements below is a reason to repeat them before forecasting capacity.
+
+On MySQL 8.4.11 at capacity 50, the updated build processed **32.7 Flows/s** versus 29.8 in the
+original baseline. The last step ran after 61.25 s versus 67.11 s. Both runs had zero repeated steps
+and zero local membership losses. The new pickers acquired 473, 496, 533 and 498 Flows. All 2,001
+records including the reference reached version 5. The new run peaked at 82 connections.
+
+This comparison includes the direct insert in F-Locker and the seeder pool fix. It cannot isolate
+the benefit of removing the node fence. Even in the new run, picker heartbeats missed the 250 ms
+deadline 336 times. Check membership under load before scaling up.
+
+## SSD baseline with the Ephemra node fence
+
+**Start with a pick-up capacity of 10 per executor for this workload.** Among the three settings,
+it drained the backlog fastest on each database and avoided membership losses and replays. Each cell
+represents one run, so treat small speed differences cautiously. Raising capacity to 200 made every
+database slower and every executor lost membership at least once. A workload with longer steps or
+substantial application I/O needs its own measurement.
+
+Times are in seconds from the scheduled due time. Losses count local `ABANDON` events for the four
+pickers. Replays count extra step executions. The [baseline CSV](benchmark-baseline.csv) includes
+per-executor acquisitions, heartbeat timeouts, seeding times and Galera counters.
+
+| Database | Capacity | Flows/s | Saves/s¹ | p50 | p90 | p99 | Last | Replays | Losses |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| MariaDB | 10 | 33.4 | 100.3 | 29.43 | 53.86 | 59.27 | 59.80 | 0 | 0 |
+| MariaDB | 50 | 31.5 | 94.5 | 30.95 | 57.17 | 62.95 | 63.49 | 3 | 1 |
+| MariaDB | 200 | 21.2 | 63.6 | 45.06 | 84.16 | 93.69 | 94.29 | 668 | 67 |
+| MySQL | 10 | 30.8 | 92.3 | 32.49 | 58.59 | 64.41 | 64.99 | 0 | 0 |
+| MySQL | 50 | 29.8 | 89.4 | 33.30 | 60.35 | 66.60 | 67.11 | 0 | 0 |
+| MySQL | 200 | 22.3 | 67.0 | 41.30 | 78.47 | 88.68 | 89.59 | 768 | 67 |
+| Percona | 10 | 24.3 | 73.0 | 41.08 | 74.80 | 81.47 | 82.19 | 0 | 0 |
+| Percona | 50 | 23.6 | 70.8 | 41.07 | 75.48 | 83.85 | 84.75 | 21 | 28 |
+| Percona | 200 | 19.6 | 58.7 | 56.07 | 93.46 | 101.63 | 102.28 | 341 | 66 |
+
+¹ Estimated using only the three saves remaining per Flow at the due time. See [measurement details](#what-the-numbers-mean).
+
+### How work was distributed
+
+Executors poll independently, in due time and Flow key order. Each one can attempt up to
+`maxRunning - reservations.size()` new acquisitions in a round. A picker can lose a race and try
+again in a later round. There is no round robin, minimum share or balancing by estimated CPU cost.
+Direct starts bypass the pick-up limit.
+
+At capacity 10, the four MariaDB pickers acquired 517, 538, 480 and 465 Flows. At capacity 50 on
+MySQL, the counts were 463, 476, 648 and 413. Neither run had replays. Faster pickers can keep doing
+more work. Compare completion latency and the oldest due Flow alongside acquisition counts. In runs
+with membership loss, acquisitions can include repeated ownership of the same Flow.
+
+### What happened at capacity 50
+
+All three SSD runs passed their correctness checks. **On Percona, all four executors lost membership
+and 21 steps ran again.** The summary flags an executor if its final node differs from its starting
+node. Counting the `ABANDON` events in the test log revealed 28 losses across those four executors
+(6, 8, 8 and 6). MariaDB logged one loss and three repeated steps. MySQL logged neither.
+
+The distinction matters for application code. The final checkpoint can be right even when a step
+runs again. For example, if a step sends a payment request and loses ownership before saving, the
+next owner may repeat the request. Use a stable idempotency key for the logical payment across retries.
+
+### Where acquisitions wait
+
+Each executor can start several acquisitions in one poll. Each acquisition updates `fence_count` on
+that executor's Ephemra node before locking a Flow resource and reading the Flow row. The transaction
+keeps the node row locked through commit. Other acquisitions by that executor queue behind it, even
+for unrelated Flows. Heartbeats update the same row and use the same pool.
+
+During pick-up, I sampled `information_schema.INNODB_TRX` roughly every four seconds. At capacity 50,
+822 of 895 MySQL lock-wait observations were node fence updates and 54 were heartbeat updates. On
+Percona, those counts were 925 and 88 out of 1,039 across both members. A long wait can appear in
+multiple samples. These counts describe which statements were waiting, not the number of distinct
+blocked transactions. Sampling began after the first MariaDB run.
+
+The logs show heartbeats missing their 250 ms deadline. Once two abandoned operations were still
+outstanding, Ephemra withheld further attempts. With a five-second expiry and a one-second safety
+margin, a picker has four seconds of local validity from its last successful heartbeat's send time.
+The lock samples explain why a busy executor can struggle to renew. They cannot separate time spent
+waiting for a connection from time spent waiting for the row on any particular missed heartbeat.
+
+### What the foreign key already protects
+
+A separate probe omitted the Ephemra node fence on a two-member Percona 8.4.13 cluster with Galera
+4.29. It used the real `GuardedTransactions.run`, F-Locker schema and F-Locker methods, with simplified
+node, mapping and Flow tables. It exercised the cleanup sequence through `unlockAll`, mapping removal,
+lock deletion and node deletion. Both transactions reached the commit barrier before either proceeded.
+Each case ran three times with each member in the acquiring role.
+
+| Competing operation | Committed first | Loser received 1213 | Both members had expected ownership |
+| --- | --- | ---: | ---: |
+| Create and acquire | Acquisition | 6/6 | 6/6 |
+| Create and acquire | Cleanup | 6/6 | 6/6 |
+| Pick up existing Flow | Acquisition | 6/6 | 6/6 |
+| Pick up existing Flow | Cleanup | 6/6 | 6/6 |
+
+When acquisition committed first, the lock and ownership survived the losing cleanup attempt. When
+cleanup committed first, creation rolled back entirely or the existing Flow remained unowned.
+This supports an experiment in the full executor. The probe did not exercise voter decisions, retries,
+or dispatch of application steps. The baseline above uses the original node fence.
+
+### How to validate removal of the acquisition fence
+
+**Test whether normal creation and pick-up can safely rely on F-Locker's foreign key.**
+In the same transaction that acquires ownership, F-Locker checks the executor's lock and writes
+`resource.lock_id`, which references that lock. Both node cleanup paths call `unlockAll`, remove the
+executor mapping and delete the lock in one transaction. A successful cleanup must leave no
+resource referencing that lock. A failed cleanup must roll back, including the node deletion when
+a voter performs it.
+
+1. Add end-to-end races for normal creation and pick-up versus voter deletion and voluntary loss.
+   Test both commit orders on different Galera members. Also test transactions that begin after
+   cleanup, and a queued acquisition from an old instance after rejoin. Use the real guarded paths.
+2. In an experimental branch, omit only the node fence from `ClusterStoreHook.create` and
+   `ClusterExecutor.acquire`. Preserve the local node checks, acquisition transaction, foreign keys
+   and guarded commit. Keep the first-write failure case separate because it creates no resource.
+   Leave Ephemra's public fence and F-Locker's generation checks on saves, releases and final
+   deletes intact. A foreign key cannot distinguish two ownership periods of the same lock.
+3. Verify the loser never starts work from a failed acquisition. When acquisition wins first,
+   require eventual release by cleanup and reject late saves. Check both members for orphaned rows,
+   leaked reservations and incorrect versions. Rerun the crash, partition, shutdown and unknown
+   commit tests. Check that proxy markers still hold the intended transactions after the SQL changes.
+4. Compare the original and experimental versions on the same host with the same settings.
+   Alternate at least three trials each at capacities 10, 50 and 200. Compare throughput, p99,
+   heartbeat timeouts, membership losses and replays. Include a workload with longer steps too.
+
+If that change fails the safety checks or leaves substantial queueing, test a separate limit of
+1, 2 or 4 concurrent acquisitions per executor. Refill slots as transactions settle. Keep
+`maxRunning` as the budget for executions. A smaller page alone does not enforce this limit,
+since one poll can request more pages before earlier acquisitions finish.
+
+## What the numbers mean
+
+- **Flows/s** divides 2,000 by the time from the common due time to the last Flow's first run of `c`.
+  The clock stops before that Flow's last two saves. The test separately waits for every final commit.
+- **p50, p90 and p99** include time spent waiting in the backlog. A high p99 here can mean a Flow waited
+  for its turn. It says little about how long one SQL statement or one running step takes.
+- **Saves/s** in the table uses three saves per Flow over the same interval. The benchmark prints five,
+  counting two saves made during seeding. The table estimates the rate for work remaining when the Flows
+  became due. Neither rate measures the exact interval between database commits.
+
+| When | Committed checkpoints | Store version |
+| --- | --- | --- |
+| Before the due time | Before the Flow, after step `a` | 2 |
+| During recovery | After `b`, after `c`, after the Flow | 5 |
+
+One extra reference Flow runs uninterrupted. Its final version supplies the expected save count.
+The database should contain 2,001 finished records at version 5 and no outstanding resources. The
+benchmark counts repeated step executions separately. A correct final version alone cannot rule out a replay.
+
+## Test machine and setup
+
+| Component | Configuration |
+| --- | --- |
+| CPU | Intel Core i7-8550U, 1.80 GHz nominal, 4 cores, 8 logical CPUs available to Java |
+| Memory | 15.4 GiB visible to Linux, no JVM cgroup memory limit |
+| SSD | Intel SSDPEKKF256G8L, 238.5 GiB NVMe, ext4 over LVM and LUKS |
+| Runtime | Linux 6.12.117+deb13-amd64, Temurin 17.0.21.1+2, Gradle 8.14.8 |
+| Clients | Four executors in one test JVM, TCP over IPv4 loopback |
+| Topology | One database product at a time. Both Percona members share the host and SSD, two executors per member. |
+
+All executors and database processes compete for the same CPU, memory and storage. Galera replication
+uses loopback too. A production deployment with separate machines will have different network latency,
+CPU contention and storage queues. Treat these numbers as measurements of this setup.
+
+The benchmark uses 20 connections per executor, pages of 20 candidates, a 100 ms poll interval, a
+one-second sweep, 250 ms heartbeats and a five-second expiry threshold. Twenty temporary executors
+each seed 100 Flows in batches of ten. The SSD runs allow 120 seconds for seeding and joining.
+
+| Database | InnoDB buffer pool per server | Binary log | Configuration |
+| --- | ---: | --- | --- |
+| MariaDB 11.4.5 | 128 MiB | Off | Standalone |
+| MySQL 8.4.11 | 128 MiB | On | Standalone, `sync_binlog=1` |
+| Percona XtraDB Cluster 8.4.13 | 64 MiB | On | Galera 4.29, strict mode ENFORCING, `sync_binlog=1` |
+
+All servers used `innodb_flush_log_at_trx_commit=1`. Both Percona members reported Primary, Synced
+and ready in a cluster of size two before the test. The different binary logging, buffer sizes and
+replication work matter when comparing products. Compare capacities within one configuration first.
+
+### Memory-backed comparison
+
+The preliminary MariaDB run at capacity 50 used a 7.7 GiB `tmpfs` and a 65-second seeding lead.
+It reached 31.7 Flows/s, with p50 of 32.61 s, p99 of 62.45 s and no replays. The SSD run reached
+31.5 Flows/s. These single observations are close, but the membership outcomes differed. They do
+not establish how a different workload or a durable, replicated deployment will perform.
+
+## Connection sizing
+
+The standalone MariaDB run with `max_connections=151` failed during seeding. The client reported a
+closed connection and the test log contained server error 1040, “Too many connections”. Raising the
+scratch server limit to 600 allowed the test to proceed. The four pickers alone account for at most
+80 connections, but that figure misses the peak.
+
+In the original benchmark, each seeder got its own pool. Stopping a seeder shut down its executor
+while its pool remained in the benchmark’s list until final cleanup. Idle connections can live for 30 seconds. A fast seed can overlap
+many pools, so the connection peak depends on seeding speed. The first successful MariaDB run on
+`tmpfs` reached 281 connections.
+
+The updated benchmark closes each seeder's pool as soon as its executor shuts down. Check
+`Max_used_connections` on each server when changing the pool size or executor count.
+Use a dedicated scratch instance with headroom or lower `FLOWER_BENCHMARK_POOL` and record the change.
+The 600-connection limit is a test setting. Size a deployment from its actual pools and workload.
+
+## Membership timing
+
+The benchmark uses a 250 ms heartbeat, 5 s expiry threshold and 1 s safety margin. This leaves
+4 s of local validity. The default Ephemra settings are 3 s, 10 s and 3 s respectively, giving
+7 s of local validity. A local withdrawal is distinct from voters deleting a node. Increasing
+timeouts may hide queueing while increasing crash recovery time. Test these settings separately.
+
+## Reproduce the run
+
+Use the same benchmark source on both revisions when comparing the acquisition change. Leave
+`FLOWER_BENCHMARK_EPHEMRA_DEFAULTS` unset for the timings above. Set it to `1` for a separate run
+with the library defaults. A value of `0` still counts as set.
+
+Run from the Poplavok root against a scratch database. The test drops and recreates tables with the
+`cluster_bench_` prefix. Configure `FLOWER_MYSQL_DATABASE`, `FLOWER_MYSQL_USER` and
+`FLOWER_MYSQL_PASSWORD` if they differ from the test defaults. Set `FLOWER_MYSQL_PORT` for the first
+server. For Percona, also set `FLOWER_GALERA_HOST_2` and `FLOWER_GALERA_PORT_2` to a different,
+synchronized member. Unset both variables for a standalone server.
+
+```sh
+export FLOWER_MYSQL_HOST=127.0.0.1 FLOWER_BENCHMARK=1
+export FLOWER_BENCHMARK_FLOWS=2000 FLOWER_BENCHMARK_EXECUTORS=4
+export FLOWER_BENCHMARK_PAGE=20 FLOWER_BENCHMARK_POOL=20
+export FLOWER_BENCHMARK_LEAD_SECONDS=120
+for capacity in 50 10 200
+do
+  FLOWER_BENCHMARK_CAPACITY="$capacity" gradle :flower-cluster:test --rerun \
+    --tests com.flower.cluster.ClusterBenchmarkIT || break
+done
+```
+
+Check that one test ran with zero skips. The benchmark writes timestamped reports under
+`flower-cluster/build/benchmark/`. Label each report with the database product and ports. Both
+Percona members can appear as `127.0.0.1` in the output. The first counter belongs to the first
+configured member. The counts combine certification failures and brute-force aborts across the
+whole server, so keep unrelated traffic off the cluster.

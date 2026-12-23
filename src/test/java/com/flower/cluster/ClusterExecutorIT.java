@@ -29,9 +29,13 @@ import com.flower.conf.InOutPrm;
 import com.flower.conf.Transition;
 import com.flower.engine.FlowerId;
 import com.flower.ephemra.EphemraConfig;
+import com.flower.ephemra.LossReason;
+import com.flower.ephemra.LostNode;
+import com.flower.ephemra.mysql.MySqlEphemraStore;
 import com.flower.mysql.transactions.CommitOutcomeUnknownException;
 import com.flower.mysql.transactions.FaultProxy;
 import com.flower.mysql.transactions.GuardedTransactions;
+import com.flower.mysql.transactions.TestDatabases;
 import com.flower.persistence.Checkpoint;
 import com.flower.persistence.FlowPersistenceException;
 import com.flower.persistence.FlowSave;
@@ -1248,8 +1252,7 @@ public class ClusterExecutorIT {
    * other member, it conflicts with the other acquisition, whose COMMIT fails with error 1213: a known rollback, so
    * the loser owns nothing, drops its reservation, and never runs the Flow. The winner finishes it.
    *
-   * <p>The held COMMITs keep their nodes' rows locked, by the acquisitions' fences, so their heartbeats wait: a
-   * longer expiry keeps the nodes alive meanwhile.
+   * <p>A longer expiry keeps the nodes alive while the COMMITs are held.
    *
    * @param member1Wins whether member 1's COMMIT is released first
    */
@@ -1520,6 +1523,414 @@ public class ClusterExecutorIT {
     ClusterItThreeStepFlow state = new ClusterItThreeStepFlow();
     mapping.restore(state, mapping.serializer().deserializeCheckpoint(checkpoint).flowState());
     return state;
+  }
+
+  // ---------------- Acquisitions racing the node's cleanup ----------------
+
+  /** How a test acquires a Flow: creating it, or picking it up. */
+  private enum Acquiring {
+    CREATE,
+    PICK_UP
+  }
+
+  /** Which cleanup of the node it races: the voters' deletion, with its delete hook, or the node's loss hook. */
+  private enum Cleanup {
+    VOTERS,
+    LOSS_HOOK
+  }
+
+  /** The node's cleanup, either hook's: its delete of the node's {@code cluster_executor_node} row. */
+  private static final String CLEANUP = TABLES.render("DELETE FROM {executor_node} WHERE ephemeral_node_id = ?");
+
+  @Test
+  void onGaleraACleanupByTheVotersCommittedFirstRefusesTheCreate() throws Exception {
+    acquisitionRacingCleanup(Acquiring.CREATE, Cleanup.VOTERS, false);
+  }
+
+  @Test
+  void onGaleraACreateCommittedFirstIsReleasedByTheVoters() throws Exception {
+    acquisitionRacingCleanup(Acquiring.CREATE, Cleanup.VOTERS, true);
+  }
+
+  @Test
+  void onGaleraACleanupByTheVotersCommittedFirstRefusesThePickUp() throws Exception {
+    acquisitionRacingCleanup(Acquiring.PICK_UP, Cleanup.VOTERS, false);
+  }
+
+  @Test
+  void onGaleraAPickUpCommittedFirstIsReleasedByTheVoters() throws Exception {
+    acquisitionRacingCleanup(Acquiring.PICK_UP, Cleanup.VOTERS, true);
+  }
+
+  @Test
+  void onGaleraALossHookCommittedFirstRefusesTheCreate() throws Exception {
+    acquisitionRacingCleanup(Acquiring.CREATE, Cleanup.LOSS_HOOK, false);
+  }
+
+  @Test
+  void onGaleraACreateCommittedBeforeTheLossHookIsReleasedByTheVoters() throws Exception {
+    acquisitionRacingCleanup(Acquiring.CREATE, Cleanup.LOSS_HOOK, true);
+  }
+
+  @Test
+  void onGaleraALossHookCommittedFirstRefusesThePickUp() throws Exception {
+    acquisitionRacingCleanup(Acquiring.PICK_UP, Cleanup.LOSS_HOOK, false);
+  }
+
+  @Test
+  void onGaleraAPickUpCommittedBeforeTheLossHookIsReleasedByTheVoters() throws Exception {
+    acquisitionRacingCleanup(Acquiring.PICK_UP, Cleanup.LOSS_HOOK, true);
+  }
+
+  /**
+   * An acquisition, by an executor on member 1, races its own node's cleanup on member 2, with no fence of the
+   * Ephemra node: only F-Locker's lock, which the acquisition locks with and the cleanup deletes, keeps them apart.
+   * Both reach their COMMIT, held there by their proxies; Galera doesn't replicate row locks, so neither waits for
+   * the other. The cleanup is the voters' deletion, once the executor's database is down, or the node's loss hook,
+   * run as Ephemra runs it, with the executor's own hook.
+   *
+   * <ul>
+   *   <li>Cleanup first: the acquisition fails, and leaves nothing. A create's Flow row and resource roll back with
+   *       it, and the Flow never runs; a pick-up starts no work.
+   *   <li>Acquisition first: the cleanup fails (a loss hook isn't retried; then the voters delete the node), and the
+   *       voters' deletion, retried, releases what was acquired. The execution's next write, after that, is refused
+   *       as a stale owner's: the Flow is resumed from before it, and finished once.
+   * </ul>
+   *
+   * <p>Either way: no resource left referencing the node's lock, no new orphaned resource, no reservation left, on
+   * either member. The voters run no FlowTypes; a finisher, started at the end, finishes the Flow.
+   *
+   * @param acquisitionWins whether the acquisition's COMMIT is released first
+   */
+  private void acquisitionRacingCleanup(Acquiring acquiring, Cleanup cleanup, boolean acquisitionWins)
+      throws Exception {
+    MySQLConnectOptions member2 = galeraMember2();
+    EphemraConfig quorumOfTwo = FAST.toBuilder().minQuorum(2).build();
+    boolean create = acquiring == Acquiring.CREATE;
+    String marker = create ? CREATE : PICK_UP;
+    Class<?> flowType = create ? ClusterItThreeStepFlow.class : ClusterItFlow.class;
+    try (FaultProxy votersProxy = new FaultProxy(member2.getHost(), member2.getPort());
+        FaultProxy lossProxy = new FaultProxy(member2.getHost(), member2.getPort())) {
+      Pool votersPool = proxiedPool(member2, votersProxy);
+      Pool lossPool = proxiedPool(member2, lossProxy);
+      List<ClusterExecutor> voters = new ArrayList<>();
+      try {
+        FaultProxy.Hold cleanupHold =
+            cleanup == Cleanup.VOTERS ? votersProxy.holdCommit(CLEANUP) : lossProxy.holdCommit(CLEANUP);
+        for (String voterId : List.of("it-voter-1", "it-voter-2")) {
+          ClusterExecutor voter = configured(votersPool, voterId).flowTypes().ephemraConfig(quorumOfTwo).build();
+          voters.add(voter);
+          voter.start().get(30, TimeUnit.SECONDS);
+        }
+        long orphans1 = orphans(pool);
+        long orphans2 = orphans(votersPool);
+        AtomicReference<FaultProxy.Hold> acquisition = new AtomicReference<>();
+        AtomicReference<String> raced = new AtomicReference<>();
+        withProxiedExecutor(
+            Objects.requireNonNull(options),
+            "it-subject",
+            proxy -> acquisition.set(proxy.holdCommit(marker)),
+            // Not retried: a refused acquisition stays refused, rather than failing again on the outage
+            builder -> builder.flowTypes(flowType).ephemraConfig(quorumOfTwo).retry(RetryPolicy.NONE),
+            (subject, proxy) -> {
+              ClusterItThreeStepFlow.reset();
+              ClusterExecutor.Node node = Objects.requireNonNull(subject.currentNode());
+              // The acquisition's work, if it starts, waits: what it may write is checked first
+              CountDownLatch work = new CountDownLatch(1);
+              ClusterItThreeStepFlow.BEFORE_RETURNING.put("a", () -> awaitQuietly(work));
+              ClusterItFlow.bGate = work;
+              try {
+                FlowFuture<ClusterItThreeStepFlow> created = null;
+                String flowId;
+                if (create) {
+                  created = subject.start(new ClusterItThreeStepFlow());
+                  flowId = created.getFlowId().toString();
+                } else {
+                  flowId = releasedFlow();
+                }
+                raced.set(flowId);
+                FaultProxy.Hold held = Objects.requireNonNull(acquisition.get());
+                held.reached.get(30, TimeUnit.SECONDS);
+                assertEquals(0, lockedBy(pool, node), "nothing locked with the node's lock before its COMMIT");
+
+                CompletableFuture<Void> lossHook = null;
+                if (cleanup == Cleanup.VOTERS) {
+                  proxy.down();
+                } else {
+                  MySqlEphemraStore onMember2 = new MySqlEphemraStore(lossPool, TABLES.ephemra());
+                  lossHook =
+                      onMember2.runLossHook(
+                          new LostNode(node.nodeId(), "it-subject", true, LossReason.ABANDON),
+                          (tx, lost) -> Transactions.toCompletable(subject.releaseNode(tx, lost.nodeId())));
+                }
+                cleanupHold.reached.get(30, TimeUnit.SECONDS);
+
+                if (!acquisitionWins) {
+                  cleanupHold.release();
+                  awaitTrue(() -> lockRows(pool, node) == 0, "the cleanup committed, and replicated to member 1");
+                  if (lossHook != null) {
+                    lossHook.get(30, TimeUnit.SECONDS);
+                  }
+                  held.release();
+                  if (created != null) {
+                    FlowFuture<ClusterItThreeStepFlow> refused = created;
+                    assertThrows(ExecutionException.class, () -> refused.getFuture().get(30, TimeUnit.SECONDS));
+                    assertEquals(0, ClusterItThreeStepFlow.A_RUNS.get(), "step a, of a create refused");
+                    for (Pool member : List.of(pool, votersPool)) {
+                      assertEquals(
+                          0, countOn(member, "SELECT COUNT(*) FROM {flow} WHERE flow_id = ?", flowId), "no Flow row");
+                    }
+                  } else {
+                    awaitTrue(() -> subject.reservedFlows() == 0, "the refused pick-up's reservation removed");
+                    assertEquals(0, ClusterItFlow.B_RUNS.get(), "step b, of a pick-up refused");
+                  }
+                } else {
+                  held.release();
+                  awaitTrue(
+                      () -> lockedBy(votersPool, node) == 1, "the acquisition committed, and replicated to member 2");
+                  awaitTrue(
+                      () -> (create ? ClusterItThreeStepFlow.A_RUNS.get() : ClusterItFlow.B_RUNS.get()) == 1,
+                      "the acquisition's work started");
+                  cleanupHold.release();
+                  if (lossHook != null) {
+                    CompletableFuture<Void> failed = lossHook;
+                    assertThrows(ExecutionException.class, () -> failed.get(30, TimeUnit.SECONDS));
+                    // A loss hook isn't retried: the voters delete the node, once it stops heartbeating
+                    proxy.down();
+                  }
+                  // The voters' deletion, retried after its conflict, releases what the acquisition locked
+                  awaitTrue(
+                      () -> countOn(pool, "SELECT COUNT(*) FROM {ephemeral_node} WHERE ephemeral_node_id = ?",
+                          node.nodeId()) == 0,
+                      "the node deleted by the voters");
+                  awaitTrue(() -> lockedBy(pool, node) == 0 && lockRows(pool, node) == 0, "released by the cleanup");
+                  // The execution writes on, past the cleanup: refused, as a stale owner's
+                  proxy.up();
+                  work.countDown();
+                  if (created != null) {
+                    FlowFuture<ClusterItThreeStepFlow> stale = created;
+                    ExecutionException e =
+                        assertThrows(ExecutionException.class, () -> stale.getFuture().get(30, TimeUnit.SECONDS));
+                    assertTrue(hasCause(e, OwnershipLostException.class), causes(e));
+                  }
+                }
+                for (Pool member : List.of(pool, votersPool)) {
+                  awaitTrue(() -> lockedBy(member, node) == 0, "nothing left locked with the node's lock");
+                  awaitTrue(() -> lockRows(member, node) == 0, "the node's lock deleted");
+                }
+              } finally {
+                work.countDown();
+                ClusterItFlow.bGate = null;
+              }
+            });
+
+        String flowId = Objects.requireNonNull(raced.get());
+        boolean flowExists = countOn(pool, "SELECT COUNT(*) FROM {flow} WHERE flow_id = ?", flowId) == 1;
+        assertEquals(!(create && !acquisitionWins), flowExists, "the Flow, unless its create was refused");
+        if (flowExists) {
+          ClusterExecutor finisher = started("it-finisher", builder -> builder.flowTypes(flowType));
+          awaitTrue(() -> status(finisher, flowId) == FlowStatus.FINISHED, "finished");
+          StoredFlow finished = Objects.requireNonNull(stored(finisher, flowId));
+          if (create) {
+            assertEquals("abc", threeStepState(finished).trail);
+            // A stale owner's save after a refused: the Flow is resumed from its create, before a
+            assertEquals(2, ClusterItThreeStepFlow.A_RUNS.get(), "step a: the stale owner's, then the finisher's");
+          } else {
+            assertEquals("ab", finalState(finished).trail);
+            assertEquals(
+                acquisitionWins ? 2 : 1,
+                ClusterItFlow.B_RUNS.get(),
+                "step b: a stale owner's whose final save is refused, then the finisher's");
+          }
+          awaitTrue(() -> finisher.reservedFlows() == 0, "the finisher's reservations settled");
+        }
+        for (Pool member : List.of(pool, votersPool)) {
+          long before = member == pool ? orphans1 : orphans2;
+          awaitTrue(() -> orphans(member) == before, "no new resource without its Flow");
+        }
+        awaitTrue(() -> voters.stream().allMatch(each -> each.reservedFlows() == 0), "voters' reservations settled");
+      } finally {
+        votersProxy.releaseHolds();
+        lossProxy.releaseHolds();
+        for (ClusterExecutor voter : voters) {
+          voter.shutdown().get(60, TimeUnit.SECONDS);
+        }
+        await(votersPool.close());
+        await(lossPool.close());
+      }
+    }
+  }
+
+  /**
+   * The node's cleanup committed before the acquisition begins, unnoticed by the executor: its node is still
+   * current to it. A create fails, leaving no Flow row and no resource; a pick-up fails each round, starting no work.
+   * The cleanup runs as the node's loss hook, through Ephemra's store, with the executor's own hook.
+   */
+  @Test
+  void anAcquisitionAfterTheCleanupCommittedFindsTheLockGone() throws Exception {
+    ClusterItFlow.A_RUNS.set(0);
+    ClusterItFlow.B_RUNS.set(0);
+    ClusterExecutor subject = started("it-subject");
+    ClusterExecutor.Node node = Objects.requireNonNull(subject.currentNode());
+    long orphans = orphans(pool);
+    new MySqlEphemraStore(pool, TABLES.ephemra())
+        .runLossHook(
+            new LostNode(node.nodeId(), "it-subject", true, LossReason.ABANDON),
+            (tx, lost) -> Transactions.toCompletable(subject.releaseNode(tx, lost.nodeId())))
+        .get(30, TimeUnit.SECONDS);
+    assertEquals(0, lockRows(pool, node), "the node's lock deleted");
+    assertEquals(node, subject.currentNode(), "still current to the executor");
+
+    FlowFuture<ClusterItFlow> created = subject.start(new ClusterItFlow(1));
+    assertThrows(ExecutionException.class, () -> created.getFuture().get(30, TimeUnit.SECONDS));
+    assertEquals(0, ClusterItFlow.A_RUNS.get(), "step a, of a create refused");
+    assertEquals(0, count("SELECT COUNT(*) FROM {flow} WHERE flow_id = ?", created.getFlowId().toString()));
+
+    String flowId = releasedFlow();
+    ClusterItFlow.B_RUNS.set(0);
+    long rounds = subject.pickUpRounds();
+    // Past the Flow's due time, a second after its step a
+    awaitTrue(() -> subject.pickUpRounds() >= rounds + 30, "pick-up rounds, the Flow due");
+    assertEquals(0, ClusterItFlow.B_RUNS.get(), "step b, of pick-ups refused");
+    assertEquals(
+        0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id IS NOT NULL",
+            flowKey(flowId)));
+
+    ClusterExecutor finisher = started("it-finisher");
+    awaitTrue(() -> status(finisher, flowId) == FlowStatus.FINISHED, "finished by another executor");
+    assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b");
+    assertSettled(finisher, flowId);
+    awaitTrue(() -> subject.reservedFlows() == 0, "the refused pick-ups' reservations removed");
+    assertEquals(orphans, orphans(pool), "no new resource without its Flow");
+  }
+
+  /** F-Locker's check of the lock, its first statement in an acquisition's {@code lockResource}. */
+  private static final String LOCK_CHECK = TABLES.render("SELECT lock_id FROM {flocker_lock} WHERE lock_id = ?");
+
+  /**
+   * A pick-up by the old node, held before its first statement, while the executor is partitioned away, voted out,
+   * and rejoins as a new node, with a new lock. Released, the old acquisition finds its lock gone, and starts no
+   * work; the rejoined executor then picks up the Flow, and finishes it once.
+   */
+  @Test
+  void anAcquisitionQueuedAcrossARejoinFindsItsLockGone() throws Exception {
+    EphemraConfig quorumOfTwo = FAST.toBuilder().minQuorum(2).build();
+    ClusterExecutor second = started("it-b", builder -> builder.ephemraConfig(quorumOfTwo).flowTypes());
+    ClusterExecutor third = started("it-c", builder -> builder.ephemraConfig(quorumOfTwo).flowTypes());
+    AtomicReference<FaultProxy.Hold> queued = new AtomicReference<>();
+    withProxiedExecutor(
+        proxy -> queued.set(proxy.hold(LOCK_CHECK)),
+        builder -> builder.ephemraConfig(quorumOfTwo),
+        (executor, proxy) -> {
+          ClusterExecutor.Node old = Objects.requireNonNull(executor.currentNode());
+          String flowId = releasedFlow();
+          long flowKey = flowKey(flowId);
+          FaultProxy.Hold held = Objects.requireNonNull(queued.get());
+          held.reached.get(30, TimeUnit.SECONDS);
+          assertEquals(1, executor.reservedFlows(), "the old node's pick-up, queued");
+
+          proxy.down();
+          awaitTrue(
+              () -> count("SELECT COUNT(*) FROM {ephemeral_node} WHERE ephemeral_node_id = ?", old.nodeId()) == 0,
+              "the old node deleted by the voters");
+          assertEquals(0, lockRows(pool, old), "the old node's lock deleted");
+          proxy.up();
+          awaitTrue(
+              () -> executor.currentNode() != null
+                  && !Objects.requireNonNull(executor.currentNode()).nodeId().equals(old.nodeId()),
+              "rejoined as a new node");
+          ClusterExecutor.Node rejoined = Objects.requireNonNull(executor.currentNode());
+
+          held.release();
+          awaitTrue(() -> status(executor, flowId) == FlowStatus.FINISHED, "finished by the rejoined node");
+          assertEquals("ab", finalState(Objects.requireNonNull(stored(executor, flowId))).trail);
+          assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b: once, by the rejoined node");
+          assertEquals(0, lockedBy(pool, old), "never locked with the old lock");
+          assertEquals(rejoined, executor.currentNode(), "the same node since rejoining");
+          assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+          awaitTrue(
+              () -> executor.reservedFlows() == 0 && second.reservedFlows() == 0 && third.reservedFlows() == 0,
+              "reservations settled");
+        });
+  }
+
+  /**
+   * A pick-up committed, its reply lost: the executor doesn't know it holds the Flow, and starts no work from it.
+   * Its recovery, a release of the tentative token, is held, and the executor partitioned away: the voters delete
+   * its node, and their delete hook releases the Flow. Recovery's release, let through once the executor is back,
+   * finds it released, and changes nothing. The Flow is finished once.
+   */
+  @Test
+  void aPickUpWhoseCommitReplyIsLostIsReleasedByTheVoters() throws Exception {
+    EphemraConfig quorumOfTwo = FAST.toBuilder().minQuorum(2).build();
+    ClusterExecutor second = started("it-b", builder -> builder.ephemraConfig(quorumOfTwo).flowTypes());
+    ClusterExecutor third = started("it-c", builder -> builder.ephemraConfig(quorumOfTwo).flowTypes());
+    String flowId = releasedFlow();
+    long flowKey = flowKey(flowId);
+    AtomicReference<FaultProxy.ArmedThenHeld> armed = new AtomicReference<>();
+    withProxiedExecutor(
+        proxy -> armed.set(proxy.armThenHold(FaultProxy.Fault.LOSE_COMMIT_REPLY, PICK_UP, FENCE)),
+        builder -> builder.ephemraConfig(quorumOfTwo),
+        (executor, proxy) -> {
+          FaultProxy.ArmedThenHeld fault = Objects.requireNonNull(armed.get());
+          fault.applied().get(30, TimeUnit.SECONDS);
+          fault.then().reached.get(30, TimeUnit.SECONDS);
+          ClusterExecutor.Node node = Objects.requireNonNull(executor.currentNode());
+          assertEquals(1, lockedBy(pool, node), "the pick-up committed");
+          assertEquals(0, ClusterItFlow.B_RUNS.get(), "no work from an unknown pick-up");
+
+          proxy.down();
+          awaitTrue(
+              () -> count("SELECT COUNT(*) FROM {ephemeral_node} WHERE ephemeral_node_id = ?", node.nodeId()) == 0,
+              "the node deleted by the voters");
+          assertEquals(0, lockedBy(pool, node), "released by the delete hook");
+          assertEquals(0, lockRows(pool, node), "the node's lock deleted");
+
+          proxy.up();
+          proxy.releaseHolds();
+          awaitTrue(() -> status(executor, flowId) == FlowStatus.FINISHED, "finished by the rejoined executor");
+          assertEquals("ab", finalState(Objects.requireNonNull(stored(executor, flowId))).trail);
+          assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b");
+          assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+          awaitTrue(
+              () -> executor.reservedFlows() == 0 && second.reservedFlows() == 0 && third.reservedFlows() == 0,
+              "reservations settled");
+        });
+  }
+
+  /** Resources on {@code member} locked with {@code node}'s lock. */
+  private static long lockedBy(Pool member, ClusterExecutor.Node node) {
+    return countOn(member, "SELECT COUNT(*) FROM {flocker_resource} WHERE lock_id = ?", node.lockId());
+  }
+
+  /** Whether {@code node}'s lock exists on {@code member}: 1 or 0. */
+  private static long lockRows(Pool member, ClusterExecutor.Node node) {
+    return countOn(member, "SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", node.lockId());
+  }
+
+  /** Resources on {@code member} without a Flow: left by an acquisition that half committed, or by other tests. */
+  private static long orphans(Pool member) {
+    return countOn(
+        member,
+        "SELECT COUNT(*) FROM {flocker_resource} r WHERE NOT EXISTS (SELECT 1 FROM {flow} f"
+            + " WHERE f.flow_key = r.resource_id)");
+  }
+
+  private static long countOn(Pool member, String template, Object... args) {
+    try {
+      RowSet<Row> rows = await(member.preparedQuery(TABLES.render(template)).execute(Tuple.from(args)));
+      return rows.iterator().next().getLong(0);
+    } catch (Exception e) {
+      throw new AssertionError(e);
+    }
+  }
+
+  private Pool proxiedPool(MySQLConnectOptions direct, FaultProxy proxy) {
+    return MySQLBuilder.pool()
+        .with(new PoolOptions().setMaxSize(16))
+        .connectingTo(TestDatabases.proxied(direct, proxy))
+        .using(Objects.requireNonNull(vertx))
+        .build();
   }
 
   // ---------------- Rollbacks the database doesn't report ----------------

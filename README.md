@@ -28,6 +28,23 @@ executor.shutdown().join();                       // then close the pool
 - **Ownership.** Each process is an Ephemra node with an F-Locker lock of its own. Each of its executions owns
   its Flow through a token: the Flow, the process's lock, and an ownership generation. Every write is fenced by
   that token. If a process dies, Ephemra's voters delete its node, and the delete hook releases all its Flows.
+- **Acquiring.** Creating a Flow and picking one up lock its F-Locker resource with the process's lock, without
+  fencing the Ephemra node: the lock stands for the node. Both cleanups of a node, the voters' delete hook and the
+  process's own loss hook, release everything the lock holds, then delete the node's `cluster_executor_node` row
+  and the lock, in one transaction. A resource's `lock_id` references the lock (a foreign key), so an acquisition
+  either commits first, and the cleanup releases it, or fails: the lock is gone, or on Galera, one of the two
+  fails certification (error 1213) or is rolled back unreported (`HiddenRollbackException`). Either way it
+  leaves nothing: the create's Flow row rolls back with it. This depends on:
+  - the foreign key from `flocker_resource.lock_id` to `flocker_lock`, and F-Locker's check of the lock, a
+    locking read, before it locks;
+  - every cleanup releasing and deleting in one transaction, a failed one rolling back whole, including the voters'
+    deletion of the node;
+  - each node's lock being its own, never reused: a rejoined process gets a new node and a new lock;
+  - the transaction guard, so a rollback Galera doesn't report can't commit half an acquisition.
+
+  The foreign key can't tell two ownership periods of one lock apart: saves, releases and final deletes still
+  check the token's generation. A Flow failing before its first save acquires no resource, so that write still
+  fences the node.
 - **Starting.** `executor.start(flow)` starts a Flow, and its first save creates it, owned by this process. A
   clustered Flow started with the engine's own `runFlow` is refused (`UnmanagedStartException`).
 - **Pick-up.** Each process polls for due, RUNNING Flows of its FlowTypes that nobody owns. It acquires them and
@@ -50,3 +67,5 @@ They also read `FLOWER_MYSQL_PORT` (default 3306), and `FLOWER_MYSQL_DATABASE`, 
 `FLOWER_MYSQL_PASSWORD` (all `flower` by default). They drop and recreate tables prefixed `cluster_it_`, so use a
 scratch database. The crash test runs an executor in a child JVM (`CrashingExecutor`), with the test's classpath
 and environment, and kills it.
+
+For the opt-in `ClusterBenchmarkIT`, see the [benchmark results and tuning notes](docs/benchmark.md).

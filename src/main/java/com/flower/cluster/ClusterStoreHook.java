@@ -16,9 +16,9 @@ import javax.annotation.Nullable;
  * ClusterExecutionContext}; see "Transactions" in flower-persistence-mysql's docs/design.md.
  *
  * <ul>
- *   <li>{@code CREATE}: reserves the Flow for the execution, fences this process's Ephemra node, creates the Flow's
- *       F-Locker resource and locks it with the process's lock. What it acquired, the token, is published to the
- *       execution once the write commits.
+ *   <li>{@code CREATE}: reserves the Flow for the execution, creates the Flow's F-Locker resource and locks it with
+ *       the process's lock, which stands for the Ephemra node, unfenced (see "Acquiring" in the README). What it
+ *       acquired, the token, is published to the execution once the write commits.
  *   <li>{@code UPDATE}: fences the execution's token.
  *   <li>{@code FINAL}: deletes the resource with the execution's token, which checks it the same way; a final first
  *       write (a {@code fail} before any save) only fences the node, as there's no resource.
@@ -92,8 +92,8 @@ final class ClusterStoreHook implements FlowStoreHook<OwnershipToken> {
     if (node == null) {
       return Future.failedFuture(new IllegalStateException("This executor's Ephemra node isn't established"));
     }
-    return fenceNode(tx, node)
-        .compose(ignored -> flocker.createResource(tx, write.flowKey(), List.of()))
+    return flocker
+        .createResource(tx, write.flowKey(), List.of())
         .compose(ignored -> flocker.lockResource(tx, write.flowKey(), node.lockId()))
         .compose(locked -> tokenOf(locked, write.flowKey(), node.lockId()));
   }
@@ -107,16 +107,15 @@ final class ClusterStoreHook implements FlowStoreHook<OwnershipToken> {
     return Future.failedFuture(new IllegalStateException("Resource " + flowKey + " wasn't locked"));
   }
 
+  /**
+   * Ephemra's fence of this process's node: the transaction rolls back unless the node still exists as it sees it.
+   * Only for a first write that's final, which acquires no resource, so the lock can't stand for the node.
+   */
   private Future<Void> fenceNode(SqlConnection tx) {
     ClusterExecutor.Node node = executor.currentNode();
     if (node == null) {
       return Future.failedFuture(new IllegalStateException("This executor's Ephemra node isn't established"));
     }
-    return fenceNode(tx, node);
-  }
-
-  /** Ephemra's fence: the transaction rolls back unless the node still exists as it sees it. */
-  private Future<Void> fenceNode(SqlConnection tx, ClusterExecutor.Node node) {
     return Future.fromCompletionStage(ephemra.fence(tx, node.nodeId()))
         .compose(
             exists ->

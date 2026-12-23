@@ -385,9 +385,11 @@ public final class ClusterExecutor {
 
   /**
    * Delete and loss hooks: releases everything the node's lock holds, and deletes its row and lock. Whichever hook
-   * reads the row first does it; the other finds no row, and does nothing.
+   * reads the row first does it; the other finds no row, and does nothing. In one transaction, the hook's: a create
+   * or pick-up locking with the lock either commits first, and is released here, or finds the lock gone. Package
+   * visible for tests, which run it as a loss hook on another Galera member.
    */
-  private Future<Void> releaseNode(SqlConnection tx, String nodeId) {
+  Future<Void> releaseNode(SqlConnection tx, String nodeId) {
     return tx.preparedQuery(selectNodeSql)
         .execute(Tuple.of(nodeId))
         .compose(
@@ -630,22 +632,18 @@ public final class ClusterExecutor {
   }
 
   /**
-   * Acquires a reserved Flow, and resumes it. One transaction: Ephemra's fence of this node, F-Locker's lock of the
-   * Flow's resource, and the Flow's row, read {@code FOR UPDATE}, still RUNNING. Never fails: a Flow that can't be
-   * acquired is left to others, or the next round.
+   * Acquires a reserved Flow, and resumes it. One transaction: F-Locker's lock of the Flow's resource with this
+   * node's lock, and the Flow's row, read {@code FOR UPDATE}, still RUNNING. No fence of the Ephemra node: the lock
+   * stands for it (see "Acquiring" in the README). Never fails: a Flow that can't be acquired is left to others, or
+   * the next round.
    */
   private Future<Void> acquire(Node current, Reservations.Reservation reservation, long flowKey) {
     AtomicReference<OwnershipToken> tentative = new AtomicReference<>();
     return GuardedTransactions.run(
             pool,
             tx ->
-                Future.fromCompletionStage(ephemraStore.fence(tx, current.nodeId()))
-                    .compose(
-                        exists ->
-                            exists
-                                ? flocker.lockResource(tx, flowKey, current.lockId())
-                                : Future.failedFuture(
-                                    new IllegalStateException("Node " + current.nodeId() + " is gone")))
+                flocker
+                    .lockResource(tx, flowKey, current.lockId())
                     .compose(locked -> ClusterStoreHook.tokenOf(locked, flowKey, current.lockId()))
                     .compose(
                         token -> {
