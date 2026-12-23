@@ -20,12 +20,15 @@ dependencies {
     api project(':flower-persistence-mysql')
     api project(':Ephemra')
     api project(':FLockerMySql')
+    // Every transaction guarded against a rollback the database doesn't report
+    api project(':flower-mysql-transactions')
     api 'io.vertx:vertx-mysql-client:4.5.38'
     api 'io.vertx:vertx-sql-client:4.5.38'
     api 'io.vertx:vertx-core:4.5.38'
 
     implementation 'com.google.code.findbugs:jsr305:3.0.2'
 
+    testImplementation testFixtures(project(':flower-mysql-transactions'))
     testImplementation 'org.junit.jupiter:junit-jupiter-api:5.9.1'
     testRuntimeOnly 'org.junit.jupiter:junit-jupiter-engine:5.9.1'
 

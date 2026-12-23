@@ -5,21 +5,22 @@ import com.flocker.mysql.OwnershipLostException;
 import com.flower.conf.FlowAlreadyRunningException;
 import com.flower.conf.FlowFuture;
 import com.flower.engine.Flower;
-import com.flower.ephemra.Ephemra;
 import com.flower.ephemra.EphemeralNode;
 import com.flower.ephemra.EphemeralNodeListener;
+import com.flower.ephemra.Ephemra;
 import com.flower.ephemra.EphemraConfig;
 import com.flower.ephemra.LossReason;
 import com.flower.ephemra.WrapUpTimeoutPolicy;
 import com.flower.ephemra.mysql.MySqlEphemraStore;
 import com.flower.executor.TaskCheckingExecutor;
+import com.flower.mysql.transactions.CommitOutcomeUnknownException;
+import com.flower.mysql.transactions.GuardedTransactions;
 import com.flower.persistence.Checkpoint;
 import com.flower.persistence.FlowResumeException;
 import com.flower.persistence.FlowStatus;
 import com.flower.persistence.FlowerPersistence;
 import com.flower.persistence.PersistentStateMapping;
 import com.flower.persistence.StoredFlow;
-import com.flower.persistence.mysql.CommitOutcomeUnknownException;
 import com.flower.persistence.mysql.MySqlFlowStore;
 import com.flower.persistence.mysql.RetryPolicy;
 import io.vertx.core.Future;
@@ -41,15 +42,15 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
@@ -132,6 +133,8 @@ public final class ClusterExecutor {
   private final String deleteNodeSql;
 
   private final Reservations reservations = new Reservations();
+  /** Acquisitions committed, for tests. */
+  private final AtomicLong acquisitions = new AtomicLong();
   /** Locks created by the insert hook, by node instance; an instance uses its own once established. */
   private final Map<String, Long> insertedLocks = new ConcurrentHashMap<>();
   /** Flows that couldn't be resumed here, not to be picked up again before the time given. */
@@ -347,6 +350,11 @@ public final class ClusterExecutor {
     return reservations.size();
   }
 
+  /** How many acquisitions of Flows this process committed: a picked-up Flow's each. */
+  long acquisitions() {
+    return acquisitions.get();
+  }
+
   // ---------------- Internal: node ----------------
 
   Reservations reservations() {
@@ -487,7 +495,7 @@ public final class ClusterExecutor {
   }
 
   private void releaseAttempt(OwnershipToken token, int attempt, io.vertx.core.Promise<Void> done) {
-    Transactions.run(
+    GuardedTransactions.run(
             pool,
             tx ->
                 flocker
@@ -628,7 +636,7 @@ public final class ClusterExecutor {
    */
   private Future<Void> acquire(Node current, Reservations.Reservation reservation, long flowKey) {
     AtomicReference<OwnershipToken> tentative = new AtomicReference<>();
-    return Transactions.run(
+    return GuardedTransactions.run(
             pool,
             tx ->
                 Future.fromCompletionStage(ephemraStore.fence(tx, current.nodeId()))
@@ -656,6 +664,7 @@ public final class ClusterExecutor {
             acquired -> {
               OwnershipToken token = tentative.get();
               if (acquired.succeeded() && token != null) {
+                acquisitions.incrementAndGet();
                 resume(reservation, token, acquired.result());
               } else if (acquired.cause() instanceof CommitOutcomeUnknownException && token != null) {
                 // Maybe acquired: release exactly the tentative token, then the reservation

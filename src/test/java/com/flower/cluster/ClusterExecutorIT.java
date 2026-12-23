@@ -29,6 +29,9 @@ import com.flower.conf.InOutPrm;
 import com.flower.conf.Transition;
 import com.flower.engine.FlowerId;
 import com.flower.ephemra.EphemraConfig;
+import com.flower.mysql.transactions.CommitOutcomeUnknownException;
+import com.flower.mysql.transactions.FaultProxy;
+import com.flower.mysql.transactions.GuardedTransactions;
 import com.flower.persistence.Checkpoint;
 import com.flower.persistence.FlowPersistenceException;
 import com.flower.persistence.FlowSave;
@@ -38,7 +41,6 @@ import com.flower.persistence.PersistentStateMapping;
 import com.flower.persistence.StoredFlow;
 import com.flower.persistence.anno.Persist;
 import com.flower.persistence.anno.Persistent;
-import com.flower.persistence.mysql.CommitOutcomeUnknownException;
 import com.flower.persistence.mysql.MySqlFlowStore;
 import com.flower.persistence.mysql.RetryPolicy;
 import io.vertx.core.Future;
@@ -1044,36 +1046,39 @@ public class ClusterExecutorIT {
                 running));
       }
 
-      long dueAt = System.currentTimeMillis() + 10_000;
+      long dueAt = System.currentTimeMillis() + 20_000;
       List<String> flowIds = new ArrayList<>();
-      for (int id = 0; id < flowCount; id++) {
-        long hold = id % 2 == 0 ? 1 : 200 + (id * 37L) % 600;
-        flowIds.add(
-            seeder.start(new ClusterItLoadFlow(id, dueAt + (id % 20) * 100L, hold)).getFlowId().toString());
-      }
-      for (String flowId : flowIds) {
-        awaitTrue(() -> delayed(seeder, flowId), "Flow " + flowId + " seeded");
+      // In batches, so seeding doesn't take every connection of the pool at once
+      for (int batch = 0; batch < flowCount; batch += SEED_BATCH) {
+        List<String> seeding = new ArrayList<>();
+        for (int id = batch; id < Math.min(flowCount, batch + SEED_BATCH); id++) {
+          long hold = id % 2 == 0 ? 1 : 200 + (id * 37L) % 600;
+          seeding.add(
+              seeder.start(new ClusterItLoadFlow(id, dueAt + (id % 20) * 100L, hold)).getFlowId().toString());
+        }
+        for (String flowId : seeding) {
+          awaitTrue(() -> delayed(seeder, flowId), "Flow " + flowId + " seeded");
+        }
+        flowIds.addAll(seeding);
       }
       assertTrue(System.currentTimeMillis() < dueAt, "seeded before any is due");
       seeder.shutdown().get(60, TimeUnit.SECONDS);
       running.remove(seeder);
 
-      Set<ClusterExecutor> tookPart = ConcurrentHashMap.newKeySet();
       ClusterExecutor stopped = null;
+      long stoppedAcquisitions = 0;
       ClusterExecutor.Node stoppedNode = null;
       long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(180);
       while (ClusterItLoadFlow.finished() < flowCount) {
         for (ClusterExecutor picker : pickers) {
           int reserved = picker.reservedFlows();
           assertTrue(reserved <= capacity, reserved + " reserved, past the capacity");
-          if (reserved > 0) {
-            tookPart.add(picker);
-          }
         }
         if (stopped == null && ClusterItLoadFlow.finished() >= flowCount / 2) {
           stopped = pickers.get(0);
           stoppedNode = Objects.requireNonNull(stopped.currentNode());
           stopped.shutdown().get(60, TimeUnit.SECONDS);
+          stoppedAcquisitions = stopped.acquisitions();
           pickers.remove(stopped);
           running.remove(stopped);
           pickers.add(
@@ -1110,8 +1115,11 @@ public class ClusterExecutorIT {
       for (ClusterExecutor picker : pickers) {
         awaitTrue(() -> picker.reservedFlows() == 0, "reservations settled");
       }
-      assertTrue(tookPart.containsAll(pickers), "every running executor took part");
-      assertTrue(tookPart.contains(stopped), "the stopped executor took part before stopping");
+      // Took part: acquired Flows, and so ran their steps
+      for (ClusterExecutor picker : pickers) {
+        assertTrue(picker.acquisitions() > 0, picker.currentNode() + ": no Flow acquired");
+      }
+      assertTrue(stoppedAcquisitions > 0, "the stopped executor acquired none before stopping");
     } finally {
       for (ClusterExecutor executor : running) {
         executor.shutdown().get(60, TimeUnit.SECONDS);
@@ -1121,6 +1129,9 @@ public class ClusterExecutorIT {
       }
     }
   }
+
+  /** How many Flows the contention test seeds at once. */
+  private static final int SEED_BATCH = 10;
 
   /** A started executor of {@link ClusterItLoadFlow}s on {@code pool}, added to {@code running}. */
   private static ClusterExecutor loadExecutor(
@@ -1817,7 +1828,7 @@ public class ClusterExecutorIT {
     plain.save(new FlowSave(flowId, typeName, 0, Checkpoint.BEFORE_FLOW, null, new byte[] {1, 2, 3})).get();
     long flowKey = flowKey(flowId);
     MySqlFLockerEngine flocker = new MySqlFLockerEngine(pool, TABLES.flocker());
-    await(Transactions.run(pool, tx -> flocker.createResource(tx, flowKey, List.of()).mapEmpty()));
+    await(GuardedTransactions.run(pool, tx -> flocker.createResource(tx, flowKey, List.of()).mapEmpty()));
     return flowId;
   }
 
