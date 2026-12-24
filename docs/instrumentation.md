@@ -306,21 +306,48 @@ Insert, delete and loss-hook transactions go through `GuardedTransactions`, so t
 ```java
 public interface FlowStoreObserver {
   default void onWrite(FlowWriteEvent event) {}
+
+  FlowStoreObserver NONE = new FlowStoreObserver() {};
 }
 
 /** One logical write, once, with its final outcome. */
 public record FlowWriteEvent(
     String flowTypeName,            // a label: FlowTypes are few
     String flowId,                  // for logs only
-    WriteKind kind,                 // CREATE, UPDATE, FAILED_RECORD
-    @Nullable Checkpoint checkpoint, // the checkpoint written; null for a FAILED record without one
+    HookedWrite.Kind kind,          // CREATE, UPDATE, FINAL: the hook's own classification
+    @Nullable Checkpoint checkpoint, // the checkpoint saved; null for a fail, which keeps none
     FlowStatus resultingStatus,     // RUNNING, FINISHED, FAILED: what the record says if it committed
-    Outcome outcome,                // COMMITTED, OWNERSHIP_LOST, OUTCOME_UNKNOWN, FAILED
-    int attempts,
-    Map<RetryReason, Integer> retries,  // e.g. DEADLOCK_OR_CERTIFICATION, HIDDEN_ROLLBACK
-    Duration latency,               // all attempts, backoff included
-    @Nullable Throwable failure) {}
+    Outcome outcome,
+    int attempts,                   // zero if INVALID
+    Map<RetryReason, Integer> retries,  // retried attempts only, by reason; empty if none
+    Duration latency,               // the call to the outcome, all attempts and backoffs included
+    @Nullable Throwable failure) {
+
+  public enum Outcome {
+    COMMITTED,
+    CONFLICT,                       // refused by the record: stale version, final, already stored, not stored
+    REFUSED_BY_HOOK,                // the hook's inTransaction failed, and FlowStoreHook.refused calls that a
+                                    // refusal: in the cluster, ownership lost
+    RETRIES_EXHAUSTED,              // the last attempt rolled back for a retried reason; attempts ran out
+    OUTCOME_UNKNOWN,                // CommitOutcomeUnknownException; never retried
+    INVALID,                        // refused before any attempt
+    FAILED                          // anything else
+  }
+
+  public enum RetryReason {
+    DEADLOCK_OR_CERTIFICATION,      // 1213
+    SNAPSHOT_CONFLICT,              // MariaDB's 1020, with innodb_snapshot_isolation
+    HIDDEN_ROLLBACK                 // a savepoint gone: rolled back without the database reporting it
+  }
+}
 ```
+
+The store can't tell an ownership loss from another failure of its hook: F-Locker isn't its dependency. The hook
+says which failures are its refusals (`FlowStoreHook.refused`, false by default); flower-cluster's store hook is to
+recognize a lost ownership (F-Locker's `OwnershipLostException`, and its own "doesn't own it"), with step 4.
+
+A rollback that ends the write, because its attempts ran out, isn't counted in `retries`: `attempts` is always one
+more than the retries' sum, except for `INVALID`, with none.
 
 The event names the **checkpoint** written, rather than classifying it. Three checkpoints carry a Transition
 (`AFTER_TRANSIT`, `AFTER_STEP_ITERATION`, `AFTER_STEP`; see `Checkpoint.hasTransition()`): an application enabling
@@ -434,8 +461,8 @@ versions as the independent reference.
 1. `TransactionObserver` in flower-mysql-transactions, with connection disposition and the counting rule; the four
    modules pass one through, with labels.
 2. `EphemraObserver` and `EphemraStoreObserver`, with the heartbeat's explicit checkout.
-3. `FlowStoreObserver`.
-4. `ClusterObserver`, `health()` and the builder's wiring.
+3. `FlowStoreObserver`, and `FlowStoreHook.refused`.
+4. `ClusterObserver`, `health()` and the builder's wiring, with the store hook's `refused`.
 5. The benchmark reports from them, alongside the database.
 
 Each step is additive and can be released alone.
