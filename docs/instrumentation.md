@@ -161,7 +161,8 @@ and wire order are unchanged with an observer, including one that throws.
 ## Ephemra: `EphemraObserver`
 
 The existing `EphemeralNodeListener` stays the API for logic tied to a node: it may wrap up, and Ephemra waits for
-it. `EphemraObserver` is for reporting.
+it. `EphemraObserver` is for reporting. Implemented as below, with the records nested in the interface
+(`EphemraObserver.Heartbeat`, ...), so they don't crowd Ephemra's package.
 
 ```java
 public interface EphemraObserver {
@@ -183,6 +184,12 @@ public interface EphemraObserver {
   default void onAnomaly(Anomaly anomaly) {}
 }
 
+public record EstablishAttempt(
+    String nodeId,                  // new with each attempt
+    Outcome outcome,                // ESTABLISHED, FAILED, WITHHELD, TIMED_OUT, PROCESSED_LATE, CLOSED
+    Duration latency,               // sent to completion (to the decision if it didn't complete); zero if withheld
+    @Nullable Throwable failure) {}
+
 public record Lost(
     String nodeId,
     LossReason reason,
@@ -196,15 +203,18 @@ public record Heartbeat(
     Duration validityAtSend,        // time left before the local loss deadline when the attempt was sent
     Duration validityAtDecision,    // time left before that same deadline when the decision was made;
                                     // negative if the deadline had passed
-    Duration latency,               // sent to the decision
+    Duration latency,               // sent to completion; to the decision if it didn't complete (ABANDONED, CLOSED)
     @Nullable Throwable failure) {
 
   public enum Decision {
     SUCCEEDED,
-    SUCCEEDED_PROCESSED_LATE,       // completed before the deadline, but handled after it, e.g. after a JVM pause:
-                                    // it doesn't renew the node
+    SUCCEEDED_PROCESSED_LATE,       // updated the row, but handled after the deadline: it doesn't renew the node.
+                                    // latency > validityAtSend: it completed after the deadline; otherwise it
+                                    // was handled late, e.g. after a JVM pause
+    NOT_FOUND,                      // matched no row: voters deleted the instance
     FAILED,
-    ABANDONED                       // the wait timed out; the database operation goes on: see below
+    ABANDONED,                      // the wait timed out; the database operation goes on: see below
+    CLOSED                          // close requested while in flight; abandoned, as ABANDONED
   }
 }
 
@@ -222,8 +232,9 @@ public record SweepTick(
     String voterNodeId,
     boolean completed,              // as SweepHealth defines it
     Duration snapshotLatency,
-    int liveNodes,
-    int stalledNodes,               // nodes whose heartbeat version hasn't moved for longer than one interval
+    int liveNodes,                  // the nodes in the snapshot, the voter's own included
+    int stalledNodes,               // nodes whose heartbeat version this voter has seen unchanged for longer than
+                                    // H + T, the most a healthy node's can look unchanged between two reads
     Duration longestStall,          // the worst stall this voter saw: the earliest warning of a node in trouble
     int marksWritten,
     int deletes) {}
@@ -236,16 +247,19 @@ public record MembershipChange(
 }
 ```
 
-**Counting attempts.** `onHeartbeat` is the runtime's decision, one per attempt: count attempts from it alone. An
+**Counting attempts.** `onHeartbeat` is the runtime's decision, one per attempt: count attempts from it alone. A
+withheld heartbeat was never sent: it's `onHeartbeatWithheld`, not an attempt. An
 `ABANDONED` attempt's database operation isn't cancelled, and can still succeed or fail:
 `onAbandonedHeartbeatCompleted` reports that, at most once for that attempt, as a separate metric of eventual
 outcomes. Such an attempt produces two events, so the two mustn't be added up; and one whose operation hangs for
 good produces no second event at all.
 
-**Late, two ways.** `SUCCEEDED_PROCESSED_LATE` is a result that arrived in time but was handled after the deadline:
-the process was slow, e.g. a JVM pause. `completedAfterDeadline` is a database operation that itself finished after
-the deadline: the database or the pool was slow. Both are normal diagnostic events, the expected consequence of
-abandoning asynchronous work; neither is an anomaly.
+**Late, two ways.** `SUCCEEDED_PROCESSED_LATE` is a success handled after the deadline. Its `latency`, measured to
+the operation's completion, tells why: no more than `validityAtSend`, the result arrived in time and the process was
+slow, e.g. a JVM pause; more, the operation itself finished late. `completedAfterDeadline` is an abandoned database
+operation that itself finished after the deadline: the database or the pool was slow. Completion times are recorded
+when each operation completes, not when the node gets round to handling it, and only while there's an observer.
+Both are normal diagnostic events, the expected consequence of abandoning asynchronous work; neither is an anomaly.
 
 **How close the node came.** Both validities are measured against the deadline that stood when the attempt was
 sent, never one the attempt itself renewed. `validityAtSend` is the scheduling headroom: how much time the attempt
@@ -270,19 +284,22 @@ public interface EphemraStoreObserver {
 }
 
 public record StoreStatement(
-    Operation operation,            // HEARTBEAT, INSERT_NODE, SNAPSHOT, MARK, DELETE_NODE, LOSS_HOOK, FENCE
+    Operation operation,            // HEARTBEAT, SNAPSHOT, MARK: the store's single statements
     PoolRole pool,                  // HEARTBEAT or SWEEP: which of the store's pools it used
     Duration checkout,
     Duration query,
-    boolean succeeded) {}
+    boolean succeeded,
+    @Nullable Throwable failure) {}
 ```
 
-Today the heartbeat runs through `pool.preparedQuery(...)`, which hides its checkout. It would check out a
-connection explicitly, run the statement and give the connection back: the same work, with the checkout
-measurable. That's the only behavioural change in the design, and it doesn't change what runs on the database.
+The heartbeat, the snapshot read and the mark write ran through `pool.preparedQuery(...)`, which hides the
+checkout. Each now checks out a connection explicitly, runs its statement and gives the connection back: the same
+work, with the checkout measurable, and nothing different on the database. A mark's conflict is reported as the
+statement's failure; the store still turns it into "not written".
 
-Insert, delete and loss-hook transactions go through `GuardedTransactions`, so they report through a
-`TransactionObserver` too; the store takes one alongside.
+Insert, delete and loss-hook transactions go through `GuardedTransactions`, so they report through the
+`TransactionObserver` the store takes alongside, not as statements: their checkout is in their `TransactionEvent`.
+`fence` runs in its caller's transaction, which reports it.
 
 ## flower-persistence-mysql: `FlowStoreObserver`
 
