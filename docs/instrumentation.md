@@ -1,0 +1,420 @@
+# Instrumentation design
+
+Status: architecture approved by Codex, revised with its review. No code yet.
+
+## Why
+
+The membership losses in [the benchmark](benchmark.md) took two rounds of temporary builds to explain: heartbeats
+were waiting for pooled connections, not for rows. A production cluster would have shown only replayed Flows and
+lost nodes. Each module should report what it does, how long it waits and why it fails, permanently, so that the
+next problem of this kind is visible from the outside.
+
+## Goals
+
+- **Explain membership.** Why each node was lost; each heartbeat's scheduling delay, connection checkout and query
+  time; abandoned and withheld heartbeats and what eventually became of them; how close a node came to its loss
+  deadline; what each voter saw change in the membership.
+- **Explain Flow work.** Writes, acquisitions and releases: their outcomes, attempts, retries by reason and
+  latencies.
+- **Explain transactions.** For every guarded transaction attempt: connection checkout, body, COMMIT, cleanup, the
+  outcome, and what became of the connection.
+- **No metrics library.** The modules depend on none. An application maps the events to whatever it uses:
+  Micrometer, OpenTelemetry, logs, or the benchmark's report.
+- **Cheap when unused.** With no observer configured, behaviour stays as it is today, and the cost is a few clock
+  reads per operation.
+
+Not goals: tracing across processes, a metrics registry of our own, dashboards, or alert rules. The design should
+make each of them straightforward to add on top.
+
+What observers can't do: establish what committed. A COMMIT whose acknowledgement was lost is reported as an
+unknown outcome; whether it committed is in the database only. Counts that must be exact, like the benchmark's
+committed Transitions, keep coming from the database, with observer counts as a cross-check.
+
+## Shape
+
+Each module gets an **observer**: a Java interface with one default no-op method per kind of event, each taking an
+immutable record. Default methods let an observer implement only what it uses. Modules that already poll state
+(Ephemra's `AbandonedOperations` and `SweepHealth`) keep it, and flower-cluster adds one polled snapshot for gauges.
+
+Events are for counters and histograms; snapshots are for gauges. An adapter needs both.
+
+| Module | Observer | Configured on |
+| --- | --- | --- |
+| flower-mysql-transactions | `TransactionObserver` | each `GuardedTransactions.run` call site, through its module |
+| Ephemra | `EphemraObserver` | `Ephemra.NodeBuilder.observer(...)` |
+| Ephemra's MySQL store | `EphemraStoreObserver` | `MySqlEphemraStore`'s constructor |
+| flower-persistence-mysql | `FlowStoreObserver` | `MySqlFlowStore`'s constructor |
+| flower-cluster | `ClusterObserver` | `ClusterExecutor.Builder`, which passes the others on |
+
+F-Locker gets no observer of its own: its operations run inside its callers' transactions, which report them. Its
+pool methods use `GuardedTransactions`, so a `TransactionObserver` covers them.
+
+### Counting rule
+
+Two levels, never mixed:
+
+- **Attempts.** One `TransactionEvent` per physical transaction attempt, retried or not.
+- **Logical operations.** One event per write, acquisition or release, emitted once, with its **final** outcome,
+  its total attempts, its total latency (backoff included), and its retries by reason.
+
+No event reports an intermediate state as an outcome: a retried conflict is a count in its operation's
+`retries`, and an attempt's `TransactionEvent`, never an outcome of the operation.
+
+Retry reasons say only what the client can establish. MySQL error 1213 is an InnoDB deadlock or, on Galera, a
+certification conflict, and the error alone doesn't tell which: it's `DEADLOCK_OR_CERTIFICATION`, unless the
+cause is established independently.
+
+### Rules for every observer
+
+- **Synchronous, so it must be quick.** Methods are called on whatever thread completed the work: a Flower thread,
+  a Vert.x event loop or the executor's timer, and that thread waits for them. A slow or blocking adapter delays
+  the work it reports, heartbeats included. Adapters must return quickly and hand anything slow, such as writing
+  to a file, to an executor of their own.
+- **Contained.** An exception from an observer is caught and logged, at most once a minute per observer method, and
+  changes no outcome. An observer can't fail a transaction, a heartbeat or a Flow.
+- **Never inside a commit.** No callback runs between a transaction's `RELEASE SAVEPOINT` and its `COMMIT`, nor
+  while its outcome is still undecided: a transaction's event is emitted once its connection's disposition is
+  known.
+- **No re-entry.** Observers mustn't call back into the module that called them.
+- **Low-cardinality labels.** Events carry enums for labels, and also ids (node ids, Flow ids) for logs. Adapters
+  mustn't use ids as metric labels.
+- **Monotonic time.** Durations come from a monotonic clock, as `Duration`s: Ephemra's injected one where it has
+  one, so its deterministic simulation tests stay deterministic; `System.nanoTime()` elsewhere.
+- **Ordering.** Events are emitted after their outcome is known, in completion order. Only Ephemra's lifecycle
+  events (established, then lost) have a guaranteed order for one node.
+- **Compatibility.** Event records may gain components in minor releases. That's compatible for adapters that read
+  them through their accessors, which is all an observer needs; it breaks code that constructs the records, or
+  deconstructs them with record patterns. Applications shouldn't do either, except in tests.
+
+### Default logging
+
+Independent of observers, rate-limited per kind of event: a `WARNING` for an unexpected membership loss (any
+reason but `CLOSED`), a COMMIT with an unknown outcome, and a connection that couldn't be disposed of
+(`DISCARD_FAILED`). Some of these are logged today; the design makes it consistent.
+
+## flower-mysql-transactions: `TransactionObserver`
+
+```java
+public interface TransactionObserver {
+  default void onTransaction(TransactionEvent event) {}
+
+  TransactionObserver NONE = new TransactionObserver() {};
+}
+
+public record TransactionEvent(
+    String operation,               // the caller's label, from a small fixed set: "store.save", "cluster.acquire"
+    Outcome outcome,                // the transaction's
+    Duration checkout,              // waiting for a pooled connection
+    Duration body,                  // BEGIN to the end of the caller's statements
+    Duration commit,                // RELEASE SAVEPOINT and COMMIT; zero if it never got there
+    @Nullable Throwable failure,    // the transaction's
+    ConnectionDisposition connection,
+    Duration cleanup,               // the ROLLBACK if any, restoring autocommit, and the disposal
+    @Nullable Throwable cleanupFailure) {
+
+  public enum Outcome {
+    COMMITTED,
+    ROLLED_BACK,                    // the body failed, or a known rollback (deadlock, certification failure)
+    HIDDEN_ROLLBACK,                // HiddenRollbackException: the savepoint was gone at commit
+    OUTCOME_UNKNOWN,                // CommitOutcomeUnknownException: it may have committed
+    NOT_STARTED                     // no connection, or the session couldn't be set up
+  }
+
+  public enum ConnectionDisposition {
+    NOT_ACQUIRED,                   // checkout failed
+    RETURNED,                       // cleaned up, and given back to the pool
+    DISCARDED,                      // cleanup failed: its physical connection closed, the server rolls back
+    DISCARD_FAILED                  // the close couldn't be confirmed: kept out of the pool until it closes
+  }
+}
+```
+
+The transaction's outcome and its connection's disposition are independent. An acknowledged COMMIT followed by a
+failed autocommit restore and a failed physical close is `COMMITTED` with `DISCARD_FAILED`: the work is durable,
+and a connection is stuck outside the pool. That's the case operators most need to tell apart from a failure.
+
+`GuardedTransactions.run` gains overloads taking an operation label and an observer. It already checks out its
+connection explicitly (`pool.getConnection()`), so checkout time costs one clock read. Each module passes its own
+observer and labels; the labels are constants, documented per module.
+
+The guard's regression suite (hidden rollbacks, failed rollbacks, failed restores, failed discards, lost commit
+replies) becomes the instrumentation's test suite too: each case asserts its event, and that the guard's behaviour
+and wire order are unchanged with an observer, including one that throws.
+
+## Ephemra: `EphemraObserver`
+
+The existing `EphemeralNodeListener` stays the API for logic tied to a node: it may wrap up, and Ephemra waits for
+it. `EphemraObserver` is for reporting.
+
+```java
+public interface EphemraObserver {
+  // The node's own lifecycle
+  default void onEstablishAttempt(EstablishAttempt event) {}
+  default void onEstablished(String nodeId) {}
+  default void onLost(Lost event) {}
+
+  // Heartbeats
+  default void onHeartbeat(Heartbeat event) {}
+  default void onAbandonedHeartbeatCompleted(AbandonedHeartbeatCompleted event) {}
+  default void onHeartbeatWithheld(HeartbeatWithheld event) {}
+
+  // Voting
+  default void onSweepTick(SweepTick event) {}
+  default void onMembershipChange(MembershipChange event) {}
+
+  // Anomalies, as onAnomaly reports them today: invariant violations only
+  default void onAnomaly(Anomaly anomaly) {}
+}
+
+public record Lost(
+    String nodeId,
+    LossReason reason,
+    Duration sinceLastSuccessfulHeartbeat) {}
+
+/** The runtime's decision about one heartbeat attempt: one event per attempt. */
+public record Heartbeat(
+    String nodeId,
+    Decision decision,
+    Duration schedulingDelay,       // due to actually sent: the timer's and the Flow's lateness
+    Duration validityAtSend,        // time left before the local loss deadline when the attempt was sent
+    Duration validityAtDecision,    // time left before that same deadline when the decision was made;
+                                    // negative if the deadline had passed
+    Duration latency,               // sent to the decision
+    @Nullable Throwable failure) {
+
+  public enum Decision {
+    SUCCEEDED,
+    SUCCEEDED_PROCESSED_LATE,       // completed before the deadline, but handled after it, e.g. after a JVM pause:
+                                    // it doesn't renew the node
+    FAILED,
+    ABANDONED                       // the wait timed out; the database operation goes on: see below
+  }
+}
+
+/** What finally became of an abandoned attempt's database operation: one event per abandoned attempt. */
+public record AbandonedHeartbeatCompleted(
+    String nodeId,
+    boolean succeeded,
+    boolean completedAfterDeadline, // the database result arrived after the local loss deadline
+    Duration sinceSent,
+    @Nullable Throwable failure) {}
+
+public record HeartbeatWithheld(String nodeId, int outstandingAbandoned) {}
+
+public record SweepTick(
+    String voterNodeId,
+    boolean completed,              // as SweepHealth defines it
+    Duration snapshotLatency,
+    int liveNodes,
+    int stalledNodes,               // nodes whose heartbeat version hasn't moved for longer than one interval
+    Duration longestStall,          // the worst stall this voter saw: the earliest warning of a node in trouble
+    int marksWritten,
+    int deletes) {}
+
+public record MembershipChange(
+    String voterNodeId,
+    String nodeId,
+    String ownerEntityId,
+    Kind kind) {                    // APPEARED, MARKED, DELETED_BY_ME, DISAPPEARED (deleted by another, or closed)
+}
+```
+
+**Counting attempts.** `onHeartbeat` is the runtime's decision, one per attempt: count attempts from it alone. An
+`ABANDONED` attempt's database operation isn't cancelled, and can still succeed or fail:
+`onAbandonedHeartbeatCompleted` reports that, at most once for that attempt, as a separate metric of eventual
+outcomes. Such an attempt produces two events, so the two mustn't be added up; and one whose operation hangs for
+good produces no second event at all.
+
+**Late, two ways.** `SUCCEEDED_PROCESSED_LATE` is a result that arrived in time but was handled after the deadline:
+the process was slow, e.g. a JVM pause. `completedAfterDeadline` is a database operation that itself finished after
+the deadline: the database or the pool was slow. Both are normal diagnostic events, the expected consequence of
+abandoning asynchronous work; neither is an anomaly.
+
+**How close the node came.** Both validities are measured against the deadline that stood when the attempt was
+sent, never one the attempt itself renewed. `validityAtSend` is the scheduling headroom: how much time the attempt
+had. `validityAtDecision` is how close the node came to expiring: with 4 s left at send and a 3.9 s round trip, it's
+100 ms, while `validityAtSend` still says 4 s. A node whose `validityAtDecision` keeps shrinking is about to give
+itself up, seconds before it does.
+
+**Why a node was lost.** `Lost` gives the reason, and how long the node went without a successful heartbeat. That
+alone can't tell a slow database from a frozen process. Together with the heartbeats' scheduling delay (the
+process), checkout (the pool) and query time (the database), it can.
+
+**Membership changes** are what one voter saw, from its snapshots. Two voters report the same change twice; an
+adapter counts deletions from `DELETED_BY_ME` only.
+
+### Ephemra's MySQL store: `EphemraStoreObserver`
+
+Ephemra's core times a heartbeat as a whole. The checkout is MySQL-specific, so the MySQL store reports it:
+
+```java
+public interface EphemraStoreObserver {
+  default void onStatement(StoreStatement event) {}
+}
+
+public record StoreStatement(
+    Operation operation,            // HEARTBEAT, INSERT_NODE, SNAPSHOT, MARK, DELETE_NODE, LOSS_HOOK, FENCE
+    PoolRole pool,                  // HEARTBEAT or SWEEP: which of the store's pools it used
+    Duration checkout,
+    Duration query,
+    boolean succeeded) {}
+```
+
+Today the heartbeat runs through `pool.preparedQuery(...)`, which hides its checkout. It would check out a
+connection explicitly, run the statement and give the connection back: the same work, with the checkout
+measurable. That's the only behavioural change in the design, and it doesn't change what runs on the database.
+
+Insert, delete and loss-hook transactions go through `GuardedTransactions`, so they report through a
+`TransactionObserver` too; the store takes one alongside.
+
+## flower-persistence-mysql: `FlowStoreObserver`
+
+```java
+public interface FlowStoreObserver {
+  default void onWrite(FlowWriteEvent event) {}
+}
+
+/** One logical write, once, with its final outcome. */
+public record FlowWriteEvent(
+    String flowTypeName,            // a label: FlowTypes are few
+    String flowId,                  // for logs only
+    WriteKind kind,                 // CREATE, UPDATE, FAILED_RECORD
+    @Nullable Checkpoint checkpoint, // the checkpoint written; null for a FAILED record without one
+    FlowStatus resultingStatus,     // RUNNING, FINISHED, FAILED: what the record says if it committed
+    Outcome outcome,                // COMMITTED, OWNERSHIP_LOST, OUTCOME_UNKNOWN, FAILED
+    int attempts,
+    Map<RetryReason, Integer> retries,  // e.g. DEADLOCK_OR_CERTIFICATION, HIDDEN_ROLLBACK
+    Duration latency,               // all attempts, backoff included
+    @Nullable Throwable failure) {}
+```
+
+The event names the **checkpoint** written, rather than classifying it. Three checkpoints carry a Transition
+(`AFTER_TRANSIT`, `AFTER_STEP_ITERATION`, `AFTER_STEP`; see `Checkpoint.hasTransition()`): an application enabling
+all three persists one Transition up to three times. Counting decisions is the consumer's call, from its own
+checkpoint configuration. The benchmark, with its configuration, counts one Transition per committed write with
+`checkpoint.hasTransition()`, and keeps the database's version count as the reference.
+
+Each attempt is also a `TransactionEvent`, labelled `store.save`.
+
+## flower-cluster: `ClusterObserver` and `health()`
+
+```java
+public interface ClusterObserver {
+  default void onPickUpRound(PickUpRound event) {}
+  default void onAcquisition(Acquisition event) {}
+  default void onRelease(Release event) {}
+  default void onOwnershipLost(OwnershipLost event) {}   // a stale write refused: the Flow was taken away
+  default void onShutdownPhase(ShutdownPhase event) {}
+}
+
+public record PickUpRound(
+    Duration duration,
+    int candidatesRead,
+    int reserved,
+    int acquired,
+    boolean capacityFull) {}
+
+/** One logical acquisition, once, with its final outcome. */
+public record Acquisition(
+    String flowId,
+    Kind kind,                      // PICK_UP or CREATE
+    Outcome outcome,                // ACQUIRED, TAKEN_BY_ANOTHER, NOT_RUNNING, LOCK_GONE, CONFLICT,
+                                    // OUTCOME_UNKNOWN, FAILED (connection failures, unexpected database errors)
+    int attempts,
+    Map<RetryReason, Integer> retries,
+    Duration latency,
+    @Nullable Throwable failure) {}
+
+/** One logical release, once, with its final outcome. */
+public record Release(
+    String flowId,
+    Reason reason,                  // EXECUTION_ENDED, SHUTDOWN, SWEEP, UNKNOWN_OUTCOME_RECOVERY
+    Outcome outcome,                // RELEASED, NOTHING_TO_RELEASE, FAILED, GAVE_UP
+    int attempts,
+    Map<RetryReason, Integer> retries,
+    Duration latency) {}
+```
+
+`ClusterExecutor.Builder` takes a `ClusterObserver`, and, with typed methods of their own, the observers of the
+modules it builds: `ephemraObserver(...)`, `ephemraStoreObserver(...)`, `flowStoreObserver(...)`,
+`transactionObserver(...)`. An application with one adapter for everything passes it to each.
+
+**Polled health**, for gauges, from `executor.health()`:
+
+```java
+public record ClusterHealth(
+    @Nullable String nodeId,
+    Duration remainingValidity,
+    int running,
+    int reserved,
+    int maxRunning,
+    AbandonedOperations abandonedHeartbeats,
+    AbandonedOperations abandonedSweeps,
+    SweepHealth sweep) {}
+```
+
+Everything in it exists already; `health()` gathers it in one call. It's a best-effort snapshot: its fields are read
+one after another, without a lock, while they change, so they needn't be consistent with each other.
+
+## What this would have shown in the benchmark
+
+| Question we had | Answered by |
+| --- | --- |
+| Why were nodes lost? | `Lost`: `ABANDON`, with time since the last successful heartbeat |
+| Slow process, pool or database? | `Heartbeat.schedulingDelay`; `StoreStatement` `checkout` against `query` |
+| Were heartbeats abandoned or withheld, and what became of them? | `ABANDONED`, `onHeartbeatWithheld`, `onAbandonedHeartbeatCompleted` |
+| How close were other nodes to giving up? | `Heartbeat.validityAtDecision`; voters' `SweepTick.longestStall` |
+| Who was holding the connections? | `TransactionEvent.checkout`, `body` and `commit`, by `operation` |
+| How many Transitions committed? | The database's versions; `FlowWriteEvent` with a Transition checkpoint, as a cross-check |
+| How evenly were Flows distributed? | `Acquisition` per executor, and its `TAKEN_BY_ANOTHER` rate |
+
+The benchmark would use these observers alongside its database counting, with `performance_schema` and the
+versions as the independent reference.
+
+## Cost
+
+- No observer: a no-op call and a few clock reads per operation. No allocation, if events are built only when the
+  observer isn't `NONE`.
+- With an observer: one small record per event, plus whatever the adapter does, on the calling thread. At the
+  benchmark's rates (hundreds of transactions a second per executor) the records are negligible next to a database
+  round trip. The benchmark should confirm it: run with and without a counting observer and compare Transitions/s.
+
+## Testing
+
+- Unit tests per module with recording observers: each outcome emitted once, with the right labels; the counting
+  rule (one event per attempt, one per logical operation); an observer that throws changing no outcome.
+- The guard's regression suite, as above: every case asserts its `TransactionEvent`, outcome and disposition, and
+  that wire order is unchanged with an observer.
+- Integration tests reusing existing scenarios:
+  - the saturated-pool tests: heartbeat `checkout` grows, `ABANDONED`, withheld, then `Lost(ABANDON)`; each
+    abandoned attempt completes once; with a heartbeat pool, none of that;
+  - the hidden-rollback and unknown-outcome tests: `HIDDEN_ROLLBACK` and `OUTCOME_UNKNOWN` attempts, and the
+    matching `FlowWriteEvent` and `Acquisition` outcomes;
+  - the cleanup races: `MembershipChange(DELETED_BY_ME)` from one voter, `LOCK_GONE` acquisitions;
+  - the contention test: retries by reason and `TAKEN_BY_ANOTHER` acquisitions add up to what the database saw.
+- Ephemra's simulation tests, with the injected clock: scheduling delay, `SUCCEEDED_PROCESSED_LATE` after a
+  simulated pause, and `completedAfterDeadline`, deterministically.
+
+## Rollout
+
+1. `TransactionObserver` in flower-mysql-transactions, with connection disposition and the counting rule; the four
+   modules pass one through, with labels.
+2. `EphemraObserver` and `EphemraStoreObserver`, with the heartbeat's explicit checkout.
+3. `FlowStoreObserver`.
+4. `ClusterObserver`, `health()` and the builder's wiring.
+5. The benchmark reports from them, alongside the database.
+
+Each step is additive and can be released alone.
+
+## Decisions
+
+From Codex's review:
+
+1. **Observers per module**, not an event bus: each library stays usable alone.
+2. **Records**, with the compatibility caveat above.
+3. **Checkout timed explicitly** for guarded transactions and heartbeats. Vert.x's metrics SPI, which can report
+   every pool's queueing when an application enables it, stays an optional integration, documented.
+4. **Default warnings** for unexpected membership losses, unknown commit outcomes and failed connection disposals;
+   not for `CLOSED`; rate-limited.
+5. **Late heartbeats** are normal diagnostic events, not anomalies. Anomalies stay for invariant violations.
+6. **No `observer(Object)`**: typed builder methods only.
