@@ -74,6 +74,10 @@ import org.junit.jupiter.api.Timeout;
  * finishes, records its completion and has no Transition: Transitions are checkpoints less one a Flow. Also reports
  * the time from due to each Flow's step c first running (p50, p90, p99, max), steps run again, executors that lost
  * their membership, and on Galera, each member's certification failures and brute-force aborts over the window.
+ * Per member, from its status counters and its {@code performance_schema} where it has one, from the window's
+ * start snapshot, just before the due time, to its end: prepared executions, transactions, statements by kind
+ * (heartbeats, acquisitions, checkpoints, finalizations, the guard's, ...), and row operations by table: see {@link
+ * BenchmarkDatabaseActivity}. The benchmark turns on the instruments that needs, where it may.
  * To standard output, and to {@code build/benchmark/}. Uses its own tables, prefixed {@code cluster_bench_}.
  *
  * <p>Flows are seeded by short-lived executors, {@value #PER_SEEDER} each, which release them as they shut down:
@@ -81,7 +85,8 @@ import org.junit.jupiter.api.Timeout;
  */
 @Timeout(value = 60, unit = TimeUnit.MINUTES, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 public class ClusterBenchmarkIT {
-  private static final ClusterTables TABLES = ClusterTables.withPrefix("cluster_bench_");
+  private static final String PREFIX = "cluster_bench_";
+  private static final ClusterTables TABLES = ClusterTables.withPrefix(PREFIX);
   /** How long before the Flows' due time the window's start is snapshotted. */
   private static final long SNAPSHOT_LEAD_MILLIS = 500;
   /** How many Flows each seeder starts, then releases as it shuts down. */
@@ -128,6 +133,10 @@ public class ClusterBenchmarkIT {
       List<Pool> memberPools = new ArrayList<>();
       for (MySQLConnectOptions member : members) {
         memberPools.add(pool(vertx, member, 4, pools));
+      }
+      BenchmarkDatabaseActivity activity = new BenchmarkDatabaseActivity(TABLES, PREFIX);
+      for (Pool member : memberPools) {
+        BenchmarkDatabaseActivity.enable(member);
       }
       BenchFlow.reset(flowCount);
 
@@ -189,6 +198,10 @@ public class ClusterBenchmarkIT {
       String versionsSql = "SELECT COALESCE(SUM(`version`), 0) FROM {flow} WHERE flow_type_name = ?";
       long versionsBefore = count(admin, versionsSql, BenchFlow.NAME);
       long acquisitionsBefore = acquisitions(pickers);
+      List<BenchmarkDatabaseActivity.Snapshot> activityBefore = new ArrayList<>();
+      for (Pool member : memberPools) {
+        activityBefore.add(activity.snapshot(member));
+      }
       assertTrue(
           System.currentTimeMillis() < dueAt,
           "the window's start snapshotted after the Flows were due: raise FLOWER_BENCHMARK_LEAD_SECONDS");
@@ -211,6 +224,10 @@ public class ClusterBenchmarkIT {
           Duration.ofSeconds(60));
       long windowEnd = System.currentTimeMillis();
       long[] conflictsAfter = galeraConflicts(memberPools);
+      List<BenchmarkDatabaseActivity.Snapshot> activityAfter = new ArrayList<>();
+      for (Pool member : memberPools) {
+        activityAfter.add(activity.snapshot(member));
+      }
       long checkpoints = count(admin, versionsSql, BenchFlow.NAME) - versionsBefore;
       long acquisitions = acquisitions(pickers) - acquisitionsBefore;
       assertEquals(0, count(admin, "SELECT COUNT(*) FROM {flocker_resource}"), "Flows' resources left");
@@ -280,6 +297,15 @@ public class ClusterBenchmarkIT {
             conflictsBefore[m] < 0
                 ? "not Galera"
                 : (conflictsAfter[m] - conflictsBefore[m]) + " certification failures and brute-force aborts");
+        for (String activityLine : activity.report(activityBefore.get(m), activityAfter.get(m))) {
+          line(report, "    %s", activityLine);
+        }
+      }
+      if (host2 != null) {
+        line(
+            report,
+            "  on Galera, each member's BEGINs include one for each writeset it applied from the other, and its"
+                + " rows the rows applied: don't sum members' statements or rows");
       }
       System.out.print(report);
       Path dir = Path.of("build", "benchmark");
