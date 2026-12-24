@@ -50,7 +50,7 @@ import org.junit.jupiter.api.Timeout;
 /**
  * The cluster's throughput: executors competing for many Flows due at once, each three steps with no delay between
  * b and c, so the time goes to persistence and coordination. Asserts only correctness (each Flow finishes once, with
- * all its saves); the numbers are reported, never asserted, so a slow machine can't fail it.
+ * all its checkpoints); the numbers are reported, never asserted, so a slow machine can't fail it.
  *
  * <p>Opt-in: runs only when {@code FLOWER_BENCHMARK} is set, besides {@link TestDatabases}' {@code FLOWER_MYSQL_HOST}.
  * With {@code FLOWER_GALERA_HOST_2}, executors alternate between the two members. Tuned by:
@@ -67,10 +67,14 @@ import org.junit.jupiter.api.Timeout;
  *       finish, and the executors join, within it
  * </ul>
  *
- * <p>Reports Flows per second, overall and per executor, saves per second, the time from the Flows' due time to
- * each one's finish (p50, p90, p99, max), steps run again, executors that lost their membership, and on Galera, the
- * certification failures and brute-force aborts counted on each member meanwhile. To standard output, and to {@code
- * build/benchmark/}. Uses its own tables, prefixed {@code cluster_bench_}.
+ * <p>Reports four rates over one window, from the Flows' due time until every Flow is confirmed FINISHED in the
+ * database: committed Transitions per second, the primary one; committed checkpoints per second; successful
+ * acquisitions per second, overall and per executor; and finished Flows per second. Checkpoints are counted from
+ * the Flows' versions, each committed checkpoint bumping its Flow's by one. A Flow's last checkpoint, after it
+ * finishes, records its completion and has no Transition: Transitions are checkpoints less one a Flow. Also reports
+ * the time from due to each Flow's step c first running (p50, p90, p99, max), steps run again, executors that lost
+ * their membership, and on Galera, each member's certification failures and brute-force aborts over the window.
+ * To standard output, and to {@code build/benchmark/}. Uses its own tables, prefixed {@code cluster_bench_}.
  *
  * <p>Flows are seeded by short-lived executors, {@value #PER_SEEDER} each, which release them as they shut down:
  * one seeder releasing every Flow at once would measure that release, not the cluster.
@@ -78,6 +82,8 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(value = 60, unit = TimeUnit.MINUTES, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 public class ClusterBenchmarkIT {
   private static final ClusterTables TABLES = ClusterTables.withPrefix("cluster_bench_");
+  /** How long before the Flows' due time the window's start is snapshotted. */
+  private static final long SNAPSHOT_LEAD_MILLIS = 500;
   /** How many Flows each seeder starts, then releases as it shuts down. */
   private static final int PER_SEEDER = 100;
   /** How many Flows a seeder starts at once, before waiting for them to be saved. */
@@ -125,11 +131,11 @@ public class ClusterBenchmarkIT {
       }
       BenchFlow.reset(flowCount);
 
-      // A Flow run without interruption: its version counts its committed saves
+      // A Flow run without interruption: its version counts its committed checkpoints
       ClusterExecutor first = executor(pool(vertx, members.get(0), poolSize, pools), "bench-seed-0", 1, 1, running);
       FlowFuture<BenchFlow> reference = first.start(new BenchFlow(-1, 0));
       assertEquals("abc", reference.getFuture().get(60, TimeUnit.SECONDS).trail);
-      long savesPerFlow = Objects.requireNonNull(stored(first, reference.getFlowId().toString())).version();
+      long checkpointsPerFlow = Objects.requireNonNull(stored(first, reference.getFlowId().toString())).version();
       stop(first, running);
 
       long seedingStarted = System.currentTimeMillis();
@@ -172,7 +178,20 @@ public class ClusterBenchmarkIT {
           System.currentTimeMillis() < dueAt,
           "seeding took " + seedingMillis + " ms, and the executors joined, after the Flows were due: raise "
               + "FLOWER_BENCHMARK_LEAD_SECONDS");
+      // The window's start, snapshotted just before it: no Flow is due yet, so no checkpoint or acquisition is
+      // missed, and the idle lead's Galera conflicts aren't counted
+      long untilSnapshot = dueAt - SNAPSHOT_LEAD_MILLIS - System.currentTimeMillis();
+      if (untilSnapshot > 0) {
+        Thread.sleep(untilSnapshot);
+      }
       long[] conflictsBefore = galeraConflicts(memberPools);
+      // Each committed checkpoint bumps its Flow's version by one
+      String versionsSql = "SELECT COALESCE(SUM(`version`), 0) FROM {flow} WHERE flow_type_name = ?";
+      long versionsBefore = count(admin, versionsSql, BenchFlow.NAME);
+      long acquisitionsBefore = acquisitions(pickers);
+      assertTrue(
+          System.currentTimeMillis() < dueAt,
+          "the window's start snapshotted after the Flows were due: raise FLOWER_BENCHMARK_LEAD_SECONDS");
 
       long deadline = dueAt + TimeUnit.MINUTES.toMillis(30);
       while (BenchFlow.finished() < flowCount) {
@@ -180,15 +199,23 @@ public class ClusterBenchmarkIT {
             System.currentTimeMillis() < deadline, BenchFlow.finished() + " of " + flowCount + " Flows finished");
         Thread.sleep(50);
       }
-      long[] conflictsAfter = galeraConflicts(memberPools);
 
-      // Correct: every Flow finished, once, with every save committed. Its last step ran: its last save may follow
+      // The window's end: every Flow FINISHED, with every checkpoint committed. Step c ran first; its checkpoint, and
+      // the Flow's last, commit after it
       String finishedSql = "SELECT COUNT(*) FROM {flow} WHERE flow_type_name = ? AND `status` = ? AND `version` = ?";
       awaitTrue(
-          () -> count(admin, finishedSql, BenchFlow.NAME, FlowStatus.FINISHED.name(), savesPerFlow) == flowCount + 1L,
-          "every Flow FINISHED with " + savesPerFlow + " committed saves, the reference included",
+          () ->
+              count(admin, finishedSql, BenchFlow.NAME, FlowStatus.FINISHED.name(), checkpointsPerFlow)
+                  == flowCount + 1L,
+          "every Flow FINISHED with " + checkpointsPerFlow + " committed checkpoints, the reference included",
           Duration.ofSeconds(60));
+      long windowEnd = System.currentTimeMillis();
+      long[] conflictsAfter = galeraConflicts(memberPools);
+      long checkpoints = count(admin, versionsSql, BenchFlow.NAME) - versionsBefore;
+      long acquisitions = acquisitions(pickers) - acquisitionsBefore;
       assertEquals(0, count(admin, "SELECT COUNT(*) FROM {flocker_resource}"), "Flows' resources left");
+      // Each Flow's last checkpoint records its completion, without a Transition
+      long transitions = checkpoints - flowCount;
       int replays = 0;
       for (int id = 0; id < flowCount; id++) {
         int[] runs = BenchFlow.runs(id);
@@ -198,14 +225,11 @@ public class ClusterBenchmarkIT {
       }
 
       long[] latencies = new long[flowCount];
-      long lastFinish = 0;
       for (int id = 0; id < flowCount; id++) {
-        long finished = BenchFlow.finishedAt.get(id);
-        latencies[id] = finished - dueAt;
-        lastFinish = Math.max(lastFinish, finished);
+        latencies[id] = BenchFlow.finishedAt.get(id) - dueAt;
       }
       Arrays.sort(latencies);
-      double seconds = Math.max(1, lastFinish - dueAt) / 1000.0;
+      double seconds = Math.max(1, windowEnd - dueAt) / 1000.0;
 
       StringBuilder report = new StringBuilder();
       line(report, "flower-cluster benchmark, %s", Instant.now());
@@ -223,11 +247,14 @@ public class ClusterBenchmarkIT {
           report,
           "Ephemra timings: %s",
           System.getenv("FLOWER_BENCHMARK_EPHEMRA_DEFAULTS") != null ? "defaults" : "250 ms heartbeats, 5 s expiry");
-      line(report, "all due to last finish: %.2f s", seconds);
-      line(report, "throughput: %.1f Flows/s, %.1f saves/s", flowCount / seconds, flowCount * savesPerFlow / seconds);
+      line(report, "window, from due until every Flow is confirmed FINISHED: %.2f s", seconds);
+      line(report, "committed Transitions: %.1f/s (%d)", transitions / seconds, transitions);
+      line(report, "committed checkpoints: %.1f/s (%d)", checkpoints / seconds, checkpoints);
+      line(report, "successful acquisitions: %.1f/s (%d)", acquisitions / seconds, acquisitions);
+      line(report, "finished Flows: %.1f/s (%d)", flowCount / seconds, flowCount);
       line(
           report,
-          "due to finish: p50 %d ms, p90 %d ms, p99 %d ms, max %d ms",
+          "due to step c's first run: p50 %d ms, p90 %d ms, p99 %d ms, max %d ms",
           percentile(latencies, 50),
           percentile(latencies, 90),
           percentile(latencies, 99),
@@ -323,6 +350,15 @@ public class ClusterBenchmarkIT {
     }
   }
 
+  /** Successful acquisitions so far, by all of {@code pickers}. */
+  private static long acquisitions(List<ClusterExecutor> pickers) {
+    long sum = 0;
+    for (ClusterExecutor picker : pickers) {
+      sum += picker.acquisitions();
+    }
+    return sum;
+  }
+
   /** Per member: certification failures and brute-force aborts so far; -1 if it isn't Galera. */
   private static long[] galeraConflicts(List<Pool> members) throws Exception {
     long[] counts = new long[members.size()];
@@ -401,7 +437,7 @@ class BenchFlow {
   static final String NAME = "ClusterBench_ThreeStep";
   /** By the Flow's id: runs of a, b and c, in this JVM. */
   private static volatile AtomicIntegerArray[] stepRuns = new AtomicIntegerArray[0];
-  /** By the Flow's id: when c first ran, in epoch milliseconds; its save commits right after. */
+  /** By the Flow's id: when c first ran, in epoch milliseconds; its checkpoint, and the Flow's last, commit after. */
   static volatile AtomicLongArray finishedAt = new AtomicLongArray(0);
   private static final AtomicInteger FINISHED = new AtomicInteger();
 
