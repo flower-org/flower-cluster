@@ -68,6 +68,9 @@ import org.junit.jupiter.api.Timeout;
  *       database: not representative throughput
  *   <li>{@code FLOWER_BENCHMARK_LEAD_SECONDS}: from seeding's start to when every Flow is due, 120: seeding must
  *       finish, and the executors join, within it
+ *   <li>{@code FLOWER_BENCHMARK_OBSERVERS}: if {@code 0}, the competing executors run without observers, as every
+ *       run did before them: compare the two for the observers' cost. Otherwise each has {@link
+ *       BenchmarkObservers}, every module's, counting
  * </ul>
  *
  * <p>Reports four rates over one window, from the Flows' due time until every Flow is confirmed FINISHED in the
@@ -81,7 +84,14 @@ import org.junit.jupiter.api.Timeout;
  * start snapshot, just before the due time, to its end: prepared executions, transactions, statements by kind
  * (heartbeats, acquisitions, checkpoints, finalizations, the guard's, ...), and row operations by table: see {@link
  * BenchmarkDatabaseActivity}. The benchmark turns on the instruments that needs, where it may.
- * To standard output, and to {@code build/benchmark/}. Uses its own tables, prefixed {@code cluster_bench_}.
+ *
+ * <p>With observers, also what the competing executors' observers counted over the same window, together and per
+ * executor (see {@link BenchmarkObservers}), its cross-checks against the database's counts, and each executor's
+ * {@code health()} at the window's end. Seeders are never observed. The observers' window closes once their counts
+ * caught up with the database's, or after a few seconds: an event follows its commit's reply.
+ *
+ * <p>To standard output, and to {@code build/benchmark/}, with the observers' counts as CSV. Uses its own tables,
+ * prefixed {@code cluster_bench_}.
  *
  * <p>Flows are seeded by short-lived executors, {@value #PER_SEEDER} each, which release them as they shut down:
  * one seeder releasing every Flow at once would measure that release, not the cluster.
@@ -108,6 +118,10 @@ public class ClusterBenchmarkIT {
   private static final boolean STRESS = "1".equals(System.getenv("FLOWER_BENCHMARK_AGGRESSIVE"));
   /** The timings the run uses: Ephemra's defaults, those production uses, unless it's a stress run. */
   private static final EphemraConfig EPHEMRA = STRESS ? AGGRESSIVE : EphemraConfig.DEFAULTS;
+  /** Whether the competing executors have observers: unless {@code FLOWER_BENCHMARK_OBSERVERS=0}. */
+  private static final boolean OBSERVING = !"0".equals(System.getenv("FLOWER_BENCHMARK_OBSERVERS"));
+  /** How long the observers' window may stay open after the database's, for their counts to catch up. */
+  private static final Duration OBSERVER_SETTLE = Duration.ofSeconds(5);
 
   @Test
   void throughput() throws Exception {
@@ -151,7 +165,7 @@ public class ClusterBenchmarkIT {
 
       // A Flow run without interruption: its version counts its committed checkpoints
       ClusterExecutor first =
-          executor(pool(vertx, members.get(0), poolSize, pools), null, "bench-seed-0", 1, 1, running);
+          executor(pool(vertx, members.get(0), poolSize, pools), null, null, "bench-seed-0", 1, 1, running);
       FlowFuture<BenchFlow> reference = first.start(new BenchFlow(-1, 0));
       assertEquals("abc", reference.getFuture().get(60, TimeUnit.SECONDS).trail);
       long checkpointsPerFlow = Objects.requireNonNull(stored(first, reference.getFlowId().toString())).version();
@@ -163,7 +177,7 @@ public class ClusterBenchmarkIT {
       for (int from = 0; from < flowCount; from += PER_SEEDER) {
         seeders++;
         Pool seedPool = pool(vertx, members.get(seeders % members.size()), poolSize, pools);
-        ClusterExecutor seeder = executor(seedPool, null, "bench-seed-" + seeders, 1, 1, running);
+        ClusterExecutor seeder = executor(seedPool, null, null, "bench-seed-" + seeders, 1, 1, running);
         for (int batch = from; batch < Math.min(flowCount, from + PER_SEEDER); batch += SEED_BATCH) {
           List<String> seeding = new ArrayList<>();
           for (int id = batch; id < Math.min(flowCount, batch + SEED_BATCH); id++) {
@@ -182,13 +196,19 @@ public class ClusterBenchmarkIT {
 
       List<ClusterExecutor> pickers = new ArrayList<>();
       List<String> joinedAs = new ArrayList<>();
+      List<BenchmarkObservers> observers = new ArrayList<>();
       for (int i = 0; i < executorCount; i++) {
         MySQLConnectOptions member = members.get(i % members.size());
+        BenchmarkObservers observed = OBSERVING ? new BenchmarkObservers() : null;
+        if (observed != null) {
+          observers.add(observed);
+        }
         // The reserved connections come out of the executor's budget
         ClusterExecutor picker =
             executor(
                 pool(vertx, member, poolSize - heartbeatConnections, pools),
                 heartbeatConnections == 0 ? null : pool(vertx, member, heartbeatConnections, pools),
+                observed,
                 "bench-" + i,
                 capacity,
                 pageSize,
@@ -214,6 +234,9 @@ public class ClusterBenchmarkIT {
       List<BenchmarkDatabaseActivity.Snapshot> activityBefore = new ArrayList<>();
       for (Pool member : memberPools) {
         activityBefore.add(activity.snapshot(member));
+      }
+      for (BenchmarkObservers observed : observers) {
+        observed.startWindow();
       }
       assertTrue(
           System.currentTimeMillis() < dueAt,
@@ -243,6 +266,21 @@ public class ClusterBenchmarkIT {
       }
       long checkpoints = count(admin, versionsSql, BenchFlow.NAME) - versionsBefore;
       long acquisitions = acquisitions(pickers) - acquisitionsBefore;
+      // Each write's event follows its commit's reply: the observers' window closes once they've caught up
+      long settleDeadline = System.nanoTime() + OBSERVER_SETTLE.toNanos();
+      while (!observers.isEmpty()
+          && committedWrites(observers.stream().map(BenchmarkObservers::current).toList()) < checkpoints
+          && System.nanoTime() < settleDeadline) {
+        Thread.sleep(10);
+      }
+      List<BenchmarkObservers.Window> observedWindows = new ArrayList<>();
+      for (BenchmarkObservers observed : observers) {
+        observedWindows.add(observed.endWindow());
+      }
+      List<ClusterHealth> health = new ArrayList<>();
+      for (ClusterExecutor picker : pickers) {
+        health.add(picker.health());
+      }
       assertEquals(0, count(admin, "SELECT COUNT(*) FROM {flocker_resource}"), "Flows' resources left");
       // Each Flow's last checkpoint records its completion, without a Transition
       long transitions = checkpoints - flowCount;
@@ -281,6 +319,12 @@ public class ClusterBenchmarkIT {
       line(report, "seeding: %d ms, by %d seeders", seedingMillis, seeders);
       line(
           report,
+          "observers: %s",
+          OBSERVING
+              ? "counting, on each competing executor, every module's"
+              : "none (FLOWER_BENCHMARK_OBSERVERS=0)");
+      line(
+          report,
           "Ephemra timings: %s",
           STRESS
               ? "AGGRESSIVE, a stress run: 250 ms heartbeats, 5 s expiry"
@@ -309,6 +353,14 @@ public class ClusterBenchmarkIT {
             picker.acquisitions(),
             picker.acquisitions() / seconds,
             rejoined ? ", LOST ITS MEMBERSHIP" : "");
+        if (OBSERVING) {
+          BenchmarkObservers.Window own = observedWindows.get(i);
+          line(report, "    observed: %s", summary(own, "acquisition|"));
+          line(report, "    observed: %s", summary(own, "heartbeat|"));
+          String losses = summary(own, "lost|");
+          line(report, "    observed: %s", losses.isEmpty() ? "no loss" : losses);
+          line(report, "    health at the window's end: %s", health.get(i));
+        }
       }
       for (int m = 0; m < members.size(); m++) {
         line(
@@ -328,13 +380,45 @@ public class ClusterBenchmarkIT {
             "  on Galera, each member's BEGINs include one for each writeset it applied from the other, and its"
                 + " rows the rows applied: don't sum members' statements or rows");
       }
+      BenchmarkObservers.Window together = BenchmarkObservers.Window.merged(observedWindows);
+      if (OBSERVING) {
+        long writes = committedWrites(observedWindows);
+        long acquired = together.sum("acquisition|ACQUIRED");
+        line(report, "observed, by the competing executors together, over the window:");
+        line(
+            report,
+            "  cross-check: committed checkpoints %d by the database, %d observed committed UPDATE and FINAL"
+                + " writes%s",
+            checkpoints,
+            writes,
+            writes == checkpoints ? "" : ": DIFFERENT");
+        line(
+            report,
+            "  cross-check: successful acquisitions %d by the executors' counters, %d observed ACQUIRED%s",
+            acquisitions,
+            acquired,
+            acquired == acquisitions ? "" : ": DIFFERENT");
+        line(
+            report,
+            "  heartbeats: %d decided, %d statements observed; compare the database's heartbeat statements above",
+            together.sumOf("heartbeat|"),
+            countOf(together, "statement-query|HEARTBEAT|"));
+        for (String observedLine : BenchmarkObservers.report(together)) {
+          line(report, "  %s", observedLine);
+        }
+      }
       System.out.print(report);
       Path dir = Path.of("build", "benchmark");
       Files.createDirectories(dir);
+      long stamp = System.currentTimeMillis();
       Files.writeString(
-          dir.resolve("cluster-benchmark-" + System.currentTimeMillis() + ".txt"),
-          report.toString(),
-          StandardCharsets.UTF_8);
+          dir.resolve("cluster-benchmark-" + stamp + ".txt"), report.toString(), StandardCharsets.UTF_8);
+      if (OBSERVING) {
+        Files.writeString(
+            dir.resolve("cluster-benchmark-" + stamp + "-observers.csv"),
+            BenchmarkObservers.csv(together),
+            StandardCharsets.UTF_8);
+      }
     } finally {
       for (ClusterExecutor executor : new ArrayList<>(running)) {
         executor.shutdown().get(120, TimeUnit.SECONDS);
@@ -349,6 +433,7 @@ public class ClusterBenchmarkIT {
   private static ClusterExecutor executor(
       Pool pool,
       @Nullable Pool heartbeatPool,
+      @Nullable BenchmarkObservers observed,
       String executorId,
       int capacity,
       int pageSize,
@@ -366,6 +451,9 @@ public class ClusterBenchmarkIT {
             .drainTimeout(Duration.ofSeconds(60));
     if (heartbeatPool != null) {
       builder.heartbeatPool(heartbeatPool);
+    }
+    if (observed != null) {
+      observed.observing(builder);
     }
     ClusterExecutor executor = builder.build();
     running.add(executor);
@@ -404,6 +492,37 @@ public class ClusterBenchmarkIT {
     for (String statement : creates) {
       await(admin.query(statement).execute());
     }
+  }
+
+  /** Committed UPDATE and FINAL writes {@code windows} observed: each a committed checkpoint. */
+  private static long committedWrites(List<BenchmarkObservers.Window> windows) {
+    long sum = 0;
+    for (BenchmarkObservers.Window window : windows) {
+      sum += window.sum("write|UPDATE|COMMITTED") + window.sum("write|FINAL|COMMITTED");
+    }
+    return sum;
+  }
+
+  /** How many values the keys starting with {@code prefix} have: events, for durations. */
+  private static long countOf(BenchmarkObservers.Window window, String prefix) {
+    long count = 0;
+    for (var entry : window.sorted().entrySet()) {
+      if (entry.getKey().startsWith(prefix)) {
+        count += entry.getValue().count.sum();
+      }
+    }
+    return count;
+  }
+
+  /** The counts of the keys starting with {@code prefix}, as {@code KEY n, ...}; empty without any. */
+  private static String summary(BenchmarkObservers.Window window, String prefix) {
+    List<String> parts = new ArrayList<>();
+    for (var entry : window.sorted().entrySet()) {
+      if (entry.getKey().startsWith(prefix)) {
+        parts.add(entry.getKey() + " " + entry.getValue().sum.sum());
+      }
+    }
+    return String.join(", ", parts);
   }
 
   /** Successful acquisitions so far, by all of {@code pickers}. */

@@ -506,7 +506,9 @@ versions as the independent reference.
 3. `FlowStoreObserver`, and `FlowStoreHook.refused`.
 4. `ClusterObserver`, `health()` and the builder's wiring, with the store hook's `refused`, and F-Locker's typed
    "not found" exceptions.
-5. The benchmark reports from them, alongside the database.
+5. The benchmark reports from them, alongside the database: `BenchmarkObservers` counts every module's events
+   on the competing executors, over the database's window; `FLOWER_BENCHMARK_OBSERVERS=0` turns them off, to
+   measure their cost.
 
 Each step is additive and can be released alone.
 

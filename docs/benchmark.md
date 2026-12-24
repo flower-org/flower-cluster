@@ -4,6 +4,45 @@ This benchmark measures how quickly four executors drain a backlog of persistent
 already run step `a` and saved a delayed Transition. They become due together. Each executor competes for
 ownership, resumes a Flow, runs `b` and `c`, and persists the result. The steps do almost no application work.
 
+## Observer trials on the SSD, December 2026
+
+These are preliminary results. The full observer comparison was paused after the Galera cluster
+lost its primary component. The [earlier comparison](benchmark-comparison.md) covers node fencing.
+The primary measure is committed Flow Transitions per second. Each of the 2,000 Flows contributes
+two Transitions and three checkpoints after it becomes due. The third checkpoint records completion.
+The acquisition transaction is separate. A picker can try to acquire a Flow and lose the race, so
+database transactions per second can rise while fewer Flows finish.
+
+### MariaDB with 180 main connections per picker
+
+At capacity 200, four pickers each received 180 main connections and two dedicated to membership.
+MariaDB reached 729 simultaneous connections against a scratch server limit of 820. It finished
+the backlog in 76.83 s at **52.1 committed Transitions/s**, 26.0 Flows/s and 145.5 server-wide
+database transactions/s. No steps replayed. Two abandoned heartbeats eventually succeeded. No
+picker lost its node. The four pickers acquired 425, 310, 918 and 347 Flows.
+
+With 20 shared connections at the same capacity, the observed run delivered 55.4 Transitions/s.
+Moving to 180+2 cut mean save checkout from 506 to 29 ms, but mean save body time grew from
+339 to 1,024 ms. Mean acquisition body time rose from 352 to 2,052 ms. Body time includes session
+setup, SQL round trips and waiting inside the transaction. It does not isolate database lock time.
+Both pool size and heartbeat isolation changed in this comparison.
+
+### How to read the observer data
+
+- Database TPS comes from Performance Schema across the server. It includes rolled-back attempts
+  and autocommit work. Each member has its own database snapshot interval, which starts about
+  500 ms before the due time. Keep Galera members separate because applied work can appear on both.
+- The throughput window starts at the common due time and ends at the poll confirming all final
+  versions. The latency percentiles end earlier, at each Flow's first run of step `c`. They include
+  time waiting in the backlog. They do not measure the latency of one SQL operation.
+- Observers run only on the four competing executors. They start after the initial snapshots and
+  stop after the ending snapshots and up to five seconds for write callbacks to catch up. That wait
+  is outside the throughput window. Heartbeat counts can differ at the edges of these intervals.
+- Means below use nanosecond sums divided by sample counts. The histogram reports approximate
+  upper bounds. In this harness negative heartbeat validity is clipped to zero. The transaction
+  commit histogram includes zeros for attempts that ended before the commit phase. Neither series
+  can establish the size of a missed deadline or the latency of successful commits alone.
+
 ## Capacity 200 with production and stress timings
 
 **Keep production timings for throughput comparisons.** On two Percona XtraDB Cluster 8.4.13 members
@@ -224,15 +263,26 @@ benchmark counts repeated step executions separately. A correct final version al
 | SSD | Intel SSDPEKKF256G8L, 238.5 GiB NVMe, ext4 over LVM and LUKS |
 | Runtime | Linux 6.12.117+deb13-amd64, Temurin 17.0.21.1+2, Gradle 8.14.8 |
 | Clients | Four executors in one test JVM, TCP over IPv4 loopback |
-| Topology | One database product at a time. Both Percona members share the host and SSD, two executors per member. |
+| Topology | One measured workload at a time. Both Percona members share the host and SSD, two executors per member. |
 
 All executors and database processes compete for the same CPU, memory and storage. Galera replication
 uses loopback too. A production deployment with separate machines will have different network latency,
 CPU contention and storage queues. Treat these numbers as measurements of this setup.
 
-The benchmark uses 20 connections per executor, pages of 20 candidates, a 100 ms poll interval, a
-one-second sweep, 250 ms heartbeats and a five-second expiry threshold. Twenty temporary executors
-each seed 100 Flows in batches of ten. The SSD runs allow 120 seconds for seeding and joining.
+The observer matrix used Debian 13.8 on this host, 96 MiB of InnoDB buffer pool per server and
+Performance Schema enabled. The data directories lived on the NVMe filesystem under the home
+directory. The temporary reports used `/tmp` on tmpfs. The general query log was off.
+MariaDB 11.4.5 had binary logging off. MySQL 8.4.13 and Percona 8.4.13 used binary logging.
+All used `innodb_flush_log_at_trx_commit=1`. The first 180+2 MariaDB trial ran between MySQL
+trials with the MySQL server idle.
+
+The matrix used 20 connections per picker, pages of 20 candidates, a 100 ms poll interval, a
+one-second sweep and a 120 s seeding lead. Twenty temporary executors each seeded 100 Flows
+in batches of ten. The separate pool sweep changes the connection budget.
+
+### Historical SSD baseline settings
+
+The earlier baseline used 250 ms heartbeats and a five-second expiry threshold.
 
 | Database | InnoDB buffer pool per server | Binary log | Configuration |
 | --- | ---: | --- | --- |
@@ -253,7 +303,7 @@ not establish how a different workload or a durable, replicated deployment will 
 
 ## Connection sizing
 
-The standalone MariaDB run with `max_connections=151` failed during seeding. The client reported a
+The original standalone MariaDB run with `max_connections=151` failed during seeding. The client reported a
 closed connection and the test log contained server error 1040, “Too many connections”. Raising the
 scratch server limit to 600 allowed the test to proceed. The four pickers alone account for at most
 80 connections, but that figure misses the peak.
@@ -266,13 +316,16 @@ many pools, so the connection peak depends on seeding speed. The first successfu
 The updated benchmark closes each seeder's pool as soon as its executor shuts down. Check
 `Max_used_connections` on each server when changing the pool size or executor count.
 Use a dedicated scratch instance with headroom or lower `FLOWER_BENCHMARK_POOL` and record the change.
-The 600-connection limit is a test setting. Size a deployment from its actual pools and workload.
+The four MariaDB observer trials completed with `max_connections=151` after the seeder fix.
+The temporary increase to 600 applied to the server. The benchmark still budgets 20 client
+connections per picker. Reserving two for node creation and heartbeats leaves 18 for other work.
+That split isolates membership traffic from the main pool's queue. A slow database can still delay both.
 
 ## Membership timing
 
-The benchmark uses a 250 ms heartbeat, 5 s expiry threshold and 1 s safety margin. This leaves
-4 s of local validity. The default Ephemra settings are 3 s, 10 s and 3 s respectively, giving
-7 s of local validity. A local withdrawal is distinct from voters deleting a node. Increasing
+The benchmark defaults to Ephemra's 3 s heartbeat, 10 s expiry threshold and 3 s safety margin,
+giving 7 s of local validity. Stress mode uses 250 ms, 5 s and 1 s respectively, leaving
+4 s of local validity. A local withdrawal is distinct from voters deleting a node. Increasing
 timeouts may hide queueing while increasing crash recovery time. Test these settings separately.
 
 ## Reproduce the run
@@ -284,6 +337,14 @@ expiry. Only `1` turns it on. Set `FLOWER_BENCHMARK_HEARTBEAT_POOL` to reserve t
 competing executor's `FLOWER_BENCHMARK_POOL` connections for its heartbeats, in a pool of their own;
 the default, `0`, shares one pool. The historical SSD baseline and first node-fence comparison used
 aggressive timings before they became opt-in.
+
+The competing executors report to counting observers, every module's, by default: the report adds
+what they counted over the same window, together and per executor, with each executor's `health()`
+at the window's end, and a CSV of every count next to the report. Two cross-checks compare them with
+the database: committed checkpoints against committed `UPDATE` and `FINAL` writes, and the executors'
+acquisition counters against `ACQUIRED` acquisitions. Set `FLOWER_BENCHMARK_OBSERVERS=0` to run
+without observers, as every run before them did. Compare the two for the observers' cost; with
+observers, numbers aren't strictly comparable with older runs. Seeders are never observed.
 
 Run from the Poplavok root against a scratch database. The test drops and recreates tables with the
 `cluster_bench_` prefix. Configure `FLOWER_MYSQL_DATABASE`, `FLOWER_MYSQL_USER` and
