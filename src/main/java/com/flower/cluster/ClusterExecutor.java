@@ -178,7 +178,10 @@ public final class ClusterExecutor {
     engine = new Flower(flowScheduler);
     ephemraEngine = new Flower(2);
     flocker = new MySqlFLockerEngine(pool, tables.flocker());
-    ephemraStore = new MySqlEphemraStore(pool, tables.ephemra());
+    ephemraStore =
+        builder.heartbeatPool == null
+            ? new MySqlEphemraStore(pool, tables.ephemra())
+            : new MySqlEphemraStore(builder.heartbeatPool, pool, tables.ephemra());
     store = new MySqlFlowStore(pool, tables.flows(), new ClusterStoreHook(this, ephemraStore, flocker), builder.retry);
     persistence =
         FlowerPersistence.install(
@@ -917,6 +920,7 @@ public final class ClusterExecutor {
     private Set<Checkpoint> checkpoints = FlowerPersistence.DEFAULT_CHECKPOINTS;
     private Clock clock = Clock.systemUTC();
     private RetryPolicy retry = RetryPolicy.DEFAULT;
+    @Nullable private Pool heartbeatPool;
     private BiConsumer<StoredFlow, FlowResumeException> onUnresumable =
         (stored, error) ->
             LOGGER.log(Level.WARNING, "Flow " + stored.flowId() + " can't be resumed here; released", error);
@@ -924,6 +928,21 @@ public final class ClusterExecutor {
     private Builder(Pool pool, String executorId) {
       this.pool = Objects.requireNonNull(pool, "pool");
       this.executorId = Objects.requireNonNull(executorId, "executorId");
+    }
+
+    /**
+     * A pool of its own for Ephemra's establishment of this executor's node and its heartbeats; by default, they
+     * share the executor's pool. Under load, Flow work can hold every connection of a shared pool: a heartbeat then
+     * waits for one, and if it waits past the node's local loss deadline ({@code expiryThreshold - safetyMargin}),
+     * the executor gives its node up, and its Flows with it. A few connections are enough: a node sends one
+     * heartbeat at a time, besides at most {@code maxAbandonedOperations} abandoned ones still running. Use the same
+     * database as the executor's pool; on Galera, preferably the same member. The caller owns it, as it does the
+     * executor's pool: it closes it after {@link ClusterExecutor#shutdown()}. Everything else, Ephemra's expiry
+     * sweep and its delete and loss hooks included, stays on the executor's pool.
+     */
+    public Builder heartbeatPool(Pool value) {
+      heartbeatPool = Objects.requireNonNull(value);
+      return this;
     }
 
     public Builder tables(ClusterTables value) {

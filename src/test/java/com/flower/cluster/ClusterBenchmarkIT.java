@@ -61,6 +61,8 @@ import org.junit.jupiter.api.Timeout;
  *   <li>{@code FLOWER_BENCHMARK_CAPACITY}: each executor's maxRunning, 50
  *   <li>{@code FLOWER_BENCHMARK_PAGE}: each executor's pick-up page size, 20
  *   <li>{@code FLOWER_BENCHMARK_POOL}: each executor's connections, 20
+ *   <li>{@code FLOWER_BENCHMARK_HEARTBEAT_POOL}: of those, how many each competing executor reserves for its
+ *       Ephemra node's establishment and heartbeats, in a pool of their own; 0, the default, shares one pool
  *   <li>{@code FLOWER_BENCHMARK_AGGRESSIVE}: if {@code 1}, a stress run: heartbeats every 250 ms, expiry after 5 s,
  *       in place of Ephemra's defaults (3 s and 10 s). Twelve times the heartbeats, with less tolerance for a slow
  *       database: not representative throughput
@@ -117,6 +119,10 @@ public class ClusterBenchmarkIT {
     int capacity = intEnv("FLOWER_BENCHMARK_CAPACITY", 50);
     int pageSize = intEnv("FLOWER_BENCHMARK_PAGE", 20);
     int poolSize = intEnv("FLOWER_BENCHMARK_POOL", 20);
+    int heartbeatConnections = intEnv("FLOWER_BENCHMARK_HEARTBEAT_POOL", 0);
+    assertTrue(
+        heartbeatConnections >= 0 && heartbeatConnections < poolSize,
+        "FLOWER_BENCHMARK_HEARTBEAT_POOL must be at least 0, and less than FLOWER_BENCHMARK_POOL");
     long leadMillis = TimeUnit.SECONDS.toMillis(intEnv("FLOWER_BENCHMARK_LEAD_SECONDS", 120));
 
     List<MySQLConnectOptions> members = new ArrayList<>();
@@ -144,7 +150,8 @@ public class ClusterBenchmarkIT {
       BenchFlow.reset(flowCount);
 
       // A Flow run without interruption: its version counts its committed checkpoints
-      ClusterExecutor first = executor(pool(vertx, members.get(0), poolSize, pools), "bench-seed-0", 1, 1, running);
+      ClusterExecutor first =
+          executor(pool(vertx, members.get(0), poolSize, pools), null, "bench-seed-0", 1, 1, running);
       FlowFuture<BenchFlow> reference = first.start(new BenchFlow(-1, 0));
       assertEquals("abc", reference.getFuture().get(60, TimeUnit.SECONDS).trail);
       long checkpointsPerFlow = Objects.requireNonNull(stored(first, reference.getFlowId().toString())).version();
@@ -156,7 +163,7 @@ public class ClusterBenchmarkIT {
       for (int from = 0; from < flowCount; from += PER_SEEDER) {
         seeders++;
         Pool seedPool = pool(vertx, members.get(seeders % members.size()), poolSize, pools);
-        ClusterExecutor seeder = executor(seedPool, "bench-seed-" + seeders, 1, 1, running);
+        ClusterExecutor seeder = executor(seedPool, null, "bench-seed-" + seeders, 1, 1, running);
         for (int batch = from; batch < Math.min(flowCount, from + PER_SEEDER); batch += SEED_BATCH) {
           List<String> seeding = new ArrayList<>();
           for (int id = batch; id < Math.min(flowCount, batch + SEED_BATCH); id++) {
@@ -176,9 +183,12 @@ public class ClusterBenchmarkIT {
       List<ClusterExecutor> pickers = new ArrayList<>();
       List<String> joinedAs = new ArrayList<>();
       for (int i = 0; i < executorCount; i++) {
+        MySQLConnectOptions member = members.get(i % members.size());
+        // The reserved connections come out of the executor's budget
         ClusterExecutor picker =
             executor(
-                pool(vertx, members.get(i % members.size()), poolSize, pools),
+                pool(vertx, member, poolSize - heartbeatConnections, pools),
+                heartbeatConnections == 0 ? null : pool(vertx, member, heartbeatConnections, pools),
                 "bench-" + i,
                 capacity,
                 pageSize,
@@ -262,6 +272,12 @@ public class ClusterBenchmarkIT {
           capacity,
           pageSize,
           poolSize);
+      line(
+          report,
+          "heartbeats: %s",
+          heartbeatConnections == 0
+              ? "sharing each executor's pool"
+              : "a pool of their own, " + heartbeatConnections + " of each executor's " + poolSize + " connections");
       line(report, "seeding: %d ms, by %d seeders", seedingMillis, seeders);
       line(
           report,
@@ -331,8 +347,14 @@ public class ClusterBenchmarkIT {
   }
 
   private static ClusterExecutor executor(
-      Pool pool, String executorId, int capacity, int pageSize, List<ClusterExecutor> running) throws Exception {
-    ClusterExecutor executor =
+      Pool pool,
+      @Nullable Pool heartbeatPool,
+      String executorId,
+      int capacity,
+      int pageSize,
+      List<ClusterExecutor> running)
+      throws Exception {
+    ClusterExecutor.Builder builder =
         ClusterExecutor.builder(pool, executorId)
             .tables(TABLES)
             .flowTypes(BenchFlow.class)
@@ -341,8 +363,11 @@ public class ClusterBenchmarkIT {
             .pickUpPageSize(pageSize)
             .pollInterval(Duration.ofMillis(100))
             .sweepInterval(Duration.ofSeconds(1))
-            .drainTimeout(Duration.ofSeconds(60))
-            .build();
+            .drainTimeout(Duration.ofSeconds(60));
+    if (heartbeatPool != null) {
+      builder.heartbeatPool(heartbeatPool);
+    }
+    ClusterExecutor executor = builder.build();
     running.add(executor);
     executor.start().get(60, TimeUnit.SECONDS);
     return executor;

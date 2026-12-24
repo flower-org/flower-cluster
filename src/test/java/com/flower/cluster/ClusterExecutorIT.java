@@ -2188,6 +2188,97 @@ public class ClusterExecutorIT {
     return trace.toString();
   }
 
+  // ---------------- A heartbeat pool of its own ----------------
+
+  /** How long the tests below hold every connection of an executor's pool: twice the local loss deadline. */
+  private static final Duration SATURATED = FAST.expiryThreshold().minus(FAST.safetyMargin()).multipliedBy(2);
+
+  /**
+   * The control for {@link #heartbeatsGoThroughTheirOwnPoolWhileTheMainOneIsSaturated}: with heartbeats sharing the
+   * executor's pool, every connection held past the local loss deadline starves them, and the executor gives its
+   * node up. What saturation does to a shared pool, so the next test's survival is the heartbeat pool's doing.
+   */
+  @Test
+  void aSaturatedSharedPoolStarvesHeartbeats() throws Exception {
+    Saturation saturation = saturate(false);
+    assertEquals(0, saturation.heartbeats(), "heartbeats while the pool was held");
+    assertNotEquals(saturation.node(), saturation.after(), "the node given up");
+  }
+
+  /**
+   * With a heartbeat pool of its own, an executor keeps its node while Flow work, here a test, holds every
+   * connection of its pool past the local loss deadline: its heartbeats go on through their own connections.
+   */
+  @Test
+  void heartbeatsGoThroughTheirOwnPoolWhileTheMainOneIsSaturated() throws Exception {
+    Saturation saturation = saturate(true);
+    // One every 100 ms, over the time held: at least a few, whatever the scheduling
+    assertTrue(saturation.heartbeats() >= 5, saturation.heartbeats() + " heartbeats while the pool was held");
+    assertEquals(saturation.node(), saturation.after(), "the same node");
+  }
+
+  /**
+   * The node, its heartbeats committed while every connection of the executor's pool was held, and its node after.
+   */
+  record Saturation(ClusterExecutor.Node node, long heartbeats, @Nullable ClusterExecutor.Node after) {}
+
+  /**
+   * Starts an executor on a pool of 2 connections, with or without a heartbeat pool of 2 of its own, then holds both
+   * of its pool's connections for {@link #SATURATED}, counting its node's heartbeats meanwhile.
+   */
+  private Saturation saturate(boolean ownHeartbeatPool) throws Exception {
+    Pool main = sizedPool(2);
+    Pool heartbeats = ownHeartbeatPool ? sizedPool(2) : null;
+    try {
+      ClusterExecutor.Builder builder = configured(main, "it-saturated");
+      if (heartbeats != null) {
+        builder.heartbeatPool(heartbeats);
+      }
+      ClusterExecutor executor = builder.build();
+      try {
+        executor.start().get(30, TimeUnit.SECONDS);
+        ClusterExecutor.Node node = Objects.requireNonNull(executor.currentNode());
+        List<SqlConnection> held = new ArrayList<>();
+        long heartbeatsBefore;
+        long heartbeatsAfter;
+        try {
+          for (int i = 0; i < 2; i++) {
+            held.add(await(main.getConnection()));
+          }
+          heartbeatsBefore = heartbeatVersion(node);
+          Thread.sleep(SATURATED.toMillis());
+          heartbeatsAfter = heartbeatVersion(node);
+        } finally {
+          for (SqlConnection connection : held) {
+            await(connection.close());
+          }
+        }
+        return new Saturation(node, heartbeatsAfter - heartbeatsBefore, executor.currentNode());
+      } finally {
+        executor.shutdown().get(60, TimeUnit.SECONDS);
+      }
+    } finally {
+      await(main.close());
+      if (heartbeats != null) {
+        await(heartbeats.close());
+      }
+    }
+  }
+
+  /** {@code node}'s heartbeat version, read through the tests' own pool: as voters see it. */
+  private static long heartbeatVersion(ClusterExecutor.Node node) {
+    return countOn(
+        pool, "SELECT heartbeat_version FROM {ephemeral_node} WHERE ephemeral_node_id = ?", node.nodeId());
+  }
+
+  private Pool sizedPool(int connections) {
+    return MySQLBuilder.pool()
+        .with(new PoolOptions().setMaxSize(connections))
+        .connectingTo(Objects.requireNonNull(options))
+        .using(Objects.requireNonNull(vertx))
+        .build();
+  }
+
   // ---------------- Helpers ----------------
 
   /** The database's connection options, from the environment; shared with {@link CrashingExecutor}. */

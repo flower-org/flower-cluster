@@ -60,6 +60,14 @@ The FlowTypes given to `flowTypes(...)` must be `@Persistent`.
 The executor owns its Flower engine (`executor.engine()`): register global functions and EventProfiles on it
 before `start()`. Configure the pool's connections with an idle timeout; see flower-persistence-mysql's README.
 
+**Heartbeats.** By default Ephemra's heartbeats share the executor's pool. Under load, Flow work can hold every
+connection: a heartbeat then waits for one, and if it waits past the node's local loss deadline (`expiryThreshold -
+safetyMargin`, 7 s with Ephemra's defaults), the process gives its node up, and its Flows are replayed elsewhere.
+`heartbeatPool(pool)` gives the node's establishment and heartbeats a few connections of their own, e.g. 2; the
+caller owns and closes it, like the executor's pool. In stress benchmarks on Percona, with 250 ms heartbeats and a
+5 s expiry, reserving 2 of an executor's 20 connections cut the median wait for a heartbeat's connection from
+464 ms to 0.06 ms, and the processes giving their nodes up from 44 to 2 (see [docs/benchmark.md](docs/benchmark.md)).
+
 ## Tests
 
 `gradle :flower-cluster:test`. The database tests, `ClusterExecutorIT`, run only when `FLOWER_MYSQL_HOST` is set.

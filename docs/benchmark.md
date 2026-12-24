@@ -44,8 +44,20 @@ identify a row lock as the cause. Ephemra's combined heartbeat and establishment
 
 Reserve connection capacity when checkout delays threaten membership. Keep monitoring query latency
 as well. The diagnostic runs used 85 s and 120 s of seeding lead respectively. An earlier split trial
-timed out during seeding and produced no measurement. The pool split was experimental and is unavailable
-in the standard benchmark.
+timed out during seeding and produced no measurement.
+
+### Dedicated pool in the standard benchmark
+
+With `FLOWER_BENCHMARK_AGGRESSIVE=1`, `FLOWER_BENCHMARK_CAPACITY=200` and
+`FLOWER_BENCHMARK_HEARTBEAT_POOL=2`, each picker used 18 main connections and two for Ephemra
+establishment and heartbeats. On the same two-member Percona setup, the 2,000 Flows finished in
+83.34 s at **48.0 committed Transitions/s** and 72.0 checkpoints/s. The pickers acquired 525, 511,
+464 and 500 Flows. No picker lost membership and no step ran twice. Both members had zero resources
+left and all records at version 5.
+
+Picker logs still showed 40 missed heartbeat deadlines and 30 withheld heartbeats. The earlier
+instrumented split run had two membership losses at similar throughput. Treat the dedicated pool
+as protection against connection starvation. Slow queries can still exhaust the local loss budget.
 
 ## First comparison after removing the node fence
 
@@ -268,7 +280,9 @@ timeouts may hide queueing while increasing crash recovery time. Test these sett
 Use the same benchmark source on both revisions when comparing the acquisition change. The benchmark
 uses Ephemra's default timings, those production uses: measure throughput with them. Set
 `FLOWER_BENCHMARK_AGGRESSIVE=1` for a stress run with the timings above, 250 ms heartbeats and a 5 s
-expiry. Only `1` turns it on. The historical SSD baseline and first node-fence comparison used
+expiry. Only `1` turns it on. Set `FLOWER_BENCHMARK_HEARTBEAT_POOL` to reserve that many of each
+competing executor's `FLOWER_BENCHMARK_POOL` connections for its heartbeats, in a pool of their own;
+the default, `0`, shares one pool. The historical SSD baseline and first node-fence comparison used
 aggressive timings before they became opt-in.
 
 Run from the Poplavok root against a scratch database. The test drops and recreates tables with the
