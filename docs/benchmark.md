@@ -4,6 +4,49 @@ This benchmark measures how quickly four executors drain a backlog of persistent
 already run step `a` and saved a delayed Transition. They become due together. Each executor competes for
 ownership, resumes a Flow, runs `b` and `c`, and persists the result. The steps do almost no application work.
 
+## Capacity 200 with production and stress timings
+
+**Keep production timings for throughput comparisons.** On two Percona XtraDB Cluster 8.4.13 members
+on the SSD host described below, the four pickers kept their original memberships with Ephemra's
+defaults. Under stress timings all four gave up membership repeatedly. Both runs used the current
+acquisition path without the Ephemra node fence, 20 shared connections per picker and pages of 20.
+
+| Timing profile | Heartbeat / expiry | Seconds to confirmed finish | Committed Transitions/s | Acquisitions | Replayed steps | Local ABANDON events |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Production | 3 s / 10 s | 72.08 | 55.5 | 2,000 | 0 | 0 |
+| Stress | 250 ms / 5 s | 76.39 | 52.4 | 2,555 | 394 | 40 |
+
+Each run committed 4,000 Transitions and 6,000 checkpoints after the Flows became due. Both members
+confirmed all 2,000 Flows and the reference Flow at version 5 with no resources left. The production
+pickers acquired 495, 492, 504 and 509 Flows. Picker logs show 517 missed heartbeat deadlines and
+530 withheld heartbeats under stress, compared with zero of either under production timings.
+
+These are single trials. The timing profiles also change sweep cadence and the local safety margin.
+The older results below timed the last step's first run. This comparison waits for the database to
+confirm every final checkpoint.
+
+### Where heartbeats waited
+
+Two additional stress trials used a temporary build that timed connection checkout and the subsequent
+heartbeat query separately. Each picker had 20 connections in total. The split reserved two for
+establishment and heartbeats, leaving 18 for Flow work and sweeps.
+
+| Pool | Heartbeat calls | Checkout over 250 ms | Query over 250 ms | Local ABANDON events | Replayed steps | Transitions/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared | 651 | 470 | 6 | 44 | 311 | 46.9 |
+| Split | 976 | 0 | 31 | 2 | 4 | 48.6 |
+
+Median checkout fell from 464 ms to 0.06 ms. Both remaining losses were on the same member.
+Their longest heartbeat queries took 4.12 s each after checkout, exceeding the stress profile's
+4 s local validity. Query timing includes client scheduling and the server round trip. It cannot
+identify a row lock as the cause. Ephemra's combined heartbeat and establishment counters recorded
+528 abandoned and 617 withheld operations with the shared pool, versus 31 and 56 with the split.
+
+Reserve connection capacity when checkout delays threaten membership. Keep monitoring query latency
+as well. The diagnostic runs used 85 s and 120 s of seeding lead respectively. An earlier split trial
+timed out during seeding and produced no measurement. The pool split was experimental and is unavailable
+in the standard benchmark.
+
 ## First comparison after removing the node fence
 
 See the [same-harness comparison](benchmark-comparison.md) for individual SSD runs.
@@ -222,9 +265,11 @@ timeouts may hide queueing while increasing crash recovery time. Test these sett
 
 ## Reproduce the run
 
-Use the same benchmark source on both revisions when comparing the acquisition change. Leave
-`FLOWER_BENCHMARK_EPHEMRA_DEFAULTS` unset for the timings above. Set it to `1` for a separate run
-with the library defaults. A value of `0` still counts as set.
+Use the same benchmark source on both revisions when comparing the acquisition change. The benchmark
+uses Ephemra's default timings, those production uses: measure throughput with them. Set
+`FLOWER_BENCHMARK_AGGRESSIVE=1` for a stress run with the timings above, 250 ms heartbeats and a 5 s
+expiry. Only `1` turns it on. The historical SSD baseline and first node-fence comparison used
+aggressive timings before they became opt-in.
 
 Run from the Poplavok root against a scratch database. The test drops and recreates tables with the
 `cluster_bench_` prefix. Configure `FLOWER_MYSQL_DATABASE`, `FLOWER_MYSQL_USER` and

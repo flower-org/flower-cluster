@@ -61,8 +61,9 @@ import org.junit.jupiter.api.Timeout;
  *   <li>{@code FLOWER_BENCHMARK_CAPACITY}: each executor's maxRunning, 50
  *   <li>{@code FLOWER_BENCHMARK_PAGE}: each executor's pick-up page size, 20
  *   <li>{@code FLOWER_BENCHMARK_POOL}: each executor's connections, 20
- *   <li>{@code FLOWER_BENCHMARK_EPHEMRA_DEFAULTS}: if set, Ephemra's default timings, in place of heartbeats every
- *       250 ms and expiry after 5 s
+ *   <li>{@code FLOWER_BENCHMARK_AGGRESSIVE}: if {@code 1}, a stress run: heartbeats every 250 ms, expiry after 5 s,
+ *       in place of Ephemra's defaults (3 s and 10 s). Twelve times the heartbeats, with less tolerance for a slow
+ *       database: not representative throughput
  *   <li>{@code FLOWER_BENCHMARK_LEAD_SECONDS}: from seeding's start to when every Flow is due, 120: seeding must
  *       finish, and the executors join, within it
  * </ul>
@@ -93,16 +94,18 @@ public class ClusterBenchmarkIT {
   private static final int PER_SEEDER = 100;
   /** How many Flows a seeder starts at once, before waiting for them to be saved. */
   private static final int SEED_BATCH = 10;
-  /** Slower than the ITs' timings, so membership holds under load: heartbeats every 250 ms, expiry after 5 s. */
-  private static final EphemraConfig EPHEMRA =
+  /** A stress run's, with {@code FLOWER_BENCHMARK_AGGRESSIVE=1}: heartbeats every 250 ms, expiry after 5 s. */
+  private static final EphemraConfig AGGRESSIVE =
       EphemraConfig.builder()
           .heartbeatInterval(Duration.ofMillis(250))
           .expiryThreshold(Duration.ofSeconds(5))
           .tickInterval(Duration.ofMillis(250))
           .safetyMargin(Duration.ofSeconds(1))
           .build();
-  /** Ephemra's own timings, with {@code FLOWER_BENCHMARK_EPHEMRA_DEFAULTS}. */
-  private static final EphemraConfig DEFAULTS = EphemraConfig.DEFAULTS;
+  /** Whether this is a stress run, with {@link #AGGRESSIVE} timings, rather than Ephemra's defaults. */
+  private static final boolean STRESS = "1".equals(System.getenv("FLOWER_BENCHMARK_AGGRESSIVE"));
+  /** The timings the run uses: Ephemra's defaults, those production uses, unless it's a stress run. */
+  private static final EphemraConfig EPHEMRA = STRESS ? AGGRESSIVE : EphemraConfig.DEFAULTS;
 
   @Test
   void throughput() throws Exception {
@@ -263,7 +266,9 @@ public class ClusterBenchmarkIT {
       line(
           report,
           "Ephemra timings: %s",
-          System.getenv("FLOWER_BENCHMARK_EPHEMRA_DEFAULTS") != null ? "defaults" : "250 ms heartbeats, 5 s expiry");
+          STRESS
+              ? "AGGRESSIVE, a stress run: 250 ms heartbeats, 5 s expiry"
+              : "Ephemra's defaults: 3 s heartbeats, 10 s expiry");
       line(report, "window, from due until every Flow is confirmed FINISHED: %.2f s", seconds);
       line(report, "committed Transitions: %.1f/s (%d)", transitions / seconds, transitions);
       line(report, "committed checkpoints: %.1f/s (%d)", checkpoints / seconds, checkpoints);
@@ -331,7 +336,7 @@ public class ClusterBenchmarkIT {
         ClusterExecutor.builder(pool, executorId)
             .tables(TABLES)
             .flowTypes(BenchFlow.class)
-            .ephemraConfig(System.getenv("FLOWER_BENCHMARK_EPHEMRA_DEFAULTS") != null ? DEFAULTS : EPHEMRA)
+            .ephemraConfig(EPHEMRA)
             .maxRunning(capacity)
             .pickUpPageSize(pageSize)
             .pollInterval(Duration.ofMillis(100))
