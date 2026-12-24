@@ -20,8 +20,8 @@ next problem of this kind is visible from the outside.
   outcome, and what became of the connection.
 - **No metrics library.** The modules depend on none. An application maps the events to whatever it uses:
   Micrometer, OpenTelemetry, logs, or the benchmark's report.
-- **Cheap when unused.** With no observer configured, behaviour stays as it is today, and the cost is a few clock
-  reads per operation.
+- **Free when unused.** With no observer configured, behaviour stays as it is today, with no attempt state, clock
+  reads or events.
 
 Not goals: tracing across processes, a metrics registry of our own, dashboards, or alert rules. The design should
 make each of them straightforward to add on top.
@@ -105,12 +105,14 @@ public record TransactionEvent(
     String operation,               // the caller's label, from a small fixed set: "store.save", "cluster.acquire"
     Outcome outcome,                // the transaction's
     Duration checkout,              // waiting for a pooled connection
-    Duration body,                  // BEGIN to the end of the caller's statements
+    Duration body,                  // checkout to the end of the caller's statements: session setup included
     Duration commit,                // RELEASE SAVEPOINT and COMMIT; zero if it never got there
     @Nullable Throwable failure,    // the transaction's
     ConnectionDisposition connection,
     Duration cleanup,               // the ROLLBACK if any, restoring autocommit, and the disposal
-    @Nullable Throwable cleanupFailure) {
+    @Nullable Throwable cleanupFailure,   // why the session couldn't be cleaned up
+    @Nullable Throwable disposalFailure) {  // why giving back or discarding failed; apart, as some exceptions,
+                                            // e.g. Vert.x's MySQLException, don't keep suppressed ones
 
   public enum Outcome {
     COMMITTED,
@@ -123,6 +125,7 @@ public record TransactionEvent(
   public enum ConnectionDisposition {
     NOT_ACQUIRED,                   // checkout failed
     RETURNED,                       // cleaned up, and given back to the pool
+    RETURN_FAILED,                  // cleaned up, but giving it back failed, e.g. it had closed meanwhile
     DISCARDED,                      // cleanup failed: its physical connection closed, the server rolls back
     DISCARD_FAILED                  // the close couldn't be confirmed: kept out of the pool until it closes
   }
@@ -373,8 +376,8 @@ versions as the independent reference.
 
 ## Cost
 
-- No observer: a no-op call and a few clock reads per operation. No allocation, if events are built only when the
-  observer isn't `NONE`.
+- No observer: nothing. For transactions, implemented: with `NONE`, the guard keeps no attempt state, reads no
+  clock and builds no event. The other modules should do the same.
 - With an observer: one small record per event, plus whatever the adapter does, on the calling thread. At the
   benchmark's rates (hundreds of transactions a second per executor) the records are negligible next to a database
   round trip. The benchmark should confirm it: run with and without a counting observer and compare Transitions/s.
