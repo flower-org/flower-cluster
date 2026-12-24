@@ -138,7 +138,21 @@ and a connection is stuck outside the pool. That's the case operators most need 
 
 `GuardedTransactions.run` gains overloads taking an operation label and an observer. It already checks out its
 connection explicitly (`pool.getConnection()`), so checkout time costs one clock read. Each module passes its own
-observer and labels; the labels are constants, documented per module.
+observer and labels; the labels are constants, documented per module:
+
+| Module | Constant | Label | Transaction |
+|---|---|---|---|
+| flower-cluster | `ClusterExecutor.OP_ACQUIRE` | `cluster.acquire` | acquiring a Flow to resume it |
+| flower-cluster | `ClusterExecutor.OP_RELEASE` | `cluster.release` | releasing a Flow |
+| flower-persistence-mysql | `MySqlFlowStore.OP_SAVE` | `store.save` | a write, a Flow's create included |
+| Ephemra | `MySqlEphemraStore.OP_INSERT_NODE` | `ephemra.insertNode` | a node's insert, with its hook |
+| Ephemra | `MySqlEphemraStore.OP_DELETE_NODE` | `ephemra.deleteNode` | an expired node's delete, with its hook |
+| Ephemra | `MySqlEphemraStore.OP_LOSS_HOOK` | `ephemra.lossHook` | a loss hook |
+| F-Locker | `MySqlFLockerEngine.OP_*` | `flocker.<method>` | each pool method, e.g. `flocker.lockResource` |
+
+Heartbeats, snapshots and marks are single autocommitted statements, not transactions: step 2's
+`EphemraStoreObserver` reports them. `ClusterExecutor.Builder.transactionObserver(...)` passes one observer to the
+executor and all three stores.
 
 The guard's regression suite (hidden rollbacks, failed rollbacks, failed restores, failed discards, lost commit
 replies) becomes the instrumentation's test suite too: each case asserts its event, and that the guard's behaviour

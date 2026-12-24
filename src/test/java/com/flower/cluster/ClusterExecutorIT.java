@@ -35,7 +35,9 @@ import com.flower.ephemra.mysql.MySqlEphemraStore;
 import com.flower.mysql.transactions.CommitOutcomeUnknownException;
 import com.flower.mysql.transactions.FaultProxy;
 import com.flower.mysql.transactions.GuardedTransactions;
+import com.flower.mysql.transactions.RecordingObserver;
 import com.flower.mysql.transactions.TestDatabases;
+import com.flower.mysql.transactions.TransactionEvent;
 import com.flower.persistence.Checkpoint;
 import com.flower.persistence.FlowPersistenceException;
 import com.flower.persistence.FlowSave;
@@ -213,6 +215,44 @@ public class ClusterExecutorIT {
     awaitTrue(() -> status(second, flowId) == FlowStatus.FINISHED, "finished by the second executor");
     awaitTrue(() -> second.reservedFlows() == 0, "reservation settled");
     assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+  }
+
+  /**
+   * The builder's observer reaches every layer: the first executor's node insert (Ephemra), the Flow's create
+   * (flower-persistence-mysql), and its release at shutdown (the executor); the second's acquisition of it, and its
+   * saves. Every attempt gave its connection back.
+   */
+  @Test
+  void eachLayersTransactionsAreReportedWithTheirLabels() throws Exception {
+    RecordingObserver firstObserved = new RecordingObserver();
+    ClusterExecutor first = started("it-a", builder -> builder.transactionObserver(firstObserved));
+    FlowFuture<ClusterItFlow> running = first.start(new ClusterItFlow(2_000));
+    String flowId = running.getFlowId().toString();
+    awaitTrue(() -> delayed(first, flowId), "saved with a due time");
+    first.shutdown().get(60, TimeUnit.SECONDS);
+    assertCommitted(
+        firstObserved, MySqlEphemraStore.OP_INSERT_NODE, MySqlFlowStore.OP_SAVE, ClusterExecutor.OP_RELEASE);
+
+    RecordingObserver secondObserved = new RecordingObserver();
+    ClusterExecutor second = started("it-b", builder -> builder.transactionObserver(secondObserved));
+    awaitTrue(() -> status(second, flowId) == FlowStatus.FINISHED, "finished by the second executor");
+    assertCommitted(
+        secondObserved, MySqlEphemraStore.OP_INSERT_NODE, ClusterExecutor.OP_ACQUIRE, MySqlFlowStore.OP_SAVE);
+  }
+
+  /** Each of {@code operations} committed at least once, and every event's connection given back. */
+  private static void assertCommitted(RecordingObserver observer, String... operations) {
+    List<TransactionEvent> events = observer.events();
+    for (String operation : operations) {
+      assertTrue(
+          events.stream()
+              .anyMatch(
+                  e -> e.operation().equals(operation) && e.outcome() == TransactionEvent.Outcome.COMMITTED),
+          operation + " committed: " + events);
+    }
+    for (TransactionEvent event : events) {
+      assertEquals(TransactionEvent.ConnectionDisposition.RETURNED, event.connection(), event.toString());
+    }
   }
 
   @Test

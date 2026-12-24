@@ -15,6 +15,7 @@ import com.flower.ephemra.mysql.MySqlEphemraStore;
 import com.flower.executor.TaskCheckingExecutor;
 import com.flower.mysql.transactions.CommitOutcomeUnknownException;
 import com.flower.mysql.transactions.GuardedTransactions;
+import com.flower.mysql.transactions.TransactionObserver;
 import com.flower.persistence.Checkpoint;
 import com.flower.persistence.FlowResumeException;
 import com.flower.persistence.FlowStatus;
@@ -104,7 +105,17 @@ public final class ClusterExecutor {
   /** This process's current Ephemra node instance, with its F-Locker lock. */
   record Node(String nodeId, long lockId) {}
 
+  /**
+   * The operation labels of the executor's own transactions, as reported to a {@link TransactionObserver}: acquiring
+   * a Flow to resume it, and releasing one. The stores' transactions carry their own labels: {@link
+   * MySqlFlowStore#OP_SAVE}, {@code MySqlEphemraStore.OP_*} and {@code MySqlFLockerEngine.OP_*}.
+   */
+  public static final String OP_ACQUIRE = "cluster.acquire";
+
+  public static final String OP_RELEASE = "cluster.release";
+
   private final Pool pool;
+  private final TransactionObserver transactionObserver;
   private final ClusterTables tables;
   private final Duration pollInterval;
   private final Duration sweepInterval;
@@ -177,12 +188,18 @@ public final class ClusterExecutor {
     flowScheduler = TaskCheckingExecutor.builder().corePoolSize(builder.threads).build();
     engine = new Flower(flowScheduler);
     ephemraEngine = new Flower(2);
-    flocker = new MySqlFLockerEngine(pool, tables.flocker());
+    transactionObserver = builder.transactionObserver;
+    flocker = new MySqlFLockerEngine(pool, tables.flocker(), transactionObserver);
     ephemraStore =
-        builder.heartbeatPool == null
-            ? new MySqlEphemraStore(pool, tables.ephemra())
-            : new MySqlEphemraStore(builder.heartbeatPool, pool, tables.ephemra());
-    store = new MySqlFlowStore(pool, tables.flows(), new ClusterStoreHook(this, ephemraStore, flocker), builder.retry);
+        new MySqlEphemraStore(
+            builder.heartbeatPool == null ? pool : builder.heartbeatPool, pool, tables.ephemra(), transactionObserver);
+    store =
+        new MySqlFlowStore(
+            pool,
+            tables.flows(),
+            new ClusterStoreHook(this, ephemraStore, flocker),
+            builder.retry,
+            transactionObserver);
     persistence =
         FlowerPersistence.install(
             engine,
@@ -502,6 +519,8 @@ public final class ClusterExecutor {
   private void releaseAttempt(OwnershipToken token, int attempt, io.vertx.core.Promise<Void> done) {
     GuardedTransactions.run(
             pool,
+            OP_RELEASE,
+            transactionObserver,
             tx ->
                 flocker
                     .fence(tx, token.flowKey(), token.lockId(), token.generation())
@@ -644,6 +663,8 @@ public final class ClusterExecutor {
     AtomicReference<OwnershipToken> tentative = new AtomicReference<>();
     return GuardedTransactions.run(
             pool,
+            OP_ACQUIRE,
+            transactionObserver,
             tx ->
                 flocker
                     .lockResource(tx, flowKey, current.lockId())
@@ -921,6 +942,7 @@ public final class ClusterExecutor {
     private Clock clock = Clock.systemUTC();
     private RetryPolicy retry = RetryPolicy.DEFAULT;
     @Nullable private Pool heartbeatPool;
+    private TransactionObserver transactionObserver = TransactionObserver.NONE;
     private BiConsumer<StoredFlow, FlowResumeException> onUnresumable =
         (stored, error) ->
             LOGGER.log(Level.WARNING, "Flow " + stored.flowId() + " can't be resumed here; released", error);
@@ -942,6 +964,16 @@ public final class ClusterExecutor {
      */
     public Builder heartbeatPool(Pool value) {
       heartbeatPool = Objects.requireNonNull(value);
+      return this;
+    }
+
+    /**
+     * Told about each attempt of each transaction the executor runs, in its stores included, once its outcome and its
+     * connection's disposition are known: see {@link TransactionObserver} for how it's called, and the {@code OP_}
+     * constants of this class and the stores for its labels. None by default.
+     */
+    public Builder transactionObserver(TransactionObserver value) {
+      transactionObserver = Objects.requireNonNull(value);
       return this;
     }
 
