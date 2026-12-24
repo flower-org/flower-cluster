@@ -1,0 +1,207 @@
+package com.flower.cluster;
+
+import com.flower.persistence.mysql.HookedWrite;
+import java.time.Duration;
+import java.util.Collections;
+import java.util.EnumMap;
+import java.util.Map;
+import java.util.Objects;
+import javax.annotation.Nullable;
+
+/**
+ * Told what a {@link ClusterExecutor} does with Flows' ownership: its pick-up rounds, each acquisition and release
+ * once with its final outcome, ownership lost under a running execution, and its shutdown's phases. Its stores'
+ * transactions and writes, and its Ephemra node, have observers of their own; see {@link ClusterExecutor.Builder}.
+ *
+ * <p>Called synchronously, on whatever thread completed the work, often a Vert.x event loop or the executor's timer,
+ * which waits for it: it must return quickly and never block, nor call back into the executor. An exception it
+ * throws is caught and logged, at most once a minute per method, and changes nothing. Events carry FlowIds for logs:
+ * never use them as metric labels.
+ */
+public interface ClusterObserver {
+  /** One round of pick-up, ended: its acquisitions are reported apart, each once. */
+  default void onPickUpRound(PickUpRound event) {}
+
+  /** One acquisition of a Flow by pick-up, once, with its final outcome. */
+  default void onAcquisition(Acquisition event) {}
+
+  /** One release of a Flow, once, with its final outcome. */
+  default void onRelease(Release event) {}
+
+  /** A write of a Flow an execution here held was refused, as its ownership was gone: the Flow was taken away. */
+  default void onOwnershipLost(OwnershipLost event) {}
+
+  /** A phase of the executor's shutdown, ended. */
+  default void onShutdownPhase(ShutdownPhase event) {}
+
+  /** Observes nothing: the default. No event is built for it, and no clock read. */
+  ClusterObserver NONE = new ClusterObserver() {};
+
+  /**
+   * One round of pick-up. A round that didn't run, as the executor's node isn't established, it's shutting down, or
+   * the previous round is still running, isn't reported; one that found no capacity is, with nothing read.
+   *
+   * <ul>
+   *   <li>{@code duration}: from the round's start until its acquisitions all ended
+   *   <li>{@code candidatesRead}: the candidates its pages read: due, RUNNING, of this executor's FlowTypes, unowned
+   *   <li>{@code reserved}: the candidates it reserved, and tried to acquire
+   *   <li>{@code acquired}: those it acquired
+   *   <li>{@code capacityFull}: it stopped, or never started, because the executor holds {@code maxRunning} Flows
+   *   <li>{@code failure}: why reading candidates failed; null if it didn't
+   * </ul>
+   */
+  record PickUpRound(
+      Duration duration,
+      int candidatesRead,
+      int reserved,
+      int acquired,
+      boolean capacityFull,
+      @Nullable Throwable failure) {}
+
+  /**
+   * One acquisition of a Flow by pick-up: one transaction, never retried, as a Flow not acquired is left to the next
+   * round. A Flow created here is owned by its first write instead: a {@code CREATE} write, which the store's
+   * {@code FlowStoreObserver} reports.
+   *
+   * <ul>
+   *   <li>{@code flowId}: for logs only
+   *   <li>{@code latency}: from reserving the Flow to the outcome
+   *   <li>{@code failure}: why it wasn't acquired; null if it was
+   * </ul>
+   */
+  record Acquisition(String flowId, Outcome outcome, Duration latency, @Nullable Throwable failure) {
+    public enum Outcome {
+      /** Acquired, and resumed here, unless the executor started shutting down meanwhile: then released. */
+      ACQUIRED,
+      /** Another executor holds it: it acquired it since this round read it. */
+      TAKEN_BY_ANOTHER,
+      /** It's no longer RUNNING, or no longer exists: finished or failed since this round read it. */
+      NOT_RUNNING,
+      /** This executor's lock is gone: its node was lost, and cleaned up. */
+      LOCK_GONE,
+      /** Rolled back by a conflict: a deadlock or Galera certification conflict, or a rollback unreported. */
+      CONFLICT,
+      /** Its commit wasn't acknowledged: maybe acquired. Its tentative token is released. */
+      OUTCOME_UNKNOWN,
+      /** Failed otherwise, e.g. no connection, or an unexpected database error. */
+      FAILED
+    }
+  }
+
+  /**
+   * One release of a Flow this executor held, or may hold: one transaction fencing its token and unlocking it,
+   * retried until it's settled or its attempts run out. Never fails: a release given up is left to the sweep.
+   *
+   * <ul>
+   *   <li>{@code flowId}: for logs only
+   *   <li>{@code attempts}: its transaction attempts
+   *   <li>{@code retries}: the attempts that failed and were retried, by reason; empty if none were
+   *   <li>{@code latency}: from its first attempt to the outcome, backoffs included
+   *   <li>{@code failure}: the last attempt's failure if it was given up; null otherwise
+   * </ul>
+   */
+  record Release(
+      String flowId,
+      Reason reason,
+      Outcome outcome,
+      int attempts,
+      Map<RetryReason, Integer> retries,
+      Duration latency,
+      @Nullable Throwable failure) {
+    public Release {
+      Objects.requireNonNull(flowId, "flowId");
+      Objects.requireNonNull(reason, "reason");
+      Objects.requireNonNull(outcome, "outcome");
+      Objects.requireNonNull(latency, "latency");
+      retries = retries.isEmpty() ? Map.of() : Collections.unmodifiableMap(new EnumMap<>(retries));
+    }
+
+    /** The retries for {@code reason}: zero if none. */
+    public int retriesFor(RetryReason reason) {
+      return retries.getOrDefault(reason, 0);
+    }
+
+    /** Why the Flow is released. */
+    public enum Reason {
+      /** Its execution ended without finishing it, e.g. its save failed. */
+      EXECUTION_ENDED,
+      /** It was acquired, but resuming it here failed unexpectedly. */
+      RESUME_FAILED,
+      /** The executor is shutting down: its executions don't go on. */
+      SHUTDOWN,
+      /** The sweep found it held by this executor's lock, without an execution. */
+      SWEEP,
+      /** An acquisition's commit, a pick-up's or a create's, wasn't acknowledged: its tentative token is released. */
+      UNKNOWN_OUTCOME_RECOVERY
+    }
+
+    /** How a release ended. */
+    public enum Outcome {
+      /** Unlocked. */
+      RELEASED,
+      /** The token no longer held: released, taken again or finished since, or never committed. Nothing done. */
+      NOTHING_TO_RELEASE,
+      /** Its attempts ran out, or the executor stopped retrying as it shut down: left to the sweep, or the node's. */
+      GAVE_UP
+    }
+  }
+
+  /**
+   * Why a release's attempt failed, and was retried. Only what the client can establish: MySQL error 1213 alone
+   * doesn't tell an InnoDB deadlock from a Galera certification conflict.
+   */
+  enum RetryReason {
+    /** MySQL error 1213: an InnoDB deadlock, or on Galera a certification conflict. */
+    DEADLOCK_OR_CERTIFICATION,
+    /** MariaDB error 1020, with {@code innodb_snapshot_isolation}: a row changed since the snapshot. */
+    SNAPSHOT_CONFLICT,
+    /** Rolled back without the database reporting it: a savepoint gone. */
+    HIDDEN_ROLLBACK,
+    /** Its commit wasn't acknowledged: retried with the same token, a no-op if the first committed. */
+    OUTCOME_UNKNOWN,
+    /** Failed otherwise, e.g. no connection. */
+    FAILED
+  }
+
+  /**
+   * A write of a Flow an execution here held, refused by the store's hook as its ownership was gone: it was released
+   * since, e.g. by the sweep, a shutdown or the voters' cleanup of a lost node, and maybe acquired by another
+   * executor. The execution ends; the Flow goes on from its last checkpoint wherever it's picked up.
+   *
+   * <ul>
+   *   <li>{@code flowId}: for logs only
+   *   <li>{@code kind}: the write refused: {@code UPDATE}, or {@code FINAL}
+   *   <li>{@code failure}: the refusal, as the write failed with it
+   * </ul>
+   */
+  record OwnershipLost(String flowId, HookedWrite.Kind kind, Throwable failure) {}
+
+  /**
+   * A phase of the shutdown, ended, in this order; a phase interrupted reports nothing.
+   *
+   * <ul>
+   *   <li>{@code completed}: whether it completed within its bound: the scheduler terminated within the drain
+   *       timeout; every reservation settled within it; the node closed, successfully, within the close timeout
+   *       (twice the drain timeout) from the start of its close. A close reported later, after a {@code shutdown()}
+   *       future timed out, isn't completed, even though it succeeded: its {@code failure} is null
+   *   <li>{@code unsettledReservations}: the reservations left when it ended
+   *   <li>{@code sinceShutdown}: from the first {@code shutdown()} to the end of the phase
+   *   <li>{@code failure}: why the node's close failed; null otherwise
+   * </ul>
+   */
+  record ShutdownPhase(
+      Phase phase,
+      boolean completed,
+      int unsettledReservations,
+      Duration sinceShutdown,
+      @Nullable Throwable failure) {
+    public enum Phase {
+      /** The Flows' scheduler stopped: no execution starts a write after it, if it terminated. */
+      SCHEDULER_STOPPED,
+      /** The reservations drained: acquisitions settled, and the Flows of executions here released. */
+      DRAINED,
+      /** The executor's Ephemra node closed: its loss hook released whatever was left. */
+      NODE_CLOSED
+    }
+  }
+}

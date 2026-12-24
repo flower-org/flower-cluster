@@ -1,7 +1,9 @@
 package com.flower.cluster;
 
+import com.flocker.mysql.LockNotFoundException;
 import com.flocker.mysql.MySqlFLockerEngine;
 import com.flocker.mysql.MySqlFResource;
+import com.flocker.mysql.OwnershipLostException;
 import com.flower.ephemra.mysql.MySqlEphemraStore;
 import com.flower.persistence.ExecutionContext;
 import com.flower.persistence.mysql.FlowStoreHook;
@@ -26,6 +28,12 @@ import javax.annotation.Nullable;
  *
  * <p>A write by an execution without a cluster context of this executor fails: its Flow wasn't started or picked
  * up by it.
+ *
+ * <p>Its refusals, a write by an execution that doesn't own the Flow or can't, are {@link #refused}: an {@link
+ * OwnershipRefusedException} of its own, F-Locker's {@link OwnershipLostException} from a fence or delete, or its
+ * {@link LockNotFoundException} once the node's lock is gone. A store's {@code FlowStoreObserver} reports them as
+ * {@code REFUSED_BY_HOOK}; a refused write of a Flow the execution held is also the executor's {@link
+ * ClusterObserver.OwnershipLost}.
  */
 final class ClusterStoreHook implements FlowStoreHook<OwnershipToken> {
   private final ClusterExecutor executor;
@@ -79,7 +87,7 @@ final class ClusterStoreHook implements FlowStoreHook<OwnershipToken> {
       Reservations.Reservation reserved = executor.reservations().tryReserve(write.write().flowId());
       if (reserved == null) {
         return Future.failedFuture(
-            new IllegalStateException(
+            new OwnershipRefusedException(
                 "Flow " + write.write().flowId() + " can't be reserved: it's reserved already, or the executor is"
                     + " shutting down"));
       }
@@ -90,7 +98,7 @@ final class ClusterStoreHook implements FlowStoreHook<OwnershipToken> {
     }
     ClusterExecutor.Node node = executor.currentNode();
     if (node == null) {
-      return Future.failedFuture(new IllegalStateException("This executor's Ephemra node isn't established"));
+      return Future.failedFuture(new OwnershipRefusedException("This executor's Ephemra node isn't established"));
     }
     return flocker
         .createResource(tx, write.flowKey(), List.of())
@@ -114,7 +122,7 @@ final class ClusterStoreHook implements FlowStoreHook<OwnershipToken> {
   private Future<Void> fenceNode(SqlConnection tx) {
     ClusterExecutor.Node node = executor.currentNode();
     if (node == null) {
-      return Future.failedFuture(new IllegalStateException("This executor's Ephemra node isn't established"));
+      return Future.failedFuture(new OwnershipRefusedException("This executor's Ephemra node isn't established"));
     }
     return Future.fromCompletionStage(ephemra.fence(tx, node.nodeId()))
         .compose(
@@ -122,7 +130,8 @@ final class ClusterStoreHook implements FlowStoreHook<OwnershipToken> {
                 exists
                     ? Future.succeededFuture()
                     : Future.failedFuture(
-                        new IllegalStateException("This executor's Ephemra node " + node.nodeId() + " is gone")));
+                        new OwnershipRefusedException(
+                            "This executor's Ephemra node " + node.nodeId() + " is gone")));
   }
 
   private Future<OwnershipToken> withToken(HookedWrite write, ClusterExecutionContext execution) {
@@ -130,7 +139,7 @@ final class ClusterStoreHook implements FlowStoreHook<OwnershipToken> {
     OwnershipToken token = reservation == null ? null : executor.reservations().token(reservation);
     if (reservation == null || token == null || executor.reservations().state(reservation) != Reservations.State.LIVE) {
       return Future.failedFuture(
-          new IllegalStateException("The execution of Flow " + write.write().flowId() + " doesn't own it"));
+          new OwnershipRefusedException("The execution of Flow " + write.write().flowId() + " doesn't own it"));
     }
     return Future.succeededFuture(token);
   }
@@ -144,7 +153,7 @@ final class ClusterStoreHook implements FlowStoreHook<OwnershipToken> {
     Reservations.Reservation reservation = execution.reservation();
     if (reservation != null && !executor.reservations().publish(reservation, acquired)) {
       // Shutting down: the Flow doesn't go on here. Its next write fails the fence once this releases it.
-      executor.settle(reservation, true);
+      executor.settle(reservation, true, ClusterObserver.Release.Reason.SHUTDOWN);
     }
   }
 
@@ -152,8 +161,14 @@ final class ClusterStoreHook implements FlowStoreHook<OwnershipToken> {
   public void notCommitted(
       HookedWrite write, @Nullable OwnershipToken acquired, Throwable error, boolean outcomeUnknown) {
     ClusterExecutionContext execution = contextOf(write.write().execution());
-    if (execution == null || write.kind() != HookedWrite.Kind.CREATE) {
+    if (execution == null) {
+      return;
+    }
+    if (write.kind() != HookedWrite.Kind.CREATE) {
       // An update or final write: the execution's token is released when it ends, as always
+      if (write.write().expectedVersion() > 0 && isRefusal(Transactions.unwrap(error))) {
+        executor.ownershipLost(write, error);
+      }
       return;
     }
     Reservations.Reservation reservation = execution.reservation();
@@ -167,6 +182,18 @@ final class ClusterStoreHook implements FlowStoreHook<OwnershipToken> {
       // Rolled back: nothing acquired. The execution can't write again: a failed write makes it unsavable.
       executor.reservations().remove(reservation);
     }
+  }
+
+  @Override
+  public boolean refused(Throwable error) {
+    return isRefusal(error);
+  }
+
+  /** Whether {@code error} is a refusal of the write's ownership, of this hook's or F-Locker's. */
+  static boolean isRefusal(Throwable error) {
+    return error instanceof OwnershipRefusedException
+        || error instanceof OwnershipLostException
+        || error instanceof LockNotFoundException;
   }
 
   @Nullable

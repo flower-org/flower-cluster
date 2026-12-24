@@ -343,8 +343,8 @@ public record FlowWriteEvent(
 ```
 
 The store can't tell an ownership loss from another failure of its hook: F-Locker isn't its dependency. The hook
-says which failures are its refusals (`FlowStoreHook.refused`, false by default); flower-cluster's store hook is to
-recognize a lost ownership (F-Locker's `OwnershipLostException`, and its own "doesn't own it"), with step 4.
+says which failures are its refusals (`FlowStoreHook.refused`, false by default); flower-cluster's store hook
+recognizes its ownership refusals: see below.
 
 A rollback that ends the write, because its attempts ran out, isn't counted in `retries`: `attempts` is always one
 more than the retries' sum, except for `INVALID`, with none.
@@ -366,35 +366,75 @@ public interface ClusterObserver {
   default void onRelease(Release event) {}
   default void onOwnershipLost(OwnershipLost event) {}   // a stale write refused: the Flow was taken away
   default void onShutdownPhase(ShutdownPhase event) {}
+
+  ClusterObserver NONE = new ClusterObserver() {};
+
+  record PickUpRound(
+      Duration duration,              // until its acquisitions all ended
+      int candidatesRead,
+      int reserved,
+      int acquired,
+      boolean capacityFull,           // stopped, or never started, at maxRunning: then nothing was read
+      @Nullable Throwable failure) {} // reading candidates failed
+
+  /** One acquisition by pick-up, once: one transaction, never retried. */
+  record Acquisition(
+      String flowId,
+      Outcome outcome,                // ACQUIRED, TAKEN_BY_ANOTHER, NOT_RUNNING, LOCK_GONE, CONFLICT,
+                                      // OUTCOME_UNKNOWN, FAILED (connection failures, unexpected database errors)
+      Duration latency,               // reserved to the outcome
+      @Nullable Throwable failure) {}
+
+  /** One release, once, with its final outcome. */
+  record Release(
+      String flowId,
+      Reason reason,                  // EXECUTION_ENDED, RESUME_FAILED, SHUTDOWN, SWEEP, UNKNOWN_OUTCOME_RECOVERY
+      Outcome outcome,                // RELEASED, NOTHING_TO_RELEASE, GAVE_UP
+      int attempts,
+      Map<RetryReason, Integer> retries,  // DEADLOCK_OR_CERTIFICATION, SNAPSHOT_CONFLICT, HIDDEN_ROLLBACK,
+                                          // OUTCOME_UNKNOWN, FAILED
+      Duration latency,               // first attempt to the outcome, backoffs included
+      @Nullable Throwable failure) {} // the last attempt's, if given up
+
+  record OwnershipLost(String flowId, HookedWrite.Kind kind, Throwable failure) {}  // UPDATE or FINAL
+
+  record ShutdownPhase(
+      Phase phase,                    // SCHEDULER_STOPPED, DRAINED, NODE_CLOSED, in order
+      boolean completed,              // within its bound: terminated, all settled, or closed
+      int unsettledReservations,
+      Duration sinceShutdown,
+      @Nullable Throwable failure) {} // the node's close's
 }
-
-public record PickUpRound(
-    Duration duration,
-    int candidatesRead,
-    int reserved,
-    int acquired,
-    boolean capacityFull) {}
-
-/** One logical acquisition, once, with its final outcome. */
-public record Acquisition(
-    String flowId,
-    Kind kind,                      // PICK_UP or CREATE
-    Outcome outcome,                // ACQUIRED, TAKEN_BY_ANOTHER, NOT_RUNNING, LOCK_GONE, CONFLICT,
-                                    // OUTCOME_UNKNOWN, FAILED (connection failures, unexpected database errors)
-    int attempts,
-    Map<RetryReason, Integer> retries,
-    Duration latency,
-    @Nullable Throwable failure) {}
-
-/** One logical release, once, with its final outcome. */
-public record Release(
-    String flowId,
-    Reason reason,                  // EXECUTION_ENDED, SHUTDOWN, SWEEP, UNKNOWN_OUTCOME_RECOVERY
-    Outcome outcome,                // RELEASED, NOTHING_TO_RELEASE, FAILED, GAVE_UP
-    int attempts,
-    Map<RetryReason, Integer> retries,
-    Duration latency) {}
 ```
+
+As implemented, differing from the first sketch:
+
+- **Acquisitions are pick-ups only.** A Flow created here is owned by its first write, a `CREATE` that the
+  `FlowStoreObserver` already reports; reporting it again would count it twice. Pick-up never retries an
+  acquisition, as a Flow not acquired is left to the next round, so the event has no attempts or retries: a
+  conflict is the outcome `CONFLICT`.
+- **Typed outcomes.** `TAKEN_BY_ANOTHER` is F-Locker's `LockConflictException`, `LOCK_GONE` its
+  `LockNotFoundException`, and `NOT_RUNNING` its `ResourceNotFoundException` or a row that's no longer RUNNING. The
+  two "not found" exceptions are new in F-Locker, subclasses of the `NoSuchElementException` it threw before: the
+  lock is checked first, so a gone lock is never mistaken for a finished Flow.
+- **Releases never fail.** They're retried on any failure, so their retries count a fifth reason, `FAILED` (e.g. no
+  connection), and `OUTCOME_UNKNOWN`; one whose attempts run out, or that can't be retried once the executor's timer
+  stops, is `GAVE_UP`, left to the sweep. A release of an uncertain token, a pick-up's or a create's whose commit
+  wasn't acknowledged, is `UNKNOWN_OUTCOME_RECOVERY` whichever path settles it. `RESUME_FAILED` is a Flow acquired
+  whose resume failed unexpectedly.
+- **Ownership refusals.** The store hook's refusals are an `OwnershipRefusedException` of its own (the reservation
+  released, the node not established or gone, the Flow reserved already), F-Locker's `OwnershipLostException` from a
+  fence or delete, or its `LockNotFoundException`. `FlowStoreHook.refused` recognizes exactly those, so the store
+  reports them `REFUSED_BY_HOOK`. `onOwnershipLost` is the subset that refused a Flow an execution here held: an
+  `UPDATE`, or a `FINAL` write after the first. A refused create never owned anything.
+- **Shutdown phases.** Each is reported once it ends, from the first `shutdown()`; one interrupted reports nothing.
+  `NODE_CLOSED` comes when the close completes, however long after a `shutdown()` future timed out; it's
+  `completed` only if the close succeeded within the close timeout, twice the drain timeout, from its start.
+- **A shutdown never leaves a release unreported.** Stopping the executor's timer cancels the retries waiting for
+  their backoff: each of those releases is given up then, `GAVE_UP`, its reservation removed, its cancelled retry
+  not counted.
+- **A round ends with its acquisitions,** also when a page's read failed: the round reports that failure once every
+  acquisition it started has ended, and no round starts before.
 
 `ClusterExecutor.Builder` takes a `ClusterObserver`, and, with typed methods of their own, the observers of the
 modules it builds: `ephemraObserver(...)`, `ephemraStoreObserver(...)`, `flowStoreObserver(...)`,
@@ -404,18 +444,20 @@ modules it builds: `ephemraObserver(...)`, `ephemraStoreObserver(...)`, `flowSto
 
 ```java
 public record ClusterHealth(
-    @Nullable String nodeId,
-    Duration remainingValidity,
-    int running,
-    int reserved,
+    @Nullable String nodeId,          // the instance it acquires as: established, valid, its lock installed
+    Duration remainingValidity,       // zero without one
+    int running,                      // executions here
+    int reserved,                     // Flows held, acquiring or releasing: pick-up stops at maxRunning
     int maxRunning,
     AbandonedOperations abandonedHeartbeats,
     AbandonedOperations abandonedSweeps,
-    SweepHealth sweep) {}
+    AbandonedOperations abandonedLossHooks,
+    @Nullable SweepHealth sweep) {}   // null before start()
 ```
 
-Everything in it exists already; `health()` gathers it in one call. It's a best-effort snapshot: its fields are read
-one after another, without a lock, while they change, so they needn't be consistent with each other.
+Everything in it exists already; `health()` gathers it in one call, never blocking, at any time, also before
+`start()`. It's a best-effort snapshot: its fields are read one after another, without a lock, while they change, so
+they needn't be consistent with each other.
 
 ## What this would have shown in the benchmark
 
@@ -462,7 +504,8 @@ versions as the independent reference.
    modules pass one through, with labels.
 2. `EphemraObserver` and `EphemraStoreObserver`, with the heartbeat's explicit checkout.
 3. `FlowStoreObserver`, and `FlowStoreHook.refused`.
-4. `ClusterObserver`, `health()` and the builder's wiring, with the store hook's `refused`.
+4. `ClusterObserver`, `health()` and the builder's wiring, with the store hook's `refused`, and F-Locker's typed
+   "not found" exceptions.
 5. The benchmark reports from them, alongside the database.
 
 Each step is additive and can be released alone.

@@ -1,20 +1,27 @@
 package com.flower.cluster;
 
+import com.flocker.mysql.LockConflictException;
+import com.flocker.mysql.LockNotFoundException;
 import com.flocker.mysql.MySqlFLockerEngine;
 import com.flocker.mysql.OwnershipLostException;
+import com.flocker.mysql.ResourceNotFoundException;
 import com.flower.conf.FlowAlreadyRunningException;
 import com.flower.conf.FlowFuture;
 import com.flower.engine.Flower;
+import com.flower.ephemra.AbandonedOperations;
 import com.flower.ephemra.EphemeralNode;
 import com.flower.ephemra.EphemeralNodeListener;
 import com.flower.ephemra.Ephemra;
 import com.flower.ephemra.EphemraConfig;
+import com.flower.ephemra.EphemraObserver;
 import com.flower.ephemra.LossReason;
 import com.flower.ephemra.WrapUpTimeoutPolicy;
+import com.flower.ephemra.mysql.EphemraStoreObserver;
 import com.flower.ephemra.mysql.MySqlEphemraStore;
 import com.flower.executor.TaskCheckingExecutor;
 import com.flower.mysql.transactions.CommitOutcomeUnknownException;
 import com.flower.mysql.transactions.GuardedTransactions;
+import com.flower.mysql.transactions.HiddenRollbackException;
 import com.flower.mysql.transactions.TransactionObserver;
 import com.flower.persistence.Checkpoint;
 import com.flower.persistence.FlowResumeException;
@@ -22,9 +29,12 @@ import com.flower.persistence.FlowStatus;
 import com.flower.persistence.FlowerPersistence;
 import com.flower.persistence.PersistentStateMapping;
 import com.flower.persistence.StoredFlow;
+import com.flower.persistence.mysql.FlowStoreObserver;
+import com.flower.persistence.mysql.HookedWrite;
 import com.flower.persistence.mysql.MySqlFlowStore;
 import com.flower.persistence.mysql.RetryPolicy;
 import io.vertx.core.Future;
+import io.vertx.mysqlclient.MySQLException;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.SqlConnection;
@@ -35,6 +45,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,7 +62,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
@@ -92,6 +103,9 @@ import javax.annotation.Nullable;
  * <p>The executor owns its Flower engine, {@link #engine()}, and runs Ephemra on an engine of its own, so that it
  * can stop the Flows' scheduler before closing its node on shutdown. The pool's connections need an idle timeout:
  * see {@link MySqlFlowStore}.
+ *
+ * <p>Observing it: a {@link ClusterObserver} for its pick-up, acquisitions, releases, lost ownership and shutdown,
+ * and the observers of its modules, all set on its {@link Builder}; {@link #health()} for gauges.
  */
 public final class ClusterExecutor {
   private static final Logger LOGGER = Logger.getLogger(ClusterExecutor.class.getName());
@@ -114,8 +128,14 @@ public final class ClusterExecutor {
 
   public static final String OP_RELEASE = "cluster.release";
 
+  /** {@code ER_LOCK_DEADLOCK}: a deadlock, or on Galera a certification conflict. */
+  private static final int ER_LOCK_DEADLOCK = 1213;
+  /** {@code ER_CHECKREAD}: with MariaDB's {@code innodb_snapshot_isolation}, a row changed since the snapshot. */
+  private static final int ER_CHECKREAD = 1020;
+
   private final Pool pool;
   private final TransactionObserver transactionObserver;
+  private final ObserverCalls observer;
   private final ClusterTables tables;
   private final Duration pollInterval;
   private final Duration sweepInterval;
@@ -173,6 +193,11 @@ public final class ClusterExecutor {
   private final CompletableFuture<Void> terminated = new CompletableFuture<>();
   private final ScheduledExecutorService timer;
   @Nullable private volatile EphemeralNode ephemeralNode;
+  /** When the first shutdown() was called, for its phases' events; zero without an observer. */
+  private volatile long shutdownStarted;
+
+  /** The releases waiting to be retried, each by what gives it up: a shutdown cancels their retries. */
+  private final Set<Runnable> pendingRetries = ConcurrentHashMap.newKeySet();
 
   private ClusterExecutor(Builder builder) {
     pool = builder.pool;
@@ -189,17 +214,23 @@ public final class ClusterExecutor {
     engine = new Flower(flowScheduler);
     ephemraEngine = new Flower(2);
     transactionObserver = builder.transactionObserver;
+    observer = new ObserverCalls(builder.clusterObserver);
     flocker = new MySqlFLockerEngine(pool, tables.flocker(), transactionObserver);
     ephemraStore =
         new MySqlEphemraStore(
-            builder.heartbeatPool == null ? pool : builder.heartbeatPool, pool, tables.ephemra(), transactionObserver);
+            builder.heartbeatPool == null ? pool : builder.heartbeatPool,
+            pool,
+            tables.ephemra(),
+            transactionObserver,
+            builder.ephemraStoreObserver);
     store =
         new MySqlFlowStore(
             pool,
             tables.flows(),
             new ClusterStoreHook(this, ephemraStore, flocker),
             builder.retry,
-            transactionObserver);
+            transactionObserver,
+            builder.flowStoreObserver);
     persistence =
         FlowerPersistence.install(
             engine,
@@ -256,7 +287,8 @@ public final class ClusterExecutor {
             .storeInsertHook((tx, inserted) -> Transactions.toCompletable(onNodeInserted(tx, inserted.nodeId())))
             .storeDeleteHook((tx, deleted) -> Transactions.toCompletable(releaseNode(tx, deleted.nodeId())))
             .storeLossHook((tx, lost) -> Transactions.toCompletable(releaseNode(tx, lost.nodeId())))
-            .listener(new NodeListener());
+            .listener(new NodeListener())
+            .observer(builder.ephemraObserver);
     timer =
         Executors.newSingleThreadScheduledExecutor(
             runnable -> {
@@ -336,7 +368,7 @@ public final class ClusterExecutor {
     try {
       task.run();
     } catch (RuntimeException e) {
-      LOGGER.log(Level.WARNING, "A periodic task failed; it runs again", e);
+      log(Level.WARNING, "A periodic task failed; it runs again", e);
     }
   }
 
@@ -368,6 +400,31 @@ public final class ClusterExecutor {
   /** How many Flows this process holds or is acquiring or releasing: its reservations. */
   public int reservedFlows() {
     return reservations.size();
+  }
+
+  /**
+   * The executor's state, for gauges: its node, its executions and reservations, and its node's abandoned operations
+   * and sweep. A best-effort snapshot, never blocking: see {@link ClusterHealth}. Callable at any time, also before
+   * {@link #start()} and after shutdown.
+   */
+  public ClusterHealth health() {
+    EphemeralNode ephemeral = ephemeralNode;
+    Node current = currentNode();
+    int running = 0;
+    for (int executions : liveExecutions.values()) {
+      running += executions;
+    }
+    AbandonedOperations none = new AbandonedOperations(0, 0, 0);
+    return new ClusterHealth(
+        current == null ? null : current.nodeId(),
+        current == null || ephemeral == null ? Duration.ZERO : ephemeral.remainingValidity(),
+        running,
+        reservations.size(),
+        maxRunning,
+        ephemeral == null ? none : ephemeral.abandonedHeartbeatOperations(),
+        ephemeral == null ? none : ephemeral.abandonedSweepOperations(),
+        ephemeral == null ? none : ephemeral.abandonedLossOperations(),
+        ephemeral == null ? null : ephemeral.sweepHealth());
   }
 
   /** How many acquisitions of Flows this process committed: a picked-up Flow's each. */
@@ -431,9 +488,9 @@ public final class ClusterExecutor {
     public void onEstablished(String nodeId) {
       Long lockId = insertedLocks.get(nodeId);
       if (lockId == null) {
-        IllegalStateException error =
-            new IllegalStateException("Node " + nodeId + " established without a lock: not acquiring Flows");
-        LOGGER.log(Level.SEVERE, error.getMessage());
+        String message = "Node " + nodeId + " established without a lock: not acquiring Flows";
+        IllegalStateException error = new IllegalStateException(message);
+        log(Level.SEVERE, message);
         ready.completeExceptionally(error);
         return;
       }
@@ -464,12 +521,12 @@ public final class ClusterExecutor {
 
     @Override
     public void onAttemptFailed(Throwable error) {
-      LOGGER.log(Level.WARNING, "Establishing this executor's Ephemra node failed; retrying", error);
+      log(Level.WARNING, "Establishing this executor's Ephemra node failed; retrying", error);
     }
 
     @Override
     public void onFailed(Throwable error) {
-      LOGGER.log(Level.SEVERE, "This executor's Ephemra node failed: no more Flows are acquired", error);
+      log(Level.SEVERE, "This executor's Ephemra node failed: no more Flows are acquired", error);
       ready.completeExceptionally(error);
     }
   }
@@ -481,7 +538,7 @@ public final class ClusterExecutor {
     Reservations.Reservation reservation = execution.reservation();
     if (reservation != null) {
       // A final record deleted the resource: nothing left to release
-      settle(reservation, !execution.finalRecordWritten());
+      settle(reservation, !execution.finalRecordWritten(), ClusterObserver.Release.Reason.EXECUTION_ENDED);
       liveExecutions.computeIfPresent(reservation.flowId, (flowId, count) -> count > 1 ? count - 1 : null);
     }
   }
@@ -494,14 +551,29 @@ public final class ClusterExecutor {
   /**
    * Settles a reservation: releases its token, if {@code release} and there's one, then removes it. Safe to call
    * from several paths (an execution's end, a shutdown's drain): only the first release runs, and removes it.
+   *
+   * @param reason why it's released, unless its token is uncertain: then it's {@code UNKNOWN_OUTCOME_RECOVERY}
    */
-  void settle(Reservations.Reservation reservation, boolean release) {
+  void settle(Reservations.Reservation reservation, boolean release, ClusterObserver.Release.Reason reason) {
+    ClusterObserver.Release.Reason why =
+        reservations.state(reservation) == Reservations.State.UNCERTAIN
+            ? ClusterObserver.Release.Reason.UNKNOWN_OUTCOME_RECOVERY
+            : reason;
     OwnershipToken token = release ? reservations.startRelease(reservation) : null;
     if (token != null) {
-      release(token).onComplete(done -> reservations.remove(reservation));
+      release(reservation.flowId, token, why).onComplete(done -> reservations.remove(reservation));
     } else if (!reservations.isReleasing(reservation)) {
       reservations.remove(reservation);
     }
+  }
+
+  /** A write of {@code write}'s Flow, held by an execution here, was refused as its ownership was gone. */
+  void ownershipLost(HookedWrite write, Throwable error) {
+    observer.call(
+        "onOwnershipLost",
+        o ->
+            o.onOwnershipLost(
+                new ClusterObserver.OwnershipLost(write.write().flowId(), write.kind(), Transactions.unwrap(error))));
   }
 
   /**
@@ -510,13 +582,46 @@ public final class ClusterExecutor {
    * with the same token, on conflicts and unknown outcomes; after {@code releaseAttempts}, it's given up, and left
    * to the sweep. Never fails.
    */
-  Future<Void> release(OwnershipToken token) {
+  Future<Void> release(String flowId, OwnershipToken token, ClusterObserver.Release.Reason reason) {
     io.vertx.core.Promise<Void> done = io.vertx.core.Promise.promise();
-    releaseAttempt(token, 1, done);
+    releaseAttempt(token, 1, done, observer.enabled() ? new ReleaseTracking(flowId, reason) : null);
     return done.future();
   }
 
-  private void releaseAttempt(OwnershipToken token, int attempt, io.vertx.core.Promise<Void> done) {
+  /** A release's attempts so far, for its {@link ClusterObserver.Release}: kept only for an observer. */
+  private static final class ReleaseTracking {
+    final String flowId;
+    final ClusterObserver.Release.Reason reason;
+    final long started = System.nanoTime();
+    final Map<ClusterObserver.RetryReason, Integer> retries = new EnumMap<>(ClusterObserver.RetryReason.class);
+
+    ReleaseTracking(String flowId, ClusterObserver.Release.Reason reason) {
+      this.flowId = flowId;
+      this.reason = reason;
+    }
+  }
+
+  private void released(
+      @Nullable ReleaseTracking tracking,
+      int attempts,
+      ClusterObserver.Release.Outcome outcome,
+      @Nullable Throwable failure) {
+    if (tracking != null) {
+      ClusterObserver.Release event =
+          new ClusterObserver.Release(
+              tracking.flowId,
+              tracking.reason,
+              outcome,
+              attempts,
+              tracking.retries,
+              Duration.ofNanos(Math.max(0, System.nanoTime() - tracking.started)),
+              failure == null ? null : Transactions.unwrap(failure));
+      observer.call("onRelease", o -> o.onRelease(event));
+    }
+  }
+
+  private void releaseAttempt(
+      OwnershipToken token, int attempt, io.vertx.core.Promise<Void> done, @Nullable ReleaseTracking tracking) {
     GuardedTransactions.run(
             pool,
             OP_RELEASE,
@@ -529,16 +634,91 @@ public final class ClusterExecutor {
         .onComplete(
             outcome -> {
               Throwable error = outcome.cause();
-              if (outcome.succeeded() || isNothingToRelease(error)) {
+              if (outcome.succeeded()) {
+                released(tracking, attempt, ClusterObserver.Release.Outcome.RELEASED, null);
                 done.complete();
-              } else if (attempt < releaseAttempts && retryLater(() -> releaseAttempt(token, attempt + 1, done),
-                  backoffMillis(attempt))) {
-                return;
+              } else if (isNothingToRelease(error)) {
+                released(tracking, attempt, ClusterObserver.Release.Outcome.NOTHING_TO_RELEASE, null);
+                done.complete();
               } else {
-                LOGGER.log(Level.WARNING, "Releasing " + token + " failed; left to the sweep", error);
-                done.complete();
+                if (attempt < releaseAttempts) {
+                  // Counted before the retry is scheduled, which then sees it; uncounted if it doesn't run
+                  ClusterObserver.RetryReason why = retryReason(error);
+                  if (tracking != null) {
+                    tracking.retries.merge(why, 1, Integer::sum);
+                  }
+                  // Whichever comes first: the retry, or the shutdown, which cancels it and gives up
+                  Runnable givenUp =
+                      new Runnable() {
+                        @Override
+                        public void run() {
+                          if (tracking != null) {
+                            tracking.retries.computeIfPresent(why, (reason, count) -> count > 1 ? count - 1 : null);
+                          }
+                          giveUpRelease(token, attempt, done, tracking, error);
+                        }
+                      };
+                  pendingRetries.add(givenUp);
+                  Runnable retry =
+                      () -> {
+                        if (pendingRetries.remove(givenUp)) {
+                          releaseAttempt(token, attempt + 1, done, tracking);
+                        }
+                      };
+                  if (retryLater(retry, backoffMillis(attempt)) || !pendingRetries.remove(givenUp)) {
+                    return;
+                  }
+                  givenUp.run();
+                  return;
+                }
+                giveUpRelease(token, attempt, done, tracking, error);
               }
             });
+  }
+
+  private void giveUpRelease(
+      OwnershipToken token,
+      int attempts,
+      io.vertx.core.Promise<Void> done,
+      @Nullable ReleaseTracking tracking,
+      Throwable error) {
+    log(Level.WARNING, "Releasing " + token + " failed; left to the sweep", error);
+    released(tracking, attempts, ClusterObserver.Release.Outcome.GAVE_UP, error);
+    done.complete();
+  }
+
+  /**
+   * Gives up the releases whose retries the timer's shutdown cancelled: their reservations are removed, and each is
+   * reported once, {@code GAVE_UP}. A retry that started first goes on, and gives up on its own if it fails again.
+   */
+  private void giveUpPendingRetries() {
+    for (Runnable givenUp : List.copyOf(pendingRetries)) {
+      if (pendingRetries.remove(givenUp)) {
+        givenUp.run();
+      }
+    }
+  }
+
+  private static void log(Level level, String message) {
+    log(level, message, null);
+  }
+
+  /**
+   * Every log of the executor's: a logger that throws (a filter, a handler) is ignored, so it can't stop a shutdown,
+   * leave a release unsettled, or end a timer's task.
+   */
+  private static void log(Level level, String message, @Nullable Throwable error) {
+    try {
+      if (error == null) {
+        LOGGER.log(level, message);
+      } else {
+        LOGGER.log(level, message, error);
+      }
+    } catch (VirtualMachineError e) {
+      throw e;
+    } catch (Throwable e) {
+      // Logging failed: nothing more to do, and the executor must go on
+    }
   }
 
   /** Schedules {@code task}; false if it can't be, the timer being shut down. */
@@ -556,6 +736,27 @@ public final class ClusterExecutor {
     return cause instanceof OwnershipLostException || cause instanceof NoSuchElementException;
   }
 
+  /** Why a transaction that failed with {@code error} is retried. */
+  static ClusterObserver.RetryReason retryReason(Throwable error) {
+    Throwable cause = Transactions.unwrap(error);
+    if (cause instanceof CommitOutcomeUnknownException) {
+      return ClusterObserver.RetryReason.OUTCOME_UNKNOWN;
+    }
+    if (cause instanceof HiddenRollbackException) {
+      return ClusterObserver.RetryReason.HIDDEN_ROLLBACK;
+    }
+    if (cause instanceof MySQLException) {
+      int code = ((MySQLException) cause).getErrorCode();
+      if (code == ER_LOCK_DEADLOCK) {
+        return ClusterObserver.RetryReason.DEADLOCK_OR_CERTIFICATION;
+      }
+      if (code == ER_CHECKREAD) {
+        return ClusterObserver.RetryReason.SNAPSHOT_CONFLICT;
+      }
+    }
+    return ClusterObserver.RetryReason.FAILED;
+  }
+
   private static long backoffMillis(int attempt) {
     long max = Math.min(2_000L, 50L << Math.min(attempt - 1, 10));
     return ThreadLocalRandom.current().nextLong(max / 2, max + 1);
@@ -571,24 +772,65 @@ public final class ClusterExecutor {
    */
   void pickUp() {
     Node current = currentNode();
+    if (current == null || reservations.isClosed() || flowTypeNames.isEmpty()) {
+      return;
+    }
     int capacity = maxRunning - reservations.size();
-    if (current == null || capacity <= 0 || reservations.isClosed() || flowTypeNames.isEmpty()) {
+    if (capacity <= 0) {
+      if (observer.enabled()) {
+        ClusterObserver.PickUpRound full = new ClusterObserver.PickUpRound(Duration.ZERO, 0, 0, 0, true, null);
+        observer.call("onPickUpRound", o -> o.onPickUpRound(full));
+      }
       return;
     }
     if (!pickingUp.compareAndSet(false, true)) {
       return;
     }
+    RoundTracking round = observer.enabled() ? new RoundTracking() : null;
     List<Future<Void>> acquisitions = new ArrayList<>();
-    pickUpPage(current, capacity, null, 0, acquisitions)
-        .compose(ignored -> Future.join(new ArrayList<>(acquisitions)))
+    // Its acquisitions always end with it, also after a page's read failed, which is then the round's failure
+    pickUpPage(current, capacity, null, 0, acquisitions, round)
+        .transform(
+            paged ->
+                Future.join(new ArrayList<>(acquisitions))
+                    .transform(
+                        joined ->
+                            paged.failed()
+                                ? Future.<Void>failedFuture(paged.cause())
+                                : joined.failed()
+                                    ? Future.<Void>failedFuture(joined.cause())
+                                    : Future.<Void>succeededFuture()))
         .onComplete(
             done -> {
               pickingUp.set(false);
               pickUpRounds.incrementAndGet();
               if (done.failed()) {
-                LOGGER.log(Level.WARNING, "Picking up Flows failed", done.cause());
+                log(Level.WARNING, "Picking up Flows failed", done.cause());
+              }
+              if (round != null) {
+                ClusterObserver.PickUpRound event =
+                    new ClusterObserver.PickUpRound(
+                        Duration.ofNanos(Math.max(0, System.nanoTime() - round.started)),
+                        round.read,
+                        round.reserved,
+                        round.acquired.get(),
+                        round.capacityFull,
+                        done.failed() ? Transactions.unwrap(done.cause()) : null);
+                observer.call("onPickUpRound", o -> o.onPickUpRound(event));
               }
             });
+  }
+
+  /**
+   * A pick-up round's figures so far, for its {@link ClusterObserver.PickUpRound}: kept only for an observer. Its
+   * pages are read one after another, each after the last; acquisitions complete on any thread.
+   */
+  private static final class RoundTracking {
+    final long started = System.nanoTime();
+    int read;
+    int reserved;
+    boolean capacityFull;
+    final AtomicInteger acquired = new AtomicInteger();
   }
 
   /** How many pick-up rounds have completed, each having read candidates and tried to acquire them. */
@@ -606,7 +848,8 @@ public final class ClusterExecutor {
       int capacity,
       @Nullable LocalDateTime afterDue,
       long afterKey,
-      List<Future<Void>> acquisitions) {
+      List<Future<Void>> acquisitions,
+      @Nullable RoundTracking round) {
     Tuple args = Tuple.tuple();
     for (String name : flowTypeNames) {
       args.addString(name);
@@ -629,14 +872,19 @@ public final class ClusterExecutor {
                 if (left > 0 && eligible(row.getString("flow_id"), now)) {
                   Reservations.Reservation reservation = reservations.tryReserve(row.getString("flow_id"));
                   if (reservation != null) {
-                    acquisitions.add(acquire(current, reservation, lastKey));
+                    acquisitions.add(acquire(current, reservation, lastKey, round));
                     left--;
                   }
                 }
               }
+              if (round != null) {
+                round.read += rows.size();
+                round.reserved += capacity - left;
+                round.capacityFull = left == 0;
+              }
               boolean more = rows.size() == pickUpPageSize && left > 0 && lastDue != null;
               return more
-                  ? pickUpPage(current, left, lastDue, lastKey, acquisitions)
+                  ? pickUpPage(current, left, lastDue, lastKey, acquisitions, round)
                   : Future.<Void>succeededFuture();
             });
   }
@@ -659,7 +907,9 @@ public final class ClusterExecutor {
    * stands for it (see "Acquiring" in the README). Never fails: a Flow that can't be acquired is left to others, or
    * the next round.
    */
-  private Future<Void> acquire(Node current, Reservations.Reservation reservation, long flowKey) {
+  private Future<Void> acquire(
+      Node current, Reservations.Reservation reservation, long flowKey, @Nullable RoundTracking round) {
+    long started = observer.nanoTime();
     AtomicReference<OwnershipToken> tentative = new AtomicReference<>();
     return GuardedTransactions.run(
             pool,
@@ -680,18 +930,30 @@ public final class ClusterExecutor {
                                     && stored.get().status() == FlowStatus.RUNNING
                                     && stored.get().flowId().equals(reservation.flowId)
                                 ? Future.succeededFuture(stored.get())
-                                : Future.failedFuture(
-                                    new IllegalStateException("Flow " + reservation.flowId + " isn't RUNNING"))))
+                                : Future.failedFuture(new NotRunningException(reservation.flowId))))
         .transform(
             acquired -> {
               OwnershipToken token = tentative.get();
-              if (acquired.succeeded() && token != null) {
+              boolean committed = acquired.succeeded() && token != null;
+              if (round != null && committed) {
+                round.acquired.incrementAndGet();
+              }
+              if (observer.enabled()) {
+                ClusterObserver.Acquisition event =
+                    new ClusterObserver.Acquisition(
+                        reservation.flowId,
+                        committed ? ClusterObserver.Acquisition.Outcome.ACQUIRED : acquisitionOutcome(acquired.cause()),
+                        Duration.ofNanos(Math.max(0, System.nanoTime() - started)),
+                        committed ? null : Transactions.unwrap(acquired.cause()));
+                observer.call("onAcquisition", o -> o.onAcquisition(event));
+              }
+              if (committed && token != null) {
                 acquisitions.incrementAndGet();
                 resume(reservation, token, acquired.result());
               } else if (acquired.cause() instanceof CommitOutcomeUnknownException && token != null) {
                 // Maybe acquired: release exactly the tentative token, then the reservation
                 reservations.uncertain(reservation, token);
-                settle(reservation, true);
+                settle(reservation, true, ClusterObserver.Release.Reason.UNKNOWN_OUTCOME_RECOVERY);
               } else {
                 reservations.remove(reservation);
               }
@@ -699,10 +961,43 @@ public final class ClusterExecutor {
             });
   }
 
+  /** The Flow an acquisition locked isn't RUNNING, or isn't the one reserved: finished or failed since it was read. */
+  private static final class NotRunningException extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    NotRunningException(String flowId) {
+      super("Flow " + flowId + " isn't RUNNING");
+    }
+  }
+
+  /** How an acquisition that failed with {@code error} ended. */
+  static ClusterObserver.Acquisition.Outcome acquisitionOutcome(Throwable error) {
+    Throwable cause = Transactions.unwrap(error);
+    if (cause instanceof CommitOutcomeUnknownException) {
+      return ClusterObserver.Acquisition.Outcome.OUTCOME_UNKNOWN;
+    }
+    if (cause instanceof LockConflictException) {
+      return ClusterObserver.Acquisition.Outcome.TAKEN_BY_ANOTHER;
+    }
+    if (cause instanceof LockNotFoundException) {
+      return ClusterObserver.Acquisition.Outcome.LOCK_GONE;
+    }
+    if (cause instanceof NotRunningException || cause instanceof ResourceNotFoundException) {
+      return ClusterObserver.Acquisition.Outcome.NOT_RUNNING;
+    }
+    ClusterObserver.RetryReason reason = retryReason(cause);
+    if (reason == ClusterObserver.RetryReason.DEADLOCK_OR_CERTIFICATION
+        || reason == ClusterObserver.RetryReason.SNAPSHOT_CONFLICT
+        || reason == ClusterObserver.RetryReason.HIDDEN_ROLLBACK) {
+      return ClusterObserver.Acquisition.Outcome.CONFLICT;
+    }
+    return ClusterObserver.Acquisition.Outcome.FAILED;
+  }
+
   private void resume(Reservations.Reservation reservation, OwnershipToken token, StoredFlow stored) {
     if (!reservations.publish(reservation, token)) {
       // Shutting down: no work starts from it
-      settle(reservation, true);
+      settle(reservation, true, ClusterObserver.Release.Reason.SHUTDOWN);
       return;
     }
     ClusterExecutionContext execution = new ClusterExecutionContext(this, reservation);
@@ -714,7 +1009,7 @@ public final class ClusterExecutor {
       if (isAlreadyRunning(e)) {
         // Temporary, not the Flow's fault: an execution of this process still runs it, without its ownership
         // (gone, so its next write fails, and it ends). Not deferred: pick-up skips the Flow until it ends.
-        LOGGER.log(Level.INFO, "Flow " + stored.flowId() + " is still run here by an earlier execution; released");
+        log(Level.INFO, "Flow " + stored.flowId() + " is still run here by an earlier execution; released");
         return;
       }
       // It can't be rebuilt here: not picked up again by this process for a while, nor retried in a loop
@@ -722,11 +1017,11 @@ public final class ClusterExecutor {
       try {
         onUnresumable.accept(stored, e);
       } catch (RuntimeException reportFailed) {
-        LOGGER.log(Level.WARNING, "onUnresumable threw; ignored", reportFailed);
+        log(Level.WARNING, "onUnresumable threw; ignored", reportFailed);
       }
     } catch (RuntimeException e) {
-      LOGGER.log(Level.WARNING, "Resuming Flow " + stored.flowId() + " failed", e);
-      settle(reservation, true);
+      log(Level.WARNING, "Resuming Flow " + stored.flowId() + " failed", e);
+      settle(reservation, true, ClusterObserver.Release.Reason.RESUME_FAILED);
     }
   }
 
@@ -766,8 +1061,10 @@ public final class ClusterExecutor {
                 OwnershipToken orphan =
                     new OwnershipToken(
                         row.getLong("resource_id"), current.lockId(), row.getLong("ownership_generation"));
-                LOGGER.log(Level.INFO, "Sweep: releasing " + reservation.flowId + ", held without an execution");
-                releases.add(release(orphan).onComplete(done -> reservations.remove(reservation)));
+                log(Level.INFO, "Sweep: releasing " + reservation.flowId + ", held without an execution");
+                releases.add(
+                    release(reservation.flowId, orphan, ClusterObserver.Release.Reason.SWEEP)
+                        .onComplete(done -> reservations.remove(reservation)));
               }
               return Future.join(releases);
             })
@@ -775,7 +1072,7 @@ public final class ClusterExecutor {
             done -> {
               sweeping.set(false);
               if (done.failed()) {
-                LOGGER.log(Level.WARNING, "Sweep failed", done.cause());
+                log(Level.WARNING, "Sweep failed", done.cause());
               }
             });
   }
@@ -807,6 +1104,9 @@ public final class ClusterExecutor {
     synchronized (lifecycle) {
       first = !shuttingDown;
       shuttingDown = true;
+      if (first) {
+        shutdownStarted = observer.nanoTime();
+      }
     }
     if (first) {
       // Outside the lock, worker first: failing ready runs the application's callbacks, which may call shutdown()
@@ -853,15 +1153,18 @@ public final class ClusterExecutor {
       drain();
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-      LOGGER.log(Level.WARNING, "Shutdown interrupted while draining; closing the node", e);
+      log(Level.WARNING, "Shutdown interrupted while draining; closing the node", e);
     } catch (RuntimeException e) {
-      LOGGER.log(Level.WARNING, "Draining failed; closing the node", e);
+      log(Level.WARNING, "Draining failed; closing the node", e);
     }
     timer.shutdownNow();
+    giveUpPendingRetries();
     EphemeralNode ephemeral;
     synchronized (lifecycle) {
       ephemeral = ephemeralNode;
     }
+    // Before the close: its callback may run at once, on this thread
+    long closeStarted = observer.nanoTime();
     CompletableFuture<Void> closed;
     try {
       closed = ephemeral == null ? CompletableFuture.completedFuture(null) : ephemeral.close();
@@ -874,6 +1177,10 @@ public final class ClusterExecutor {
           (done, error) -> {
             // Only once the node closed, however long it took: its wrap-up and loss hook run on Ephemra's engine
             ephemraEngine.shutdownScheduler();
+            shutdownPhase(
+                ClusterObserver.ShutdownPhase.Phase.NODE_CLOSED,
+                error == null && observer.nanoTime() - closeStarted <= drainTimeout.multipliedBy(2).toNanos(),
+                error == null ? null : Transactions.unwrap(error));
             if (error == null) {
               terminated.complete(null);
             } else {
@@ -893,19 +1200,21 @@ public final class ClusterExecutor {
   private void drain() throws InterruptedException {
     reservations.close();
     flowScheduler.shutdownNow();
-    if (!flowScheduler.awaitTermination(drainTimeout.toMillis(), TimeUnit.MILLISECONDS)) {
-      LOGGER.log(Level.WARNING, "The Flows' scheduler didn't terminate within " + drainTimeout);
+    boolean terminated = flowScheduler.awaitTermination(drainTimeout.toMillis(), TimeUnit.MILLISECONDS);
+    if (!terminated) {
+      log(Level.WARNING, "The Flows' scheduler didn't terminate within " + drainTimeout);
     }
+    shutdownPhase(ClusterObserver.ShutdownPhase.Phase.SCHEDULER_STOPPED, terminated, null);
     long deadline = System.nanoTime() + drainTimeout.toNanos();
     while (true) {
       for (Reservations.Reservation reservation : reservations.snapshot()) {
         // LIVE ones are executions that won't run again; UNCERTAIN ones are released by their recovery too, and
         // only once. PENDING ones settle on their own, as their acquisitions complete.
         if (reservations.state(reservation) != Reservations.State.PENDING) {
-          settle(reservation, true);
+          settle(reservation, true, ClusterObserver.Release.Reason.SHUTDOWN);
         } else if (reservations.token(reservation) != null) {
           // Committed while closing, published for release
-          settle(reservation, true);
+          settle(reservation, true, ClusterObserver.Release.Reason.SHUTDOWN);
         }
       }
       long left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
@@ -914,9 +1223,24 @@ public final class ClusterExecutor {
       }
     }
     if (reservations.size() > 0) {
-      LOGGER.log(
+      log(
           Level.WARNING,
           reservations.size() + " reservations not settled within " + drainTimeout + ": left to the node's release");
+    }
+    shutdownPhase(ClusterObserver.ShutdownPhase.Phase.DRAINED, reservations.size() == 0, null);
+  }
+
+  private void shutdownPhase(
+      ClusterObserver.ShutdownPhase.Phase phase, boolean completed, @Nullable Throwable failure) {
+    if (observer.enabled()) {
+      ClusterObserver.ShutdownPhase event =
+          new ClusterObserver.ShutdownPhase(
+              phase,
+              completed,
+              reservations.size(),
+              Duration.ofNanos(Math.max(0, System.nanoTime() - shutdownStarted)),
+              failure);
+      observer.call("onShutdownPhase", o -> o.onShutdownPhase(event));
     }
   }
 
@@ -943,9 +1267,13 @@ public final class ClusterExecutor {
     private RetryPolicy retry = RetryPolicy.DEFAULT;
     @Nullable private Pool heartbeatPool;
     private TransactionObserver transactionObserver = TransactionObserver.NONE;
+    private ClusterObserver clusterObserver = ClusterObserver.NONE;
+    private EphemraObserver ephemraObserver = EphemraObserver.NONE;
+    private EphemraStoreObserver ephemraStoreObserver = EphemraStoreObserver.NONE;
+    private FlowStoreObserver flowStoreObserver = FlowStoreObserver.NONE;
     private BiConsumer<StoredFlow, FlowResumeException> onUnresumable =
         (stored, error) ->
-            LOGGER.log(Level.WARNING, "Flow " + stored.flowId() + " can't be resumed here; released", error);
+            log(Level.WARNING, "Flow " + stored.flowId() + " can't be resumed here; released", error);
 
     private Builder(Pool pool, String executorId) {
       this.pool = Objects.requireNonNull(pool, "pool");
@@ -974,6 +1302,43 @@ public final class ClusterExecutor {
      */
     public Builder transactionObserver(TransactionObserver value) {
       transactionObserver = Objects.requireNonNull(value);
+      return this;
+    }
+
+    /**
+     * Told about the executor's pick-up rounds, each acquisition and release once with its final outcome, ownership
+     * lost under a running execution, and the shutdown's phases: see {@link ClusterObserver}. None by default.
+     */
+    public Builder clusterObserver(ClusterObserver value) {
+      clusterObserver = Objects.requireNonNull(value);
+      return this;
+    }
+
+    /**
+     * Told about the executor's Ephemra node: its establishment and losses, each heartbeat, and, if it votes, its
+     * sweep: see {@link EphemraObserver}. None by default.
+     */
+    public Builder ephemraObserver(EphemraObserver value) {
+      ephemraObserver = Objects.requireNonNull(value);
+      return this;
+    }
+
+    /**
+     * Told about each heartbeat, snapshot read and mark write of the executor's Ephemra store, with its connection's
+     * checkout timed apart: see {@link EphemraStoreObserver}. None by default.
+     */
+    public Builder ephemraStoreObserver(EphemraStoreObserver value) {
+      ephemraStoreObserver = Objects.requireNonNull(value);
+      return this;
+    }
+
+    /**
+     * Told about each logical write of the executor's Flow store, once, with its final outcome: see {@link
+     * FlowStoreObserver}. A write refused as its execution no longer owns the Flow is {@code REFUSED_BY_HOOK}. None
+     * by default.
+     */
+    public Builder flowStoreObserver(FlowStoreObserver value) {
+      flowStoreObserver = Objects.requireNonNull(value);
       return this;
     }
 
