@@ -70,6 +70,9 @@ import org.junit.jupiter.api.Timeout;
  *       finish, and the executors join, within it
  *   <li>{@code FLOWER_BENCHMARK_SHUFFLE}: {@code 1} for the competing executors to try each pick-up page's Flows in
  *       random order, {@code 0} for due order; the executor's default otherwise. The report says which
+ *   <li>{@code FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY}: each competing executor's maxConcurrentAcquisitions; no
+ *       limit, the executor's default, if unset. The report says which, and the most any had outstanding at once
+ *       since it started: more than the limit fails the benchmark
  *   <li>{@code FLOWER_BENCHMARK_OBSERVERS}: if {@code 0}, the competing executors run without observers, as every
  *       run did before them: compare the two for the observers' cost. Otherwise each has {@link
  *       BenchmarkObservers}, every module's, counting
@@ -146,6 +149,12 @@ public class ClusterBenchmarkIT {
         shuffleSetting.equals("0") || shuffleSetting.equals("1"),
         "FLOWER_BENCHMARK_SHUFFLE must be 0 or 1, not " + shuffleSetting);
     boolean shuffle = shuffleSetting.equals("1");
+    boolean limited = System.getenv("FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY") != null;
+    int acquisitionLimit =
+        limited
+            ? intEnv("FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY", 0)
+            : ClusterExecutor.Builder.UNLIMITED_ACQUISITIONS;
+    assertTrue(!limited || acquisitionLimit > 0, "FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY must be positive");
     long leadMillis = TimeUnit.SECONDS.toMillis(intEnv("FLOWER_BENCHMARK_LEAD_SECONDS", 120));
 
     List<MySQLConnectOptions> members = new ArrayList<>();
@@ -174,7 +183,7 @@ public class ClusterBenchmarkIT {
 
       // A Flow run without interruption: its version counts its committed checkpoints
       ClusterExecutor first =
-          executor(pool(vertx, members.get(0), poolSize, pools), null, null, "bench-seed-0", 1, 1, shuffle, running);
+          executor(pool(vertx, members.get(0), poolSize, pools), null, null, "bench-seed-0", 1, 1, shuffle, 0, running);
       FlowFuture<BenchFlow> reference = first.start(new BenchFlow(-1, 0));
       assertEquals("abc", reference.getFuture().get(60, TimeUnit.SECONDS).trail);
       long checkpointsPerFlow = Objects.requireNonNull(stored(first, reference.getFlowId().toString())).version();
@@ -186,7 +195,7 @@ public class ClusterBenchmarkIT {
       for (int from = 0; from < flowCount; from += PER_SEEDER) {
         seeders++;
         Pool seedPool = pool(vertx, members.get(seeders % members.size()), poolSize, pools);
-        ClusterExecutor seeder = executor(seedPool, null, null, "bench-seed-" + seeders, 1, 1, shuffle, running);
+        ClusterExecutor seeder = executor(seedPool, null, null, "bench-seed-" + seeders, 1, 1, shuffle, 0, running);
         for (int batch = from; batch < Math.min(flowCount, from + PER_SEEDER); batch += SEED_BATCH) {
           List<String> seeding = new ArrayList<>();
           for (int id = batch; id < Math.min(flowCount, batch + SEED_BATCH); id++) {
@@ -222,6 +231,7 @@ public class ClusterBenchmarkIT {
                 capacity,
                 pageSize,
                 shuffle,
+                acquisitionLimit,
                 running);
         pickers.add(picker);
         joinedAs.add(Objects.requireNonNull(picker.currentNode()).nodeId());
@@ -291,6 +301,8 @@ public class ClusterBenchmarkIT {
       for (ClusterExecutor picker : pickers) {
         health.add(picker.health());
       }
+      // From the executors, not their rounds' events: a round still running hasn't reported yet
+      int peakAcquiring = pickers.stream().mapToInt(ClusterExecutor::peakAcquiring).max().orElse(0);
       assertEquals(0, count(admin, "SELECT COUNT(*) FROM {flocker_resource}"), "Flows' resources left");
       // Each Flow's last checkpoint records its completion, without a Transition
       long transitions = checkpoints - flowCount;
@@ -332,6 +344,17 @@ public class ClusterBenchmarkIT {
           shuffle ? "random" : "due",
           shuffleSetting,
           System.getenv("FLOWER_BENCHMARK_SHUFFLE") == null ? ", the executor's default" : "");
+      line(
+          report,
+          "acquisition concurrency, each executor: %s",
+          limited
+              ? "at most " + acquisitionLimit + " (FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY)"
+              : "unrestricted, the executor's default");
+      line(
+          report,
+          "most acquisitions outstanding at once in one executor: %d%s",
+          peakAcquiring,
+          !limited ? "" : peakAcquiring <= acquisitionLimit ? ", within the limit" : ": OVER THE LIMIT");
       line(report, "seeding: %d ms, by %d seeders", seedingMillis, seeders);
       line(
           report,
@@ -435,6 +458,10 @@ public class ClusterBenchmarkIT {
             BenchmarkObservers.csv(together),
             StandardCharsets.UTF_8);
       }
+      // After the report, which says more
+      assertTrue(
+          !limited || peakAcquiring <= acquisitionLimit,
+          peakAcquiring + " acquisitions outstanding at once: more than FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY");
     } finally {
       for (ClusterExecutor executor : new ArrayList<>(running)) {
         executor.shutdown().get(120, TimeUnit.SECONDS);
@@ -454,6 +481,7 @@ public class ClusterBenchmarkIT {
       int capacity,
       int pageSize,
       boolean shuffle,
+      int acquisitionLimit,
       List<ClusterExecutor> running)
       throws Exception {
     ClusterExecutor.Builder builder =
@@ -467,6 +495,9 @@ public class ClusterBenchmarkIT {
             .pollInterval(Duration.ofMillis(100))
             .sweepInterval(Duration.ofSeconds(1))
             .drainTimeout(Duration.ofSeconds(60));
+    if (acquisitionLimit != ClusterExecutor.Builder.UNLIMITED_ACQUISITIONS) {
+      builder.maxConcurrentAcquisitions(acquisitionLimit);
+    }
     if (heartbeatPool != null) {
       builder.heartbeatPool(heartbeatPool);
     }

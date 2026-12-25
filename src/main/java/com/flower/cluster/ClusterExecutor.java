@@ -158,6 +158,8 @@ public final class ClusterExecutor {
   private final int pickUpPageSize;
   /** Shuffles a page's candidates; null to try them in due order. */
   @Nullable private final Supplier<? extends Random> pageShuffle;
+  /** The most acquisitions outstanding at once; {@link Builder#UNLIMITED_ACQUISITIONS} for no limit. */
+  private final int maxConcurrentAcquisitions;
   private final String pickUpFirstSql;
   private final String pickUpNextSql;
   private final String sweepSql;
@@ -168,6 +170,10 @@ public final class ClusterExecutor {
   private final Reservations reservations = new Reservations();
   /** Acquisitions committed, for tests. */
   private final AtomicLong acquisitions = new AtomicLong();
+  /** Pick-up's acquisitions outstanding: started, and their outcome not known yet. */
+  private final AtomicInteger acquiring = new AtomicInteger();
+  /** The most there ever were, for tests. */
+  private final AtomicInteger peakAcquiring = new AtomicInteger();
   /** Locks created by the insert hook, by node instance; an instance uses its own once established. */
   private final Map<String, Long> insertedLocks = new ConcurrentHashMap<>();
   /** Flows that couldn't be resumed here, not to be picked up again before the time given. */
@@ -252,6 +258,7 @@ public final class ClusterExecutor {
     flowTypeNames = Collections.unmodifiableList(names);
     pickUpPageSize = builder.pickUpPageSize;
     pageShuffle = builder.shufflePickUpPage ? builder.pageRandom : null;
+    maxConcurrentAcquisitions = builder.maxConcurrentAcquisitions;
 
     // Due candidates nobody owns, in a total order (due time, then flow_key), read a page at a time from where
     // the last page ended: candidates skipped in Java (deferred, reserved) never hide the ones after them
@@ -423,6 +430,7 @@ public final class ClusterExecutor {
         current == null || ephemeral == null ? Duration.ZERO : ephemeral.remainingValidity(),
         running,
         reservations.size(),
+        acquiring.get(),
         maxRunning,
         ephemeral == null ? none : ephemeral.abandonedHeartbeatOperations(),
         ephemeral == null ? none : ephemeral.abandonedSweepOperations(),
@@ -433,6 +441,11 @@ public final class ClusterExecutor {
   /** How many acquisitions of Flows this process committed: a picked-up Flow's each. */
   long acquisitions() {
     return acquisitions.get();
+  }
+
+  /** The most acquisitions this process ever had outstanding at once, those still outstanding included. */
+  int peakAcquiring() {
+    return peakAcquiring.get();
   }
 
   // ---------------- Internal: node ----------------
@@ -774,21 +787,25 @@ public final class ClusterExecutor {
    * them.
    */
   void pickUp() {
-    Node current = currentNode();
-    if (current != null) {
-      pickUp(current);
-    }
+    pickUp(this::currentNode);
   }
 
-  /** {@link #pickUp()} as {@code current}. Package visible for tests, which run it without an established node. */
-  void pickUp(Node current) {
+  /**
+   * {@link #pickUp()} as the node {@code nodes} gives, asked again as the round goes on: {@link #currentNode}. Package
+   * visible for tests, which run it without an established node.
+   */
+  void pickUp(Supplier<Node> nodes) {
+    Node current = nodes.get();
+    if (current == null) {
+      return;
+    }
     if (reservations.isClosed() || flowTypeNames.isEmpty()) {
       return;
     }
     int capacity = maxRunning - reservations.size();
     if (capacity <= 0) {
       if (observer.enabled()) {
-        ClusterObserver.PickUpRound full = new ClusterObserver.PickUpRound(Duration.ZERO, 0, 0, 0, true, null);
+        ClusterObserver.PickUpRound full = new ClusterObserver.PickUpRound(Duration.ZERO, 0, 0, 0, 0, true, null);
         observer.call("onPickUpRound", o -> o.onPickUpRound(full));
       }
       return;
@@ -797,20 +814,12 @@ public final class ClusterExecutor {
       return;
     }
     RoundTracking round = observer.enabled() ? new RoundTracking() : null;
-    List<Future<Void>> acquisitions = new ArrayList<>();
     // Its acquisitions always end with it, also after a page's read failed, which is then the round's failure
-    pickUpPage(current, capacity, null, 0, acquisitions, round)
-        .transform(
-            paged ->
-                Future.join(new ArrayList<>(acquisitions))
-                    .transform(
-                        joined ->
-                            paged.failed()
-                                ? Future.<Void>failedFuture(paged.cause())
-                                : joined.failed()
-                                    ? Future.<Void>failedFuture(joined.cause())
-                                    : Future.<Void>succeededFuture()))
-        .onComplete(
+    Future<Void> picked =
+        maxConcurrentAcquisitions == Builder.UNLIMITED_ACQUISITIONS
+            ? pickUpAtOnce(current, capacity, round)
+            : pickUpWithin(maxConcurrentAcquisitions, current, nodes, capacity, round);
+    picked.onComplete(
             done -> {
               pickingUp.set(false);
               pickUpRounds.incrementAndGet();
@@ -824,6 +833,7 @@ public final class ClusterExecutor {
                         round.read,
                         round.reserved,
                         round.acquired.get(),
+                        round.peakAcquiring.get(),
                         round.capacityFull,
                         done.failed() ? Transactions.unwrap(done.cause()) : null);
                 observer.call("onPickUpRound", o -> o.onPickUpRound(event));
@@ -841,6 +851,7 @@ public final class ClusterExecutor {
     int reserved;
     boolean capacityFull;
     final AtomicInteger acquired = new AtomicInteger();
+    final AtomicInteger peakAcquiring = new AtomicInteger();
   }
 
   /** How many pick-up rounds have completed, each having read candidates and tried to acquire them. */
@@ -848,36 +859,114 @@ public final class ClusterExecutor {
     return pickUpRounds.get();
   }
 
+  /** A round without a limit: every acquisition is started as its page is read, without waiting for any. */
+  private Future<Void> pickUpAtOnce(Node current, int capacity, @Nullable RoundTracking round) {
+    List<Future<?>> acquisitions = new ArrayList<>();
+    return pickUpPage(current, capacity, null, acquisitions, round)
+        .transform(
+            paged ->
+                Future.join(new ArrayList<>(acquisitions))
+                    .transform(
+                        joined ->
+                            paged.failed()
+                                ? Future.<Void>failedFuture(paged.cause())
+                                : joined.failed()
+                                    ? Future.<Void>failedFuture(joined.cause())
+                                    : Future.<Void>succeededFuture()));
+  }
+
   /**
-   * Reads the page of candidates after ({@code afterDue}, {@code afterKey}), or the first if {@code afterDue} is
-   * null, reserves and starts acquiring up to {@code capacity} of them, and goes on to the next page while there's
-   * capacity left and the page was full.
+   * A round with at most {@code limit} acquisitions outstanding, across its pages: see {@link AcquisitionWindow}. It
+   * may take long, so it tries no more once {@code current} was lost, or replaced: the next round is the new node's.
+   */
+  private Future<Void> pickUpWithin(
+      int limit, Node current, Supplier<Node> nodes, int capacity, @Nullable RoundTracking round) {
+    // Its pages are read one after another, each after the last
+    AtomicReference<Page> last = new AtomicReference<>();
+    return new AcquisitionWindow<Row>(
+            limit,
+            capacity,
+            () -> reservations.isClosed() || !current.equals(nodes.get()),
+            () -> reservations.size() >= maxRunning,
+            () -> {
+              Page previous = last.get();
+              if (previous != null && !previous.mayHaveNext()) {
+                return null;
+              }
+              return readPage(previous)
+                  .map(
+                      page -> {
+                        last.set(page);
+                        if (round != null) {
+                          round.read += page.size;
+                        }
+                        return page.candidates.iterator();
+                      });
+            },
+            row -> {
+              Reservations.Reservation reservation = reserve(row, Instant.now());
+              if (reservation == null) {
+                return null;
+              }
+              if (round != null) {
+                round.reserved++;
+              }
+              return acquire(current, reservation, row.getLong("flow_key"), round);
+            })
+        .run()
+        .map(
+            capacityFull -> {
+              if (round != null) {
+                round.capacityFull = capacityFull;
+              }
+              return null;
+            });
+  }
+
+  /** A page of candidates, in the order to try them in, and where it ended, as read. */
+  private static final class Page {
+    final Iterable<Row> candidates;
+    final int size;
+    /** Whether it had all the rows it could: there may be more after it. */
+    final boolean full;
+    /** The due time and key of the last row as read; null if there was none. */
+    @Nullable final LocalDateTime lastDue;
+    final long lastKey;
+
+    Page(Iterable<Row> candidates, int size, boolean full, @Nullable Row last) {
+      this.candidates = candidates;
+      this.size = size;
+      this.full = full;
+      lastDue = last == null ? null : last.getLocalDateTime("due");
+      lastKey = last == null ? 0 : last.getLong("flow_key");
+    }
+
+    boolean mayHaveNext() {
+      return full && lastDue != null;
+    }
+  }
+
+  /**
+   * Reads the page of candidates after {@code previous}, or the first if it's null.
    *
    * <p>A page's candidates are tried in random order, or in due order: see {@link Builder#shufflePickUpPage}. Either
-   * way the next page starts after the last row as read.
+   * way the next page starts after the last row as read: a cursor from any other row would skip candidates, or read
+   * them again.
    */
-  private Future<Void> pickUpPage(
-      Node current,
-      int capacity,
-      @Nullable LocalDateTime afterDue,
-      long afterKey,
-      List<Future<Void>> acquisitions,
-      @Nullable RoundTracking round) {
+  private Future<Page> readPage(@Nullable Page previous) {
+    LocalDateTime afterDue = previous == null ? null : previous.lastDue;
     Tuple args = Tuple.tuple();
     for (String name : flowTypeNames) {
       args.addString(name);
     }
-    if (afterDue != null) {
-      args.addLocalDateTime(afterDue).addLocalDateTime(afterDue).addLong(afterKey);
+    if (previous != null && afterDue != null) {
+      args.addLocalDateTime(afterDue).addLocalDateTime(afterDue).addLong(previous.lastKey);
     }
     args.addInteger(pickUpPageSize);
     return pool.preparedQuery(afterDue == null ? pickUpFirstSql : pickUpNextSql)
         .execute(args)
-        .compose(
+        .map(
             rows -> {
-              int left = capacity;
-              LocalDateTime lastDue = null;
-              long lastKey = 0;
               Row last = null;
               List<Row> shuffled = pageShuffle == null ? null : new ArrayList<>(rows.size());
               for (Row row : rows) {
@@ -886,19 +975,31 @@ public final class ClusterExecutor {
                   shuffled.add(row);
                 }
               }
-              if (last != null) {
-                // The last as read, whatever the order they're tried in: a cursor from any other row would skip
-                // candidates, or read them again
-                lastDue = last.getLocalDateTime("due");
-                lastKey = last.getLong("flow_key");
-              }
               if (shuffled != null && pageShuffle != null) {
                 Collections.shuffle(shuffled, pageShuffle.get());
               }
+              return new Page(shuffled != null ? shuffled : rows, rows.size(), rows.size() == pickUpPageSize, last);
+            });
+  }
+
+  /**
+   * Reads the page after {@code previous}, reserves and starts acquiring up to {@code capacity} of its candidates,
+   * and goes on to the next page while there's capacity left and the page was full.
+   */
+  private Future<Void> pickUpPage(
+      Node current,
+      int capacity,
+      @Nullable Page previous,
+      List<Future<?>> acquisitions,
+      @Nullable RoundTracking round) {
+    return readPage(previous)
+        .compose(
+            page -> {
+              int left = capacity;
               Instant now = Instant.now();
-              for (Row row : shuffled != null ? shuffled : rows) {
-                if (left > 0 && eligible(row.getString("flow_id"), now)) {
-                  Reservations.Reservation reservation = reservations.tryReserve(row.getString("flow_id"));
+              for (Row row : page.candidates) {
+                if (left > 0) {
+                  Reservations.Reservation reservation = reserve(row, now);
                   if (reservation != null) {
                     acquisitions.add(acquire(current, reservation, row.getLong("flow_key"), round));
                     left--;
@@ -906,15 +1007,21 @@ public final class ClusterExecutor {
                 }
               }
               if (round != null) {
-                round.read += rows.size();
+                round.read += page.size;
                 round.reserved += capacity - left;
                 round.capacityFull = left == 0;
               }
-              boolean more = rows.size() == pickUpPageSize && left > 0 && lastDue != null;
-              return more
-                  ? pickUpPage(current, left, lastDue, lastKey, acquisitions, round)
+              return left > 0 && page.mayHaveNext()
+                  ? pickUpPage(current, left, page, acquisitions, round)
                   : Future.<Void>succeededFuture();
             });
+  }
+
+  /** Reserves a candidate; null if it's to be skipped: not {@link #eligible}, reserved, or shutting down. */
+  @Nullable
+  private Reservations.Reservation reserve(Row candidate, Instant now) {
+    String flowId = candidate.getString("flow_id");
+    return eligible(flowId, now) ? reservations.tryReserve(flowId) : null;
   }
 
   /** Whether pick-up may try {@code flowId} now: not deferred after a failed resume, nor run by an execution here. */
@@ -933,12 +1040,17 @@ public final class ClusterExecutor {
    * Acquires a reserved Flow, and resumes it. One transaction: F-Locker's lock of the Flow's resource with this
    * node's lock, and the Flow's row, read {@code FOR UPDATE}, still RUNNING. No fence of the Ephemra node: the lock
    * stands for it (see "Acquiring" in the README). Never fails: a Flow that can't be acquired is left to others, or
-   * the next round.
+   * the next round. Completes with its outcome once an acquired Flow is on its way, not once it has run.
    */
-  private Future<Void> acquire(
+  private Future<ClusterObserver.Acquisition.Outcome> acquire(
       Node current, Reservations.Reservation reservation, long flowKey, @Nullable RoundTracking round) {
     long started = observer.nanoTime();
     AtomicReference<OwnershipToken> tentative = new AtomicReference<>();
+    int outstanding = acquiring.incrementAndGet();
+    peakAcquiring.accumulateAndGet(outstanding, Math::max);
+    if (round != null) {
+      round.peakAcquiring.accumulateAndGet(outstanding, Math::max);
+    }
     return GuardedTransactions.run(
             pool,
             OP_ACQUIRE,
@@ -965,8 +1077,11 @@ public final class ClusterExecutor {
                                 : Future.failedFuture(new NotRunningException(reservation.flowId))))
         .transform(
             acquired -> {
+              acquiring.decrementAndGet();
               OwnershipToken token = tentative.get();
               boolean committed = acquired.succeeded() && token != null;
+              ClusterObserver.Acquisition.Outcome outcome =
+                  committed ? ClusterObserver.Acquisition.Outcome.ACQUIRED : acquisitionOutcome(acquired.cause());
               if (round != null && committed) {
                 round.acquired.incrementAndGet();
               }
@@ -974,7 +1089,7 @@ public final class ClusterExecutor {
                 ClusterObserver.Acquisition event =
                     new ClusterObserver.Acquisition(
                         reservation.flowId,
-                        committed ? ClusterObserver.Acquisition.Outcome.ACQUIRED : acquisitionOutcome(acquired.cause()),
+                        outcome,
                         Duration.ofNanos(Math.max(0, System.nanoTime() - started)),
                         committed ? null : Transactions.unwrap(acquired.cause()));
                 observer.call("onAcquisition", o -> o.onAcquisition(event));
@@ -989,7 +1104,7 @@ public final class ClusterExecutor {
               } else {
                 reservations.remove(reservation);
               }
-              return Future.succeededFuture();
+              return Future.succeededFuture(outcome);
             });
   }
 
@@ -1306,11 +1421,14 @@ public final class ClusterExecutor {
     private Duration unresumableBackoff = Duration.ofMinutes(5);
     /** {@link #shufflePickUpPage}'s default. */
     static final boolean SHUFFLE_PICK_UP_PAGE = true;
+    /** {@link #maxConcurrentAcquisitions}'s default: no limit. */
+    static final int UNLIMITED_ACQUISITIONS = 0;
 
     private int maxRunning = 1_000;
     private int releaseAttempts = 10;
     private int pickUpPageSize = 100;
     private boolean shufflePickUpPage = SHUFFLE_PICK_UP_PAGE;
+    private int maxConcurrentAcquisitions = UNLIMITED_ACQUISITIONS;
     /** Asked for each page: a {@link ThreadLocalRandom} belongs to the thread using it. */
     private Supplier<? extends Random> pageRandom = ThreadLocalRandom::current;
     private Set<Checkpoint> checkpoints = FlowerPersistence.DEFAULT_CHECKPOINTS;
@@ -1474,6 +1592,22 @@ public final class ClusterExecutor {
      */
     public Builder shufflePickUpPage(boolean value) {
       shufflePickUpPage = value;
+      return this;
+    }
+
+    /**
+     * The most acquisitions pick-up has outstanding at once, over all the pages it reads: with 1, each is tried once
+     * the one before has ended. No limit by default: every candidate read, up to the capacity left, is tried at once.
+     * Limits only acquiring, not running: a Flow acquired starts at once, next to the others.
+     *
+     * <p>With a limit, a candidate waits for its turn, and another executor may take it meanwhile: a low limit with a
+     * large {@link #pickUpPageSize} tries stale candidates. The next page is read only once the last is used up. An
+     * acquisition that didn't get its Flow gives its capacity back within the round, which goes on until the
+     * executor holds {@code maxRunning} Flows, or there are no more candidates. Without a limit each one tried uses
+     * capacity until the next round, as its outcome isn't awaited.
+     */
+    public Builder maxConcurrentAcquisitions(int value) {
+      maxConcurrentAcquisitions = requirePositive(value, "maxConcurrentAcquisitions");
       return this;
     }
 

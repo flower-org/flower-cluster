@@ -351,6 +351,16 @@ order, or `0` for due order. Unset, they use the executor's default, random. Eac
 used, so the two can be compared with one build. Earlier reports don't say: due order up to `30a5e39`,
 random from `99fae61`.
 
+Set `FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY` to limit how many acquisitions each competing executor has
+outstanding at once (`maxConcurrentAcquisitions`), e.g. `1` for one at a time. Unset, there's no limit, the
+executor's default and what every earlier run had. Each report says which, and the most any executor had
+outstanding at once since it started; the benchmark fails if that's over the limit.
+
+A limit changes one more thing: an acquisition that didn't get its Flow gives its capacity back within the round.
+Without a limit, a round stops once it has tried as many Flows as it had capacity for. To tell the two effects
+apart, also run with the limit equal to `FLOWER_BENCHMARK_CAPACITY`: it restricts nothing further, so it differs
+from an unset one mostly in that.
+
 Run from the Poplavok root against a scratch database. The test drops and recreates tables with the
 `cluster_bench_` prefix. Configure `FLOWER_MYSQL_DATABASE`, `FLOWER_MYSQL_USER` and
 `FLOWER_MYSQL_PASSWORD` if they differ from the test defaults. Set `FLOWER_MYSQL_PORT` for the first

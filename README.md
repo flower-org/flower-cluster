@@ -8,6 +8,7 @@ including Galera. It joins three modules:
 - [F-Locker](../F-Locker) records which process owns each Flow, and fences that process's writes.
 
 The design is in [flower-persistence-mysql/docs/design.md](../flower-persistence-mysql/docs/design.md).
+See the [SQL operation inventory](docs/transactions.md) for transaction boundaries, concurrency and benchmark accounting.
 
 ```java
 Pool pool = MySQLBuilder.pool().connectingTo(options).using(vertx).build();
@@ -53,7 +54,9 @@ executor.shutdown().join();                       // then close the pool
   page's in random order, so processes polling together don't all try the same Flows in turn. A Flow due later may
   then go before others of its page. `shufflePickUpPage(false)` tries them in due order instead. When 2,000 Flows
   were due at once, that meant fewer lost attempts and lock waits, and no clear difference in throughput (see
-  [the comparison](docs/benchmark-comparison.md)): measure your own workload.
+  [the comparison](docs/benchmark-comparison.md)): measure your own workload. By default it tries every candidate of
+  a page at once, up to its capacity. `maxConcurrentAcquisitions(n)` limits how many acquisitions it has outstanding,
+  over all pages; Flows acquired still run concurrently. Its effect on throughput isn't measured yet.
 - **Release.** A Flow is released when its execution ends without finishing it, and on shutdown. A periodic sweep
   releases anything the process's lock still holds without an execution.
 - **Shutdown** stops new work, stops the Flows' scheduler, drains and releases, then closes the Ephemra node. Close

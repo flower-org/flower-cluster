@@ -46,6 +46,8 @@ public interface ClusterObserver {
    *   <li>{@code candidatesRead}: the candidates its pages read: due, RUNNING, of this executor's FlowTypes, unowned
    *   <li>{@code reserved}: the candidates it reserved, and tried to acquire
    *   <li>{@code acquired}: those it acquired
+   *   <li>{@code peakAcquiring}: the most acquisitions it had outstanding at once: never more than the executor's
+   *       {@code maxConcurrentAcquisitions}, if it has one
    *   <li>{@code capacityFull}: it stopped, or never started, because the executor holds {@code maxRunning} Flows
    *   <li>{@code failure}: why reading candidates failed; null if it didn't
    * </ul>
@@ -55,6 +57,7 @@ public interface ClusterObserver {
       int candidatesRead,
       int reserved,
       int acquired,
+      int peakAcquiring,
       boolean capacityFull,
       @Nullable Throwable failure) {}
 

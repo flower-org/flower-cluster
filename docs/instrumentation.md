@@ -374,6 +374,7 @@ public interface ClusterObserver {
       int candidatesRead,
       int reserved,
       int acquired,
+      int peakAcquiring,              // the most outstanding at once: at most maxConcurrentAcquisitions, if set
       boolean capacityFull,           // stopped, or never started, at maxRunning: then nothing was read
       @Nullable Throwable failure) {} // reading candidates failed
 
@@ -449,6 +450,7 @@ public record ClusterHealth(
     Duration remainingValidity,       // zero without one
     int running,                      // executions here
     int reserved,                     // Flows held, acquiring or releasing: pick-up stops at maxRunning
+    int acquiring,                    // of those, pick-up's acquisitions outstanding
     int maxRunning,
     AbandonedOperations abandonedHeartbeats,
     AbandonedOperations abandonedSweeps,

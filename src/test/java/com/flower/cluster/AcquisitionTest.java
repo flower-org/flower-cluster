@@ -102,7 +102,7 @@ public class AcquisitionTest {
   }
 
   private ClusterObserver.Acquisition acquire() {
-    executor.pickUp(new ClusterExecutor.Node("node", 7));
+    executor.pickUp(() -> new ClusterExecutor.Node("node", 7));
     assertEquals(1, executor.pickUpRounds());
     List<ClusterObserver.Acquisition> acquisitions = observer.of(ClusterObserver.Acquisition.class);
     assertEquals(1, acquisitions.size());
