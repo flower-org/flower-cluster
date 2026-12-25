@@ -31,3 +31,77 @@ These results favour the unfenced build, but don't settle it yet:
 - **MariaDB has no clean comparison.** The fenced run overlapped other test activity, and there's no unfenced run.
 - **Only capacity 50 is compared.** Capacities 10 and 200, and a run with Ephemra's default timings
   (`FLOWER_BENCHMARK_EPHEMRA_DEFAULTS`), are still to do; `benchmark-baseline.csv` holds only fenced runs.
+
+# Randomized order and conditional acquisition, 25 December 2026
+
+Three versions of flower-cluster, each adding to the one before: the original (`30a5e39`), which tried a page's
+candidates in due order; `shuffle` (`99fae61`), which tries them in random order; and `shuffle+conditional`
+(`1807ab8`), which also locks a Flow with one conditional `UPDATE`. MariaDB 11.4.5 on the shared host, four
+executors, capacity 200, pages of 20, two of each executor's connections kept for heartbeats, Ephemra's default
+timings, observers on. No step was repeated and no executor lost its node in any trial below.
+
+Per-trial figures are in [benchmark-acquisition.csv](benchmark-acquisition.csv), in the order the trials ran. An
+attempt that didn't get its Flow counts as not acquired, whatever its reported reason: the conditional version
+reports a Flow already finished as `TAKEN_BY_ANOTHER`, where the others report `NOT_RUNNING`.
+
+## 2,000 Flows, original against shuffle
+
+| Trial | Version | Connections | Flows/s | p95 s | p99 s | Attempts per win | Mean acquisition body ms | Lock waits | Lock wait s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A201 | original | 20 | 27.9 | 66.8 | 70.8 | 3.55 | 317 | 2774 | 351.0 |
+| B201 | shuffle | 20 | 33.0 | 57.3 | 59.8 | 3.72 | 266 | 3517 | 371.7 |
+| B202 | shuffle | 20 | 22.4 | 86.1 | 88.4 | 3.70 | 396 | 3463 | 565.5 |
+| A202 | original | 20 | 25.9 | 73.8 | 76.3 | 3.60 | 344 | 3213 | 452.4 |
+| A203 | original | 20 | 19.2 | 100.7 | 103.1 | 3.62 | 452 | 3154 | 591.9 |
+| B203 | shuffle | 20 | 22.4 | 84.3 | 88.1 | 3.74 | 392 | 3741 | 608.5 |
+
+The host slowed down during these trials, and another MariaDB server started during B203. Shuffle finished sooner in
+two of the three pairs. The spread within each version is larger than the difference between them. Shuffle had more
+attempts and more lock waits in every trial than the original had in any.
+
+## 150 Flows, all three versions
+
+| Trial | Version | Connections | Flows/s | p95 s | p99 s | Attempts per win | Mean acquisition body ms | Lock waits | Lock wait s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A203 | original | 20 | 14.4 | 9.1 | 9.2 | 4.00 | 595 | 385 | 102.1 |
+| B203 | shuffle | 20 | 17.7 | 7.4 | 7.8 | 3.92 | 457 | 326 | 65.7 |
+| D203 | shuffle+conditional | 20 | 18.9 | 6.8 | 7.1 | 3.78 | 322 | 198 | 14.1 |
+| B201 | shuffle | 20 | 24.5 | 5.6 | 5.8 | 4.00 | 341 | 370 | 54.7 |
+| D201 | shuffle+conditional | 20 | 35.7 | 3.7 | 3.8 | 3.75 | 165 | 173 | 6.8 |
+| D1821 | shuffle+conditional | 182 | 20.1 | 5.5 | 5.9 | 3.05 | 1034 | 121 | 41.0 |
+| B1821 | shuffle | 182 | 19.7 | 6.7 | 7.6 | 3.68 | 1674 | 360 | 316.1 |
+| A1821 | original | 182 | 21.8 | 6.2 | 6.4 | 3.24 | 1440 | 272 | 161.1 |
+| A1822 | original | 182 | 20.1 | 6.7 | 7.1 | 2.73 | 1890 | 215 | 120.1 |
+| B1822 | shuffle | 182 | 8.8 | 11.7 | 12.2 | 3.49 | 2532 | 308 | 345.9 |
+| D1822 | shuffle+conditional | 182 | 21.5 | 6.4 | 6.6 | 3.73 | 1094 | 184 | 66.7 |
+| B1823 | shuffle | 182 | 21.6 | 5.8 | 6.4 | 3.15 | 1523 | 251 | 196.2 |
+| D1823 | shuffle+conditional | 182 | 20.2 | 6.9 | 7.0 | 3.35 | 1096 | 160 | 64.4 |
+| A1823 | original | 182 | 17.6 | 7.3 | 8.0 | 3.37 | 2270 | 303 | 331.9 |
+
+The first three trials (A203, B203 and D203) ran before the others, under a higher host load. Two trials with the
+original, just before them, failed and have no results: one lost its database connection, the other timed out on a
+benchmark assertion. B1822's 8.8 Flows/s came as the host's load rose. It's kept.
+
+## What they show
+
+- **The conditional UPDATE does what it was meant to.** Against shuffle alone, the total lock wait fell by 88% and
+  79% in the two pairs at 20 connections, and by 80% between the medians at 182. The mean acquisition body fell by
+  52%, 30% and 35%.
+- **Its effect on throughput isn't settled.** At 20 connections it was faster in both pairs, by 46% and by 7%. At 182
+  the medians, 19.7 and 20.2 Flows/s, are the same within the spread.
+- **Shuffling shows no consistent benefit.** With 2,000 Flows, attempts rose slightly, lock waits rose, and
+  throughput changed either way. With 150 it did better than the original in the one pair at 20 connections, and at
+  182 the medians have more lock waits and the same throughput. That doesn't support the thundering herd
+  hypothesis. A likely reason, not tested: each executor starts a whole page's acquisitions without waiting, so
+  they overlap whatever their order.
+- **More connections didn't help.** With `shuffle+conditional`, 182 connections gave 20.1 to 21.5 Flows/s, 20 gave
+  18.9 and 35.7. Saves waited less for a connection, but the mean body of their transactions was 650 to 831 ms,
+  against 256 and 464.
+
+## Limits
+
+- 150 Flows drain in 4 to 17 seconds, less than one executor's capacity each: a burst, not a sustained rate.
+  Don't compare their Flows/s with the 2,000-Flow trials'.
+- 20 connections has two pairs, 182 has three trials a version, on a host doing other work.
+- The conditional UPDATE was never measured without the shuffle.
+- MySQL and Galera passed the integration tests, but weren't benchmarked.

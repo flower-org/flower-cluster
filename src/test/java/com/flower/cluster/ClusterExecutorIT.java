@@ -1918,10 +1918,11 @@ public class ClusterExecutorIT {
 
                 if (!acquisitionWins) {
                   cleanupHold.release();
-                  awaitTrue(() -> lockRows(pool, node) == 0, "the cleanup committed, and replicated to member 1");
                   if (lossHook != null) {
+                    // First: if its COMMIT failed, that's why the lock below would never go
                     lossHook.get(30, TimeUnit.SECONDS);
                   }
+                  awaitTrue(() -> lockRows(pool, node) == 0, "the cleanup committed, and replicated to member 1");
                   held.release();
                   if (created != null) {
                     FlowFuture<ClusterItThreeStepFlow> refused = created;
