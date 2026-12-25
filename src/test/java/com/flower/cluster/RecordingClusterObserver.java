@@ -64,6 +64,11 @@ final class RecordingClusterObserver implements ClusterObserver {
   }
 
   @Override
+  public void onCandidatesRead(CandidatesRead event) {
+    events.add(event);
+  }
+
+  @Override
   public void onAcquisition(Acquisition event) {
     events.add(event);
   }

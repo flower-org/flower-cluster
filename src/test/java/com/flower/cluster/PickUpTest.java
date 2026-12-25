@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import javax.annotation.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -449,6 +450,194 @@ public class PickUpTest {
       }
     }
 
+    @Test
+    void aPageIsReadAgainOnceEnoughOfItWasTried() {
+      database.candidates(10, i -> DUE.plusSeconds(i));
+      ClusterExecutor executor = refreshing(3, 1, 100, 10);
+      executor.pickUp(() -> NODE);
+      for (int ended = 0; ended < 10; ended++) {
+        // Read again only when the next is to be tried, and from where it started
+        assertEquals(Collections.nCopies(1 + ended / 3, "first"), database.pages);
+        assertEquals(1, database.checkouts.size());
+        database.failAcquisition(0);
+      }
+      // Each tried once, though every page had them all. Used up, it's followed by the next
+      assertEquals(List.of("first", "first", "first", "first", "after 10"), database.pages);
+      assertEnded(executor, 40, 10, false);
+      // Each query reported, with what it returned: the last page is empty
+      List<ClusterObserver.CandidatesRead> queries = observer.of(ClusterObserver.CandidatesRead.class);
+      assertEquals(
+          List.of(10, 10, 10, 10, 0),
+          queries.stream().map(ClusterObserver.CandidatesRead::candidates).collect(Collectors.toList()));
+      assertTrue(queries.stream().allMatch(q -> q.failure() == null && !q.latency().isNegative()));
+      assertEquals(new HashSet<>(flowIds(1, 10)), new HashSet<>(tried()));
+      if (!shuffle) {
+        assertEquals(flowIds(1, 10), tried());
+      }
+    }
+
+    @Test
+    void aPageReadAgainLeavesOutTheFlowsTakenAndHasThoseNew() {
+      database.candidates(6, i -> DUE.plusSeconds(i));
+      ClusterExecutor executor = refreshing(2, 1, 100, 6);
+      executor.pickUp(() -> NODE);
+      database.failAcquisition(0);
+      // Taken by others while the second is outstanding, but for one; and one more is due
+      Set<Long> left = new HashSet<>(Set.of(6L, 7L));
+      database.candidates(7, i -> DUE.plusSeconds(i));
+      database.candidates = database.candidates.stream().filter(c -> left.contains(c.key)).collect(Collectors.toList());
+      database.failAcquisition(0);
+      List<String> before = tried();
+      database.failAcquisitions();
+      Set<String> after = new HashSet<>(tried().subList(2, tried().size()));
+      Set<String> expected = new HashSet<>(Set.of("flow-6", "flow-7"));
+      expected.removeAll(before);
+      assertEquals(expected, after);
+      assertEquals(tried().size(), new HashSet<>(tried()).size(), "tried twice: " + tried());
+    }
+
+    @Test
+    void pagesReadAgainStillMoveOn() {
+      database.candidates(8, i -> DUE.plusSeconds(i / 3));
+      ClusterExecutor executor = refreshing(2, 1, 100, 4);
+      executor.pickUp(() -> NODE);
+      database.failAcquisitions();
+      assertEquals(List.of("first", "first", "after 4", "after 4", "after 8"), database.pages);
+      assertEnded(executor, 16, 8, false);
+      assertEquals(new HashSet<>(flowIds(1, 4)), new HashSet<>(tried().subList(0, 4)));
+      assertEquals(new HashSet<>(flowIds(5, 8)), new HashSet<>(tried().subList(4, 8)));
+    }
+
+    @Test
+    void skippedCandidatesDontCountTowardsReadingAgainNorHideLaterOnes() {
+      database.candidates(6, i -> DUE.plusSeconds(i));
+      ClusterExecutor executor = refreshing(1, 1, 100, 3);
+      for (String flowId : flowIds(1, 3)) {
+        executor.executionReserved(flowId);
+      }
+      executor.pickUp(() -> NODE);
+      assertEquals(List.of("first", "after 3"), database.pages);
+      database.failAcquisitions();
+      assertEquals(new HashSet<>(flowIds(4, 6)), new HashSet<>(tried()));
+      assertEquals(List.of("first", "after 3", "after 3", "after 3", "after 6"), database.pages);
+    }
+
+    @Test
+    void aPageReadAgainWithNothingLeftToTryIsFollowedByTheNext() {
+      database.candidates(6, i -> DUE.plusSeconds(i));
+      ClusterExecutor executor = refreshing(1, 1, 100, 3);
+      executor.pickUp(() -> NODE);
+      // The page's other two started here meanwhile: read again, it has only them and the one tried
+      flowIds(1, 3).stream().filter(id -> !executor.reservations().isReserved(id)).forEach(executor::executionReserved);
+      database.failAcquisition(0);
+      assertEquals(List.of("first", "first", "after 3"), database.pages);
+      assertEquals(1, database.checkouts.size());
+      database.failAcquisitions();
+      assertEquals(1, executor.pickUpRounds());
+      assertEquals(4, tried().size());
+      assertEquals(new HashSet<>(flowIds(4, 6)), new HashSet<>(tried().subList(1, 4)));
+    }
+
+    @Test
+    void aShutdownWhileRefreshingReadsAndStartsNoMore() throws Exception {
+      database.candidates(10, i -> DUE.plusSeconds(i));
+      ClusterExecutor executor = refreshing(2, 2, 100, 10);
+      executor.pickUp(() -> NODE);
+      assertEquals(2, database.checkouts.size());
+      CompletableFuture<Void> shutdown = executor.shutdown();
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      while (!executor.reservations().isClosed()) {
+        assertTrue(System.nanoTime() < deadline, "the shutdown didn't close the reservations");
+        Thread.sleep(1);
+      }
+      // Both of the page's two tried, so the next would read it again
+      database.failAcquisition(0);
+      assertEquals(1, database.checkouts.size());
+      assertFalse(shutdown.isDone());
+      database.failAcquisition(0);
+      assertEquals(List.of("first"), database.pages);
+      assertEnded(executor, 10, 2, false);
+      shutdown.get(30, TimeUnit.SECONDS);
+      assertEquals(0, executor.reservedFlows());
+    }
+
+    @Test
+    void aFailedRefreshIsTheRoundsFailure() {
+      database.candidates(4, i -> DUE.plusSeconds(i));
+      ClusterExecutor executor = refreshing(1, 1, 100, 4);
+      executor.pickUp(() -> NODE);
+      database.readFailure = new IllegalStateException("no database");
+      database.failAcquisition(0);
+      assertEquals(1, executor.pickUpRounds());
+      assertEquals(database.readFailure, observer.of(ClusterObserver.PickUpRound.class).get(0).failure());
+      List<ClusterObserver.CandidatesRead> queries = observer.of(ClusterObserver.CandidatesRead.class);
+      assertEquals(2, queries.size());
+      assertEquals(database.readFailure, queries.get(1).failure());
+      assertEquals(0, queries.get(1).candidates());
+      // The next round starts afresh
+      database.readFailure = null;
+      executor.pickUp(() -> NODE);
+      assertEquals(1, database.checkouts.size());
+    }
+
+    @Test
+    void readingAgainKeepsTheLimitAndSkipsThoseOutstanding() {
+      database.candidates(9, i -> DUE.plusSeconds(i));
+      ClusterExecutor executor = refreshing(2, 3, 100, 9);
+      executor.pickUp(() -> NODE);
+      // The third is from the page read again, the first two still outstanding and still in it
+      assertEquals(List.of("first", "first"), database.pages);
+      for (int ended = 0; ended < 9; ended++) {
+        assertEquals(Math.min(3, 9 - ended), database.checkouts.size());
+        assertEquals(database.checkouts.size(), executor.reservedFlows());
+        database.failAcquisition(database.checkouts.size() - 1);
+      }
+      assertEquals(3, peakAcquiring());
+      assertEquals(9, tried().size());
+      assertEquals(new HashSet<>(flowIds(1, 9)), new HashSet<>(tried()));
+    }
+
+    @Test
+    void nothingIsReadAgainWithoutCapacityOrANode() {
+      database.candidates(6, i -> DUE.plusSeconds(i));
+      ClusterExecutor full = refreshing(1, 1, 1, 6);
+      full.pickUp(() -> NODE);
+      Reservations.Reservation started = full.reservations().tryReserve("started");
+      assertNotNull(started);
+      database.failAcquisition(0);
+      assertEquals(List.of("first"), database.pages);
+      assertEquals(1, full.pickUpRounds());
+      full.reservations().remove(started);
+
+      database.pages.clear();
+      ClusterExecutor lost = refreshing(1, 1, 100, 6);
+      AtomicReference<ClusterExecutor.Node> node = new AtomicReference<>(NODE);
+      lost.pickUp(node::get);
+      node.set(null);
+      database.failAcquisition(0);
+      assertEquals(List.of("first"), database.pages);
+      assertEquals(1, lost.pickUpRounds());
+    }
+
+    @Test
+    void readingAgainAfterAWholePageChangesNothing() {
+      database.candidates(10, i -> DUE.plusSeconds(i));
+      ClusterExecutor executor = refreshing(4, 1, 100, 4);
+      executor.pickUp(() -> NODE);
+      database.failAcquisitions();
+      assertEquals(List.of("first", "after 4", "after 8"), database.pages);
+      assertEnded(executor, 10, 10, false);
+      assertTried(flowIds(1, 10), inOrder(flowIds(1, 4), flowIds(5, 8), flowIds(9, 10)));
+    }
+
+    @Test
+    void readingAgainNeedsALimit() {
+      assertThrows(IllegalStateException.class, () -> builder(1, 1).refreshCandidatesAfter(1).build());
+      for (int after : new int[] {0, -1}) {
+        assertThrows(IllegalArgumentException.class, () -> builder(1, 1).refreshCandidatesAfter(after));
+      }
+    }
+
     private ClusterExecutor executor(int maxRunning, int pageSize) {
       Random random = new Random(SEED);
       return start(builder(maxRunning, pageSize).shufflePickUpPage(shuffle).pageRandom(() -> random));
@@ -462,6 +651,17 @@ public class PickUpTest {
               .shufflePickUpPage(shuffle)
               .pageRandom(() -> random)
               .maxConcurrentAcquisitions(limit));
+    }
+
+    /** {@link #limited} with {@code refreshCandidatesAfter(after)}. */
+    private ClusterExecutor refreshing(int after, int limit, int maxRunning, int pageSize) {
+      Random random = new Random(SEED);
+      return start(
+          builder(maxRunning, pageSize)
+              .shufflePickUpPage(shuffle)
+              .pageRandom(() -> random)
+              .maxConcurrentAcquisitions(limit)
+              .refreshCandidatesAfter(after));
     }
 
     /** The only round's. */
@@ -548,6 +748,8 @@ public class PickUpTest {
     private List<Candidate> candidates = List.of();
     /** The pages asked for: the first, or after which flow_key. */
     final List<String> pages = new ArrayList<>();
+    /** What reading a page fails with; null if it doesn't. */
+    @Nullable Throwable readFailure;
     /** Run as each page is read. */
     Runnable onPage = () -> {};
     /** The acquisitions waiting for a connection, in the order they were started. */
@@ -594,6 +796,9 @@ public class PickUpTest {
               throw new UnsupportedOperationException(method.toString());
             }
             onPage.run();
+            if (readFailure != null) {
+              return Future.failedFuture(readFailure);
+            }
             return Future.succeededFuture(page((Tuple) args[0]));
           });
     }

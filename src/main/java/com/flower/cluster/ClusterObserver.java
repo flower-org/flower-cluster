@@ -22,6 +22,9 @@ public interface ClusterObserver {
   /** One round of pick-up, ended: its acquisitions are reported apart, each once. */
   default void onPickUpRound(PickUpRound event) {}
 
+  /** One candidate query of a pick-up round, ended: a page read, for the first time or again. */
+  default void onCandidatesRead(CandidatesRead event) {}
+
   /** One acquisition of a Flow by pick-up, once, with its final outcome. */
   default void onAcquisition(Acquisition event) {}
 
@@ -43,7 +46,8 @@ public interface ClusterObserver {
    *
    * <ul>
    *   <li>{@code duration}: from the round's start until its acquisitions all ended
-   *   <li>{@code candidatesRead}: the candidates its pages read: due, RUNNING, of this executor's FlowTypes, unowned
+   *   <li>{@code candidatesRead}: the candidates its pages read: due, RUNNING, of this executor's FlowTypes, unowned.
+   *       One in several pages, read again, counts in each
    *   <li>{@code reserved}: the candidates it reserved, and tried to acquire
    *   <li>{@code acquired}: those it acquired
    *   <li>{@code peakAcquiring}: the most acquisitions it had outstanding at once: never more than the executor's
@@ -60,6 +64,17 @@ public interface ClusterObserver {
       int peakAcquiring,
       boolean capacityFull,
       @Nullable Throwable failure) {}
+
+  /**
+   * One query of pick-up's candidates, a page of them.
+   *
+   * <ul>
+   *   <li>{@code latency}: until its rows were here, the wait for a connection included
+   *   <li>{@code candidates}: how many it returned; zero if it failed
+   *   <li>{@code failure}: why it failed; null if it didn't
+   * </ul>
+   */
+  record CandidatesRead(Duration latency, int candidates, @Nullable Throwable failure) {}
 
   /**
    * One acquisition of a Flow by pick-up: one transaction, never retried, as a Flow not acquired is left to the next

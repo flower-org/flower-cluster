@@ -73,6 +73,8 @@ import org.junit.jupiter.api.Timeout;
  *   <li>{@code FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY}: each competing executor's maxConcurrentAcquisitions; no
  *       limit, the executor's default, if unset. The report says which, and the most any had outstanding at once
  *       since it started: more than the limit fails the benchmark
+ *   <li>{@code FLOWER_BENCHMARK_REFRESH_AFTER}: each competing executor's refreshCandidatesAfter, which needs {@code
+ *       FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY}; pages aren't read again, the executor's default, if unset
  *   <li>{@code FLOWER_BENCHMARK_OBSERVERS}: if {@code 0}, the competing executors run without observers, as every
  *       run did before them: compare the two for the observers' cost. Otherwise each has {@link
  *       BenchmarkObservers}, every module's, counting
@@ -155,6 +157,13 @@ public class ClusterBenchmarkIT {
             ? intEnv("FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY", 0)
             : ClusterExecutor.Builder.UNLIMITED_ACQUISITIONS;
     assertTrue(!limited || acquisitionLimit > 0, "FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY must be positive");
+    boolean refreshing = System.getenv("FLOWER_BENCHMARK_REFRESH_AFTER") != null;
+    int refreshAfter =
+        refreshing ? intEnv("FLOWER_BENCHMARK_REFRESH_AFTER", 0) : ClusterExecutor.Builder.NO_REFRESH;
+    assertTrue(!refreshing || refreshAfter > 0, "FLOWER_BENCHMARK_REFRESH_AFTER must be positive");
+    assertTrue(
+        !refreshing || limited,
+        "FLOWER_BENCHMARK_REFRESH_AFTER needs FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY");
     long leadMillis = TimeUnit.SECONDS.toMillis(intEnv("FLOWER_BENCHMARK_LEAD_SECONDS", 120));
 
     List<MySQLConnectOptions> members = new ArrayList<>();
@@ -183,7 +192,8 @@ public class ClusterBenchmarkIT {
 
       // A Flow run without interruption: its version counts its committed checkpoints
       ClusterExecutor first =
-          executor(pool(vertx, members.get(0), poolSize, pools), null, null, "bench-seed-0", 1, 1, shuffle, 0, running);
+          executor(
+              pool(vertx, members.get(0), poolSize, pools), null, null, "bench-seed-0", 1, 1, shuffle, 0, 0, running);
       FlowFuture<BenchFlow> reference = first.start(new BenchFlow(-1, 0));
       assertEquals("abc", reference.getFuture().get(60, TimeUnit.SECONDS).trail);
       long checkpointsPerFlow = Objects.requireNonNull(stored(first, reference.getFlowId().toString())).version();
@@ -195,7 +205,7 @@ public class ClusterBenchmarkIT {
       for (int from = 0; from < flowCount; from += PER_SEEDER) {
         seeders++;
         Pool seedPool = pool(vertx, members.get(seeders % members.size()), poolSize, pools);
-        ClusterExecutor seeder = executor(seedPool, null, null, "bench-seed-" + seeders, 1, 1, shuffle, 0, running);
+        ClusterExecutor seeder = executor(seedPool, null, null, "bench-seed-" + seeders, 1, 1, shuffle, 0, 0, running);
         for (int batch = from; batch < Math.min(flowCount, from + PER_SEEDER); batch += SEED_BATCH) {
           List<String> seeding = new ArrayList<>();
           for (int id = batch; id < Math.min(flowCount, batch + SEED_BATCH); id++) {
@@ -232,6 +242,7 @@ public class ClusterBenchmarkIT {
                 pageSize,
                 shuffle,
                 acquisitionLimit,
+                refreshAfter,
                 running);
         pickers.add(picker);
         joinedAs.add(Objects.requireNonNull(picker.currentNode()).nodeId());
@@ -350,6 +361,12 @@ public class ClusterBenchmarkIT {
           limited
               ? "at most " + acquisitionLimit + " (FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY)"
               : "unrestricted, the executor's default");
+      line(
+          report,
+          "pages read again: %s",
+          refreshing
+              ? "after " + refreshAfter + " candidates tried (FLOWER_BENCHMARK_REFRESH_AFTER)"
+              : "never, the executor's default");
       line(
           report,
           "most acquisitions outstanding at once in one executor: %d%s",
@@ -482,6 +499,7 @@ public class ClusterBenchmarkIT {
       int pageSize,
       boolean shuffle,
       int acquisitionLimit,
+      int refreshAfter,
       List<ClusterExecutor> running)
       throws Exception {
     ClusterExecutor.Builder builder =
@@ -497,6 +515,9 @@ public class ClusterBenchmarkIT {
             .drainTimeout(Duration.ofSeconds(60));
     if (acquisitionLimit != ClusterExecutor.Builder.UNLIMITED_ACQUISITIONS) {
       builder.maxConcurrentAcquisitions(acquisitionLimit);
+    }
+    if (refreshAfter != ClusterExecutor.Builder.NO_REFRESH) {
+      builder.refreshCandidatesAfter(refreshAfter);
     }
     if (heartbeatPool != null) {
       builder.heartbeatPool(heartbeatPool);

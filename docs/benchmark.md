@@ -361,6 +361,12 @@ Without a limit, a round stops once it has tried as many Flows as it had capacit
 apart, also run with the limit equal to `FLOWER_BENCHMARK_CAPACITY`: it restricts nothing further, so it differs
 from an unset one mostly in that.
 
+Set `FLOWER_BENCHMARK_REFRESH_AFTER` as well for each executor to read a page again once that many of its candidates
+were tried (`refreshCandidatesAfter`). It needs an acquisition limit, and does nothing unless `FLOWER_BENCHMARK_PAGE`
+is larger. Each report says which. Among the observers' counts, `candidate-query` is how many candidate queries ran,
+those reading a page again included, `candidate-query-latency` how long each took, the wait for a connection
+included, and `candidate-query-returned` the rows returned: compare their cost with the losses saved.
+
 Run from the Poplavok root against a scratch database. The test drops and recreates tables with the
 `cluster_bench_` prefix. Configure `FLOWER_MYSQL_DATABASE`, `FLOWER_MYSQL_USER` and
 `FLOWER_MYSQL_PASSWORD` if they differ from the test defaults. Set `FLOWER_MYSQL_PORT` for the first

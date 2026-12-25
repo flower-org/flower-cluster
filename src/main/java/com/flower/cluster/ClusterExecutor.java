@@ -35,6 +35,7 @@ import io.vertx.core.Future;
 import io.vertx.mysqlclient.MySQLException;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Row;
+import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
 import java.time.Clock;
@@ -44,7 +45,9 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -160,6 +163,8 @@ public final class ClusterExecutor {
   @Nullable private final Supplier<? extends Random> pageShuffle;
   /** The most acquisitions outstanding at once; {@link Builder#UNLIMITED_ACQUISITIONS} for no limit. */
   private final int maxConcurrentAcquisitions;
+  /** After how many of a page's candidates it's read again; {@link Builder#NO_REFRESH} for never. */
+  private final int refreshCandidatesAfter;
   private final String pickUpFirstSql;
   private final String pickUpNextSql;
   private final String sweepSql;
@@ -259,6 +264,7 @@ public final class ClusterExecutor {
     pickUpPageSize = builder.pickUpPageSize;
     pageShuffle = builder.shufflePickUpPage ? builder.pageRandom : null;
     maxConcurrentAcquisitions = builder.maxConcurrentAcquisitions;
+    refreshCandidatesAfter = builder.refreshCandidatesAfter;
 
     // Due candidates nobody owns, in a total order (due time, then flow_key), read a page at a time from where
     // the last page ended: candidates skipped in Java (deferred, reserved) never hide the ones after them
@@ -881,33 +887,19 @@ public final class ClusterExecutor {
    */
   private Future<Void> pickUpWithin(
       int limit, Node current, Supplier<Node> nodes, int capacity, @Nullable RoundTracking round) {
-    // Its pages are read one after another, each after the last
-    AtomicReference<Page> last = new AtomicReference<>();
+    RoundCandidates candidates = new RoundCandidates(round);
     return new AcquisitionWindow<Row>(
             limit,
             capacity,
             () -> reservations.isClosed() || !current.equals(nodes.get()),
             () -> reservations.size() >= maxRunning,
-            () -> {
-              Page previous = last.get();
-              if (previous != null && !previous.mayHaveNext()) {
-                return null;
-              }
-              return readPage(previous)
-                  .map(
-                      page -> {
-                        last.set(page);
-                        if (round != null) {
-                          round.read += page.size;
-                        }
-                        return page.candidates.iterator();
-                      });
-            },
+            candidates::nextPage,
             row -> {
               Reservations.Reservation reservation = reserve(row, Instant.now());
               if (reservation == null) {
                 return null;
               }
+              candidates.attempted(row);
               if (round != null) {
                 round.reserved++;
               }
@@ -921,6 +913,91 @@ public final class ClusterExecutor {
               }
               return null;
             });
+  }
+
+  /**
+   * The candidates of a round with a limit, a page at a time: each page after the last, once that's used up. With
+   * {@link Builder#refreshCandidatesAfter}, a page ends once that many of its candidates were tried, and if it has
+   * more, it's read again, from where it started: those left are in it again, but for the Flows taken since. Those
+   * this round tried are left out: one lost to a transaction that hasn't committed yet still looks free. So every page
+   * read again has fewer left to try, and the round goes on to the next.
+   *
+   * <p>Used by one thread at a time, as {@link AcquisitionWindow} does.
+   */
+  private final class RoundCandidates implements Iterator<Row> {
+    @Nullable private final RoundTracking round;
+    /** What the page was read after; null for the first. */
+    @Nullable private Page before;
+    @Nullable private Page page;
+    private Iterator<Row> rest = Collections.emptyIterator();
+    /** The next of {@link #rest}, looked at already. */
+    @Nullable private Row next;
+    /** How many of the page's were tried. */
+    private int attempts;
+    /** The keys tried in this round; none kept unless pages are read again. */
+    private final Set<Long> tried = new HashSet<>();
+
+    RoundCandidates(@Nullable RoundTracking round) {
+      this.round = round;
+    }
+
+    /** Reads the page again if it has candidates left, or else the next; null if there's none. */
+    @Nullable
+    Future<Iterator<Row>> nextPage() {
+      Page current = page;
+      if (current != null && !hasLeft()) {
+        if (!current.mayHaveNext()) {
+          return null;
+        }
+        before = current;
+      }
+      return readPage(before)
+          .map(
+              read -> {
+                page = read;
+                rest = read.candidates.iterator();
+                next = null;
+                attempts = 0;
+                if (round != null) {
+                  round.read += read.size;
+                }
+                return this;
+              });
+    }
+
+    /** {@code row} is being tried, rather than skipped. */
+    void attempted(Row row) {
+      attempts++;
+      if (refreshCandidatesAfter != Builder.NO_REFRESH) {
+        tried.add(row.getLong("flow_key"));
+      }
+    }
+
+    @Override
+    public boolean hasNext() {
+      return (refreshCandidatesAfter == Builder.NO_REFRESH || attempts < refreshCandidatesAfter) && hasLeft();
+    }
+
+    @Override
+    public Row next() {
+      if (!hasNext()) {
+        throw new NoSuchElementException();
+      }
+      Row row = Objects.requireNonNull(next);
+      next = null;
+      return row;
+    }
+
+    /** Whether the page has candidates this round hasn't tried. */
+    private boolean hasLeft() {
+      while (next == null && rest.hasNext()) {
+        Row row = rest.next();
+        if (tried.isEmpty() || !tried.contains(row.getLong("flow_key"))) {
+          next = row;
+        }
+      }
+      return next != null;
+    }
   }
 
   /** A page of candidates, in the order to try them in, and where it ended, as read. */
@@ -963,8 +1040,22 @@ public final class ClusterExecutor {
       args.addLocalDateTime(afterDue).addLocalDateTime(afterDue).addLong(previous.lastKey);
     }
     args.addInteger(pickUpPageSize);
-    return pool.preparedQuery(afterDue == null ? pickUpFirstSql : pickUpNextSql)
-        .execute(args)
+    long started = observer.nanoTime();
+    Future<RowSet<Row>> query =
+        pool.preparedQuery(afterDue == null ? pickUpFirstSql : pickUpNextSql).execute(args);
+    if (observer.enabled()) {
+      query =
+          query.andThen(
+              done -> {
+                ClusterObserver.CandidatesRead event =
+                    new ClusterObserver.CandidatesRead(
+                        Duration.ofNanos(Math.max(0, System.nanoTime() - started)),
+                        done.succeeded() ? done.result().size() : 0,
+                        done.failed() ? Transactions.unwrap(done.cause()) : null);
+                observer.call("onCandidatesRead", o -> o.onCandidatesRead(event));
+              });
+    }
+    return query
         .map(
             rows -> {
               Row last = null;
@@ -1423,12 +1514,15 @@ public final class ClusterExecutor {
     static final boolean SHUFFLE_PICK_UP_PAGE = true;
     /** {@link #maxConcurrentAcquisitions}'s default: no limit. */
     static final int UNLIMITED_ACQUISITIONS = 0;
+    /** {@link #refreshCandidatesAfter}'s default: pages aren't read again. */
+    static final int NO_REFRESH = 0;
 
     private int maxRunning = 1_000;
     private int releaseAttempts = 10;
     private int pickUpPageSize = 100;
     private boolean shufflePickUpPage = SHUFFLE_PICK_UP_PAGE;
     private int maxConcurrentAcquisitions = UNLIMITED_ACQUISITIONS;
+    private int refreshCandidatesAfter = NO_REFRESH;
     /** Asked for each page: a {@link ThreadLocalRandom} belongs to the thread using it. */
     private Supplier<? extends Random> pageRandom = ThreadLocalRandom::current;
     private Set<Checkpoint> checkpoints = FlowerPersistence.DEFAULT_CHECKPOINTS;
@@ -1611,6 +1705,21 @@ public final class ClusterExecutor {
       return this;
     }
 
+    /**
+     * Reads a page of candidates again once this many of them were tried, dropping the rest: they're in it again, but
+     * for the Flows other executors took meanwhile. Not by default: a page is used up first. Needs {@link
+     * #maxConcurrentAcquisitions}, as without a limit all are tried at once.
+     *
+     * <p>With a large {@link #pickUpPageSize} and {@link #shufflePickUpPage}, executors choose among many Flows, so
+     * seldom the same, and seldom one that's taken already. The cost is more candidate queries, about one for each
+     * {@code value} tried, and each finds and sorts all the Flows due: measure it with your own backlog. Changes only
+     * what's tried, not how a Flow is acquired and owned. A Flow is tried once a round, as without it.
+     */
+    public Builder refreshCandidatesAfter(int value) {
+      refreshCandidatesAfter = requirePositive(value, "refreshCandidatesAfter");
+      return this;
+    }
+
     /** For tests: what shuffles each page, e.g. a seeded {@link Random}, in place of {@link ThreadLocalRandom}. */
     Builder pageRandom(Supplier<? extends Random> value) {
       pageRandom = Objects.requireNonNull(value, "pageRandom");
@@ -1652,8 +1761,13 @@ public final class ClusterExecutor {
      *
      * @throws IllegalArgumentException if {@code executorId} isn't a valid Ephemra entity id, or a FlowType isn't
      *     {@code @Persistent}
+     * @throws IllegalStateException if {@link #refreshCandidatesAfter} is set without {@link
+     *     #maxConcurrentAcquisitions}
      */
     public ClusterExecutor build() {
+      if (refreshCandidatesAfter != NO_REFRESH && maxConcurrentAcquisitions == UNLIMITED_ACQUISITIONS) {
+        throw new IllegalStateException("refreshCandidatesAfter needs maxConcurrentAcquisitions");
+      }
       return new ClusterExecutor(this);
     }
 

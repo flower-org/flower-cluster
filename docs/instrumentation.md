@@ -362,6 +362,7 @@ Each attempt is also a `TransactionEvent`, labelled `store.save`.
 ```java
 public interface ClusterObserver {
   default void onPickUpRound(PickUpRound event) {}
+  default void onCandidatesRead(CandidatesRead event) {}
   default void onAcquisition(Acquisition event) {}
   default void onRelease(Release event) {}
   default void onOwnershipLost(OwnershipLost event) {}   // a stale write refused: the Flow was taken away
@@ -371,12 +372,18 @@ public interface ClusterObserver {
 
   record PickUpRound(
       Duration duration,              // until its acquisitions all ended
-      int candidatesRead,
+      int candidatesRead,             // one read again counts each time
       int reserved,
       int acquired,
       int peakAcquiring,              // the most outstanding at once: at most maxConcurrentAcquisitions, if set
       boolean capacityFull,           // stopped, or never started, at maxRunning: then nothing was read
       @Nullable Throwable failure) {} // reading candidates failed
+
+  /** One candidate query: a page read, for the first time or again. */
+  record CandidatesRead(
+      Duration latency,               // the wait for a connection included
+      int candidates,                 // returned; zero if it failed
+      @Nullable Throwable failure) {}
 
   /** One acquisition by pick-up, once: one transaction, never retried. */
   record Acquisition(

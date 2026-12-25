@@ -159,6 +159,14 @@ final class BenchmarkObservers {
         }
 
         @Override
+        public void onCandidatesRead(CandidatesRead event) {
+          Window w = window;
+          w.count("candidate-query|" + (event.failure() == null ? "SUCCEEDED" : "FAILED"));
+          w.record("candidate-query-latency", event.latency());
+          w.record("candidate-query-returned", event.candidates());
+        }
+
+        @Override
         public void onAcquisition(Acquisition event) {
           Window w = window;
           w.count("acquisition|" + event.outcome());
