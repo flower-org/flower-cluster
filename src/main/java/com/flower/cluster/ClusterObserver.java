@@ -73,9 +73,12 @@ public interface ClusterObserver {
     public enum Outcome {
       /** Acquired, and resumed here, unless the executor started shutting down meanwhile: then released. */
       ACQUIRED,
-      /** Another executor holds it: it acquired it since this round read it. */
+      /**
+       * Another executor acquired it since this round read it: it holds it, or finished it already. Which of the two
+       * isn't read, to keep losing cheap.
+       */
       TAKEN_BY_ANOTHER,
-      /** It's no longer RUNNING, or no longer exists: finished or failed since this round read it. */
+      /** It was free, but its row is no longer RUNNING, or no longer exists: rare, as finishing deletes its resource. */
       NOT_RUNNING,
       /** This executor's lock is gone: its node was lost, and cleaned up. */
       LOCK_GONE,

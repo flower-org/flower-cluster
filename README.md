@@ -39,6 +39,7 @@ executor.shutdown().join();                       // then close the pool
     locking read, before it locks;
   - every cleanup releasing and deleting in one transaction, a failed one rolling back whole, including the voters'
     deletion of the node;
+  - a Flow's resource having no children: pick-up locks it alone (`tryLockLeaf`), without looking for any;
   - each node's lock being its own, never reused: a rejoined process gets a new node and a new lock;
   - the transaction guard, so a rollback Galera doesn't report can't commit half an acquisition.
 

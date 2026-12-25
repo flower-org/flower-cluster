@@ -6,7 +6,6 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.flocker.mysql.LockConflictException;
 import com.flocker.mysql.LockNotFoundException;
 import com.flocker.mysql.OwnershipLostException;
 import com.flocker.mysql.ResourceNotFoundException;
@@ -63,13 +62,10 @@ public class ClusterObserverTest {
   void anAcquisitionsOutcomeSaysWhyItFailed() {
     assertEquals(
         ClusterObserver.Acquisition.Outcome.TAKEN_BY_ANOTHER,
-        ClusterExecutor.acquisitionOutcome(new LockConflictException(5, 7)));
+        ClusterExecutor.acquisitionOutcome(ClusterExecutor.NotAcquiredException.INSTANCE));
     assertEquals(
         ClusterObserver.Acquisition.Outcome.LOCK_GONE,
         ClusterExecutor.acquisitionOutcome(new CompletionException(new LockNotFoundException(7))));
-    assertEquals(
-        ClusterObserver.Acquisition.Outcome.NOT_RUNNING,
-        ClusterExecutor.acquisitionOutcome(new ResourceNotFoundException("Resource not found: 5", 5)));
     assertEquals(
         ClusterObserver.Acquisition.Outcome.CONFLICT,
         ClusterExecutor.acquisitionOutcome(new MySQLException("deadlock", 1213, "40001")));

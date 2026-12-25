@@ -1,10 +1,8 @@
 package com.flower.cluster;
 
-import com.flocker.mysql.LockConflictException;
 import com.flocker.mysql.LockNotFoundException;
 import com.flocker.mysql.MySqlFLockerEngine;
 import com.flocker.mysql.OwnershipLostException;
-import com.flocker.mysql.ResourceNotFoundException;
 import com.flower.conf.FlowAlreadyRunningException;
 import com.flower.conf.FlowFuture;
 import com.flower.engine.Flower;
@@ -935,12 +933,16 @@ public final class ClusterExecutor {
             OP_ACQUIRE,
             transactionObserver,
             tx ->
+                // A Flow's resource has no children: ClusterStoreHook, the only one to create any, gives it no parents
                 flocker
-                    .lockResource(tx, flowKey, current.lockId())
-                    .compose(locked -> ClusterStoreHook.tokenOf(locked, flowKey, current.lockId()))
+                    .tryLockLeaf(tx, flowKey, current.lockId())
                     .compose(
-                        token -> {
-                          tentative.set(token);
+                        generation -> {
+                          if (generation.isEmpty()) {
+                            // Failed, not returned: the transaction then ends with a ROLLBACK, not a guarded COMMIT
+                            return Future.failedFuture(NotAcquiredException.INSTANCE);
+                          }
+                          tentative.set(new OwnershipToken(flowKey, current.lockId(), generation.getAsLong()));
                           return store.getForUpdate(tx, flowKey);
                         })
                     .compose(
@@ -980,6 +982,19 @@ public final class ClusterExecutor {
             });
   }
 
+  /**
+   * Another execution holds the Flow, or finished it, since the round read it. Expected, and frequent under
+   * contention: one instance, without a stack trace, and immutable.
+   */
+  static final class NotAcquiredException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+    static final NotAcquiredException INSTANCE = new NotAcquiredException();
+
+    private NotAcquiredException() {
+      super("The Flow is held by another executor, or finished", null, false, false);
+    }
+  }
+
   /** The Flow an acquisition locked isn't RUNNING, or isn't the one reserved: finished or failed since it was read. */
   private static final class NotRunningException extends IllegalStateException {
     private static final long serialVersionUID = 1L;
@@ -995,13 +1010,13 @@ public final class ClusterExecutor {
     if (cause instanceof CommitOutcomeUnknownException) {
       return ClusterObserver.Acquisition.Outcome.OUTCOME_UNKNOWN;
     }
-    if (cause instanceof LockConflictException) {
+    if (cause instanceof NotAcquiredException) {
       return ClusterObserver.Acquisition.Outcome.TAKEN_BY_ANOTHER;
     }
     if (cause instanceof LockNotFoundException) {
       return ClusterObserver.Acquisition.Outcome.LOCK_GONE;
     }
-    if (cause instanceof NotRunningException || cause instanceof ResourceNotFoundException) {
+    if (cause instanceof NotRunningException) {
       return ClusterObserver.Acquisition.Outcome.NOT_RUNNING;
     }
     ClusterObserver.RetryReason reason = retryReason(cause);

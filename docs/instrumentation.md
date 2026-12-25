@@ -413,8 +413,9 @@ As implemented, differing from the first sketch:
   `FlowStoreObserver` already reports; reporting it again would count it twice. Pick-up never retries an
   acquisition, as a Flow not acquired is left to the next round, so the event has no attempts or retries: a
   conflict is the outcome `CONFLICT`.
-- **Typed outcomes.** `TAKEN_BY_ANOTHER` is F-Locker's `LockConflictException`, `LOCK_GONE` its
-  `LockNotFoundException`, and `NOT_RUNNING` its `ResourceNotFoundException` or a row that's no longer RUNNING. The
+- **Typed outcomes.** `TAKEN_BY_ANOTHER` is an empty `tryLockLeaf` of F-Locker's: the Flow's resource is locked, or
+  gone, as another executor finished the Flow already. Which of the two isn't read. `LOCK_GONE` is its
+  `LockNotFoundException`, and `NOT_RUNNING` a free Flow whose row is no longer RUNNING. F-Locker's
   two "not found" exceptions are new in F-Locker, subclasses of the `NoSuchElementException` it threw before: the
   lock is checked first, so a gone lock is never mistaken for a finished Flow.
 - **Releases never fail.** They're retried on any failure, so their retries count a fifth reason, `FAILED` (e.g. no

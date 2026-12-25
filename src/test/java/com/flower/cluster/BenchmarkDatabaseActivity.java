@@ -79,7 +79,7 @@ final class BenchmarkDatabaseActivity {
     all.add(prepared("Ephemra: mark upserts", tables, "INSERT INTO {ephemeral_mark}"));
     all.add(prepared("Ephemra: mark deletes", tables, "DELETE FROM {ephemeral_mark}"));
     // F-Locker
-    all.add(prepared("F-Locker: locks (acquisitions)", tables, "UPDATE {flocker_resource} SET lock_id = ?,"));
+    all.add(prepared("F-Locker: locks (acquisition attempts, creates)", tables, "UPDATE {flocker_resource} SET lock_id = ?,"));
     all.add(prepared("F-Locker: unlocks (releases)", tables, "UPDATE {flocker_resource} SET lock_id = NULL"));
     all.add(prepared("F-Locker: resource fences", tables, "UPDATE {flocker_resource} SET fence_count"));
     all.add(prepared("F-Locker: hierarchy bumps", tables, "UPDATE {flocker_resource} SET hierarchy_version"));

@@ -100,6 +100,8 @@ final class ClusterStoreHook implements FlowStoreHook<OwnershipToken> {
     if (node == null) {
       return Future.failedFuture(new OwnershipRefusedException("This executor's Ephemra node isn't established"));
     }
+    // No parents, so no Flow's resource has children: pick-up relies on it, locking with tryLockLeaf. Child Flows
+    // must change that first.
     return flocker
         .createResource(tx, write.flowKey(), List.of())
         .compose(ignored -> flocker.lockResource(tx, write.flowKey(), node.lockId()))
