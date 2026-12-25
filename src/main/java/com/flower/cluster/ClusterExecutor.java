@@ -772,7 +772,14 @@ public final class ClusterExecutor {
    */
   void pickUp() {
     Node current = currentNode();
-    if (current == null || reservations.isClosed() || flowTypeNames.isEmpty()) {
+    if (current != null) {
+      pickUp(current);
+    }
+  }
+
+  /** {@link #pickUp()} as {@code current}. Package visible for tests, which run it without an established node. */
+  void pickUp(Node current) {
+    if (reservations.isClosed() || flowTypeNames.isEmpty()) {
       return;
     }
     int capacity = maxRunning - reservations.size();
@@ -842,6 +849,9 @@ public final class ClusterExecutor {
    * Reads the page of candidates after ({@code afterDue}, {@code afterKey}), or the first if {@code afterDue} is
    * null, reserves and starts acquiring up to {@code capacity} of them, and goes on to the next page while there's
    * capacity left and the page was full.
+   *
+   * <p>A page's candidates are tried in random order: executors polling together read the same page, and would
+   * otherwise race each other for its Flows one by one. The next page still starts after the last row as read.
    */
   private Future<Void> pickUpPage(
       Node current,
@@ -865,14 +875,23 @@ public final class ClusterExecutor {
               int left = capacity;
               LocalDateTime lastDue = null;
               long lastKey = 0;
-              Instant now = Instant.now();
+              List<Row> candidates = new ArrayList<>(rows.size());
               for (Row row : rows) {
-                lastDue = row.getLocalDateTime("due");
-                lastKey = row.getLong("flow_key");
+                candidates.add(row);
+              }
+              if (!candidates.isEmpty()) {
+                // Before shuffling: a cursor from any other row would skip candidates, or read them again
+                Row last = candidates.get(candidates.size() - 1);
+                lastDue = last.getLocalDateTime("due");
+                lastKey = last.getLong("flow_key");
+              }
+              Collections.shuffle(candidates, ThreadLocalRandom.current());
+              Instant now = Instant.now();
+              for (Row row : candidates) {
                 if (left > 0 && eligible(row.getString("flow_id"), now)) {
                   Reservations.Reservation reservation = reservations.tryReserve(row.getString("flow_id"));
                   if (reservation != null) {
-                    acquisitions.add(acquire(current, reservation, lastKey, round));
+                    acquisitions.add(acquire(current, reservation, row.getLong("flow_key"), round));
                     left--;
                   }
                 }
