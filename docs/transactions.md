@@ -6,6 +6,14 @@ transactions, up to the executor's remaining capacity. Set
 all pages on one executor. With `n = 1`, each claim finishes before the next
 starts. Acquired Flows can still run concurrently.
 
+By default the executor reads up to 100 candidates, shuffles each page and
+does not refresh it. With a concurrency limit, a failed claim frees capacity
+for another candidate in the same round. Optional `refreshCandidatesAfter(k)`
+then lets the executor reread a page after starting `k` attempts if candidates
+remain. Skipped rows do not count. A refresh repeats operation 2 from the
+same cursor and skips keys already tried this round. It can change how often
+operations 2 and 3 run without changing either transaction boundary.
+
 While claims are outstanding, other Flows can save checkpoints, Ephemra can
 heartbeat and a voter can clean up a failed peer. These operations share
 connections and sometimes touch the same rows. The [SQL appendix](#appendix-sql-in-execution-order)
@@ -99,38 +107,83 @@ Default pickup and orphan sweep intervals are **1 s** and **60 s**. The
 tick can skip a busy executor or fetch several pages, so the timer frequency
 alone does not tell us the SQL query rate.
 
+## What each transaction pays for
+
+The application sends two kinds of commands. A plain query needs one reply.
+With the benchmark's uncached prepared statements, the driver waits for a
+prepare reply and an execute reply. Closing the statement has no reply.
+The counts below estimate request/reply exchanges on an open connection.
+They exclude pool checkout, connection setup and network retransmissions.
+
+| Path | What the implementation does | Why |
+|---|---|---|
+| Standalone statements (2, 8–10, 13, 15, 16) | No explicit transaction or savepoint. The voter snapshot (9) uses a plain query. The other reads and writes use prepared statements. | Each statement can complete independently. |
+| Every guarded attempt that reaches its body | Disable autocommit, begin through Vert.x and set `flower_tx_guard`. | A Galera rollback can surface on a statement close that has no reply. Autocommit off keeps subsequent writes from committing independently. The savepoint lets the caller detect the rollback. |
+| Guarded success | Release the guard, commit immediately and restore autocommit. | A missing savepoint aborts the attempt. Sending nothing between release and commit lets the commit report a conflict in that gap. |
+| Ordinary body failure, including a zero-row claim | Ask Vert.x to roll back, send a direct rollback and restore autocommit only after cleanup succeeds. | The driver rollback can fail. The direct command confirms the session is clean before restoring autocommit, which could otherwise commit outstanding work. |
+| Store writes reaching the hook (1, 4, 5) | Set `flower_store_hook` before the hook and release it if the hook succeeds. | Detect a rollback hidden inside the hook before the store continues. On an existing Flow this check precedes the Flow update. The outer guard also covers work after the hook. |
+
+The two savepoints check transaction continuity at different points. Neither
+is a target for a partial rollback. Claims, releases and membership transactions
+do not set the store savepoint. A save rejected by the initial version check
+never enters the hook. A failing hook skips its release and fails the transaction.
+
+The guard currently runs on standalone MySQL and MariaDB servers as well as
+Galera. There is no server-specific shortcut. The table describes what runs
+today. Removing a command would require preserving its failure handling, including
+hidden rollbacks and safe connection reuse.
+
 ## From Flows per second to database transactions per second
 
 For the [raw benchmark workload](benchmark-raw.md), creation and initial release
 happen before measurement. Each Flow is acquired once, saves two intermediate
-checkpoints, then finishes. With the default benchmark connection settings,
-each prepared statement takes two round trips, one to prepare and one to
-execute. The round-trip column includes six guard commands per attempt and,
-on saves, two more commands for the store hook's savepoint.
+checkpoints, then finishes. Each row counts one attempt. The estimated round
+trips equal twice the prepared statement count plus the guard and hook commands.
+The hook column counts only savepoint commands. SQL executed inside the
+hook is already included in the prepared statement count.
 
-| Operation | Attempts per completed Flow | Prepared statements per attempt | Round trips per attempt | Outcome |
-|---|---:|---:|---:|---|
-| Winning claim | 1 | 3 | 12 | Commit |
-| Intermediate save | 2 | 3 | 14 | Commit |
-| Final save | 1 | 7 | 22 | Commit |
-| Losing claim | L | 2 | 10 | Rollback |
+| Operation | Attempts per Flow | Prepared statements | Guard commands | Hook commands | Estimated round trips | Outcome |
+|---|---:|---:|---:|---:|---:|---|
+| Winning claim (3) | 1 | 3 | 6 | 0 | 12 | Commit |
+| Intermediate save (4) | 2 | 3 | 6 | 2 | 14 | Commit |
+| Final save (5) | 1 | 7 | 6 | 2 | 22 | Commit |
+| Zero-row claim (3) | L | 2 | 6 | 0 | 10 | Rollback |
+
+With no losses, **32 of 62** exchanges prepare and execute the 16 statements,
+**24** run the four outer guards and **6** check the three store hooks.
+The final save has four more prepared statements than an intermediate save
+because five resource deletion statements replace one ownership fence.
+The general F-Locker deletion path checks hierarchy edges even for a Flow
+with no parents or children.
 
 Let **L** be lost claims per win. With no other retries or failures, each
 completed Flow costs **4 commits, L rollbacks, 16 + 2L prepared statements
 and 62 + 10L round trips**. A losing claim saves only two round trips compared
-with a win. This makes the acquisition limit worth testing against both lost
-claims per win and completed Flows/s. Round trips can overlap across connections,
-so their count alone cannot predict elapsed time.
+with a win. Round trips can overlap across connections, so their count alone
+cannot predict elapsed time.
 
-The three shuffled RAM runs on 25 December 2026 recorded 4,623, 4,552 and 4,323
-lost claims for 2,000 wins each. Together that gives **L ≈ 2.25** (13,498 / 6,000).
+With no losses, a warm prepared statement cache could save **up to 16 of
+the 62 round trips** if every execution reused a statement already prepared
+on that connection. This is a theoretical bound for these four transactions.
+
+**Earlier shuffled runs without refresh.** Three RAM runs on 25 December 2026
+recorded 4,623, 4,552 and 4,323 lost claims for 2,000 wins each. Together that gives **L ≈ 2.25** (13,498 / 6,000).
 The [raw benchmark](benchmark-raw.md) defaults to **2.32** from an earlier series.
 
-At 50 Flows/s and L = 2.25, the cluster would issue approximately **4,225 round
-trips/s** on these paths, with 1,025 prepared statements/s, 200 committed
-database transactions/s and 112.5 rolled-back attempts/s. This workload also
-records 100 committed Flower Transitions/s. A Transition and a database
+For example, at 50 Flows/s with the older **L = 2.25**, the cluster would issue
+approximately **4,225 round trips/s** on these paths, with 1,025 prepared
+statements/s, 200 committed
+database transactions/s and 112.5 rolled-back attempts/s. That corresponds
+to 100 committed Flower Transitions/s. A Transition and a database
 transaction are different units.
+
+**Single shuffled run with refresh.** On MariaDB over private loopback, four
+executors each limited to 4 outstanding claims read pages of 100 and refreshed
+after 5 attempts. The run finished **202.5 Flows/s** with 286 lost claims and
+2,000 wins (**L = 0.143**). That gives **63.4 estimated round trips per Flow**
+on these paths (62 + 10 × 0.143). This excludes the 501 candidate queries.
+The run had no matching control with the same concurrency and page size
+and refresh disabled, so it cannot isolate the effect of refreshing.
 
 Count polling, membership, sweeps, retries and application SQL separately.
 Use transaction outcomes to count lost claims. The guard can issue two
@@ -149,19 +202,16 @@ The SQL below corresponds to these revisions in the Poplavok checkout.
 
 | Repository | Commit |
 |---|---|
-| flower-cluster | `032f74ac2e01` |
+| flower-cluster | `a19231170759` |
 | F-Locker | `476cbce82f19` |
-| flower-persistence-mysql | `9c27d87322b5` |
+| flower-persistence-mysql | `eb7129d2ed9e` |
 | Ephemra | `b0cfd9479419` |
 | flower-mysql-transactions | `5f02d2107d63` |
 
-The acquisition limit described above was pending on top of the flower-cluster
-revision. It changes scheduling while keeping the SQL templates unchanged.
-Recheck this appendix manually when statements or call order change.
-
 These are the application's SQL templates from `ClusterExecutor`, `MySqlFlowStore`,
 `MySqlFLockerEngine`, `MySqlEphemraStore` and `GuardedTransactions`, read from
-source. They are not a captured server trace. The examples use `ClusterTables.DEFAULT`,
+source. The comments explain the calls and are not sent to the server.
+The examples use `ClusterTables.DEFAULT`,
 one supported Flow type, a single voter in the quorum query and one resource per
 list. Each `?` is a bound value. An `IN (?)` list expands to one placeholder per
 value. Table prefixes are configurable. Line breaks and terminating semicolons
@@ -171,25 +221,41 @@ The examples cover today's Flow resources, which have no parents or children.
 F-Locker still reads the edge table on several paths. Repeated queries below
 are actual repeated executions.
 
+**Verification.** A MariaDB 11.4.5 general log of a 30-Flow
+`ClusterBenchmarkIT` run with Vert.x 4.5.38 confirmed the command order per
+connection for winning and losing claims and both kinds of checkpoint.
+The measured workload produced 30 wins, 45 zero-row losses, 60 intermediate
+saves and 30 final saves. The log shows a prepare, execute and close for
+each prepared statement. The round-trip estimates above count replies, not
+TCP packets. The first-write failure, expiry vote, voter deletion and
+`listRunning` paths were checked against source only. Recheck the templates
+and call order when these implementations change.
+
 ### Shared envelope for guarded transactions
 
 Start each guarded attempt with these three commands, then run its numbered body.
 
 ```sql
+-- Keep later writes uncommitted even if the server silently rolls back the transaction.
 SET autocommit = 0;
 
+-- Start the explicit transaction through Vert.x.
 BEGIN;
 
+-- Mark this transaction so a hidden rollback can be detected before commit.
 SAVEPOINT flower_tx_guard;
 ```
 
 On success, finish with these commands.
 
 ```sql
+-- Check that the original transaction survived. A rollback would have erased this marker.
 RELEASE SAVEPOINT flower_tx_guard;
 
+-- Commit the verified transaction immediately after releasing the guard.
 COMMIT;
 
+-- Restore the pooled session's default mode after the commit succeeds.
 SET autocommit = 1;
 ```
 
@@ -197,15 +263,19 @@ On ordinary body failure, including a claim that updated zero rows, stop the
 body immediately and use this sequence instead.
 
 ```sql
+-- Ask Vert.x to roll back the failed attempt.
 ROLLBACK;
 
+-- Confirm rollback directly on the session even if the driver's rollback failed.
 ROLLBACK;
 
+-- Restore autocommit only after the server acknowledges the cleanup rollback.
 SET autocommit = 1;
 ```
 
-The first rollback ends the driver transaction. The second confirms cleanup on
-the connection. If cleanup cannot be confirmed, the guard discards the connection.
+The first rollback asks the driver to end the transaction. The second confirms
+cleanup on the connection. If cleanup cannot be confirmed, the guard attempts
+to discard the connection and does not return it to the pool.
 A lost commit acknowledgement can leave the outcome unknown. A later rollback
 cannot undo an already committed transaction. Store writes also have a nested
 `flower_store_hook` savepoint, shown in place below.
@@ -217,68 +287,82 @@ resource has a null lock. The first three reads after its insert load the new
 resource. The remaining reads and update belong to `lockResource`.
 
 ```sql
+-- Store version 1 and obtain the generated Flow key for the resource.
 INSERT INTO `flower_flow` (flow_id, flow_type_name, `status`, `version`, `at`, execute_at,
     `checkpoint`, failure, created_at, updated_at)
 VALUES (?, ?, ?, 1, ?, ?, ?, ?, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3));
 
+-- Mark the start of the creation hook so a rollback inside it can be detected.
 SAVEPOINT flower_store_hook;
 
+-- Create an unowned resource using the new Flow key as its ID.
 INSERT INTO `flocker_resource` (resource_id, lock_id) VALUES (?, ?);
 
+-- Read back the initial owner and generation for createResource's result.
 SELECT resource_id, lock_id, ownership_generation
 FROM `flocker_resource`
 WHERE resource_id IN (?)
 ORDER BY resource_id
 LOCK IN SHARE MODE;
 
+-- Load the new resource's child edges for the result. A Flow has none.
 SELECT parent_resource_id, child_resource_id
 FROM `flocker_parenthood`
 WHERE parent_resource_id IN (?)
 ORDER BY parent_resource_id, child_resource_id
 LOCK IN SHARE MODE;
 
+-- Load its parent edges for the same result. The creator supplied no parents.
 SELECT parent_resource_id, child_resource_id
 FROM `flocker_parenthood`
 WHERE child_resource_id IN (?)
 ORDER BY child_resource_id, parent_resource_id
 LOCK IN SHARE MODE;
 
+-- Verify the creator's lock exists and hold a shared lock against deletion.
 SELECT lock_id FROM `flocker_lock` WHERE lock_id = ? LOCK IN SHARE MODE;
 
+-- Lock the resource and check that it is available to the creator.
 SELECT resource_id, lock_id, ownership_generation
 FROM `flocker_resource`
 WHERE resource_id IN (?)
 ORDER BY resource_id
 FOR UPDATE;
 
+-- Find descendants that lockResource would also have to claim.
 SELECT parent_resource_id, child_resource_id
 FROM `flocker_parenthood`
 WHERE parent_resource_id IN (?)
 ORDER BY parent_resource_id, child_resource_id
 LOCK IN SHARE MODE;
 
+-- Assign the creator's lock and advance the ownership generation.
 UPDATE `flocker_resource`
 SET lock_id = ?, ownership_generation = ownership_generation + 1
 WHERE resource_id IN (?);
 
+-- Reload the new generation for the creator's ownership token.
 SELECT resource_id, lock_id, ownership_generation
 FROM `flocker_resource`
 WHERE resource_id IN (?)
 ORDER BY resource_id
 LOCK IN SHARE MODE;
 
+-- Populate the locked resource's child list for the F-Locker result.
 SELECT parent_resource_id, child_resource_id
 FROM `flocker_parenthood`
 WHERE parent_resource_id IN (?)
 ORDER BY parent_resource_id, child_resource_id
 LOCK IN SHARE MODE;
 
+-- Populate its parent list to complete the F-Locker result.
 SELECT parent_resource_id, child_resource_id
 FROM `flocker_parenthood`
 WHERE child_resource_id IN (?)
 ORDER BY child_resource_id, parent_resource_id
 LOCK IN SHARE MODE;
 
+-- Verify that the transaction survived the creation hook.
 RELEASE SAVEPOINT flower_store_hook;
 ```
 
@@ -286,10 +370,13 @@ If the first write records failure, the store uses the same Flow insert with
 FAILED status, followed only by this hook. It skips all F-Locker SQL.
 
 ```sql
+-- Mark the start of the hook for a failure before the first save.
 SAVEPOINT flower_store_hook;
 
+-- Require the node row to still exist because this failure creates no resource to fence.
 UPDATE `ephemeral_node` SET fence_count = fence_count + 1 WHERE ephemeral_node_id = ?;
 
+-- Verify that the transaction survived the node check.
 RELEASE SAVEPOINT flower_store_hook;
 ```
 
@@ -298,6 +385,7 @@ RELEASE SAVEPOINT flower_store_hook;
 First page. The final parameter is the page size.
 
 ```sql
+-- Find the earliest due, supported, unowned Flows without reserving them.
 SELECT f.flow_key, f.flow_id, COALESCE(f.execute_at, CAST('1000-01-01 00:00:00.000' AS DATETIME(3)))
     AS due
 FROM `flower_flow` f
@@ -314,6 +402,7 @@ Subsequent page. Bind the previous page's last SQL-ordered due value twice,
 then its last key and the page size. Shuffling happens in memory.
 
 ```sql
+-- Continue strictly after the last SQL-ordered (due, flow_key) pair.
 SELECT f.flow_key, f.flow_id, COALESCE(f.execute_at, CAST('1000-01-01 00:00:00.000' AS DATETIME(3)))
     AS due
 FROM `flower_flow` f
@@ -335,19 +424,23 @@ The first parameter is the executor's lock ID. If the read finds no lock,
 stop and roll back. Bind the same lock ID and the candidate's resource ID to the update.
 
 ```sql
+-- Verify the executor's lock exists and hold a shared lock against deletion.
 SELECT lock_id FROM `flocker_lock` WHERE lock_id = ? LOCK IN SHARE MODE;
 
+-- Claim only an unowned resource and return its new generation in the update reply.
 UPDATE `flocker_resource`
 SET lock_id = ?, ownership_generation = LAST_INSERT_ID(ownership_generation + 1)
 WHERE resource_id = ?
 AND lock_id IS NULL;
 ```
 
-Zero affected rows ends the attempt with rollback. Otherwise the update reply
+Zero affected rows means the resource was already owned or no longer exists.
+Either case ends the attempt with rollback. Otherwise the update reply
 carries the generation through `LAST_INSERT_ID(expr)`. There is no additional
 generation query. Continue in the same transaction with the Flow key.
 
 ```sql
+-- Lock and load the checkpoint so the executor can verify the FlowId and RUNNING status.
 SELECT flow_id, flow_type_name, `status`, `version`, `at`, execute_at, `checkpoint`, failure
 FROM `flower_flow`
 WHERE flow_key = ?
@@ -363,20 +456,25 @@ The first read checks type, status and version. The fence binds the Flow key,
 lock ID and generation. Both updates must affect one row.
 
 ```sql
+-- Resolve the Flow key and check the stored type, status and version before the hook.
 SELECT flow_key, flow_type_name, `status`, `version`
 FROM `flower_flow`
 WHERE flow_id = ?;
 
+-- Mark the start of the checkpoint hook to detect a rollback during fencing.
 SAVEPOINT flower_store_hook;
 
+-- Require the exact owner and generation. The increment makes the check a write.
 UPDATE `flocker_resource`
 SET fence_count = fence_count + 1
 WHERE resource_id = ?
 AND lock_id = ?
 AND ownership_generation = ?;
 
+-- Check that the transaction survived fencing before writing the checkpoint.
 RELEASE SAVEPOINT flower_store_hook;
 
+-- Save the next checkpoint only if the same running version and type still match.
 UPDATE `flower_flow`
 SET `status` = ?, `version` = `version` + 1, `at` = ?, execute_at = ?, `checkpoint` = ?, failure =
     ?, updated_at = UTC_TIMESTAMP(3)
@@ -392,36 +490,45 @@ The client verifies the lock ID and generation from the resource read before
 deleting the resource. The final update binds FINISHED or FAILED as the status.
 
 ```sql
+-- Resolve the key and reject a stale or mismatched final write before deleting ownership.
 SELECT flow_key, flow_type_name, `status`, `version`
 FROM `flower_flow`
 WHERE flow_id = ?;
 
+-- Mark the start of the finalization hook to detect a rollback during deletion.
 SAVEPOINT flower_store_hook;
 
+-- Find parents that F-Locker must lock before deleting a child. A Flow has none.
 SELECT parent_resource_id, child_resource_id
 FROM `flocker_parenthood`
 WHERE child_resource_id IN (?)
 ORDER BY child_resource_id, parent_resource_id
 LOCK IN SHARE MODE;
 
+-- Lock the resource and read the owner and generation for the caller's token check.
 SELECT resource_id, lock_id, ownership_generation
 FROM `flocker_resource`
 WHERE resource_id IN (?)
 ORDER BY resource_id
 FOR UPDATE;
 
+-- Check that the resource is a leaf. F-Locker rejects deletion if any child exists.
 SELECT parent_resource_id, child_resource_id
 FROM `flocker_parenthood`
 WHERE parent_resource_id IN (?)
 ORDER BY parent_resource_id, child_resource_id
 LOCK IN SHARE MODE;
 
+-- Remove incoming parent edges. For a Flow this normally deletes zero rows.
 DELETE FROM `flocker_parenthood` WHERE child_resource_id = ?;
 
+-- Remove the verified resource so the finished Flow can no longer be acquired.
 DELETE FROM `flocker_resource` WHERE resource_id = ?;
 
+-- Check that the deletion survived before recording the terminal state.
 RELEASE SAVEPOINT flower_store_hook;
 
+-- Persist FINISHED or FAILED only if the running version and type still match.
 UPDATE `flower_flow`
 SET `status` = ?, `version` = `version` + 1, `at` = ?, execute_at = ?, `checkpoint` = ?, failure =
     ?, updated_at = UTC_TIMESTAMP(3)
@@ -438,47 +545,55 @@ already released. Otherwise the unlock increments the generation, then reloads
 the resource.
 
 ```sql
+-- Reject a stale release before it can unlock a newer owner's resource.
 UPDATE `flocker_resource`
 SET fence_count = fence_count + 1
 WHERE resource_id = ?
 AND lock_id = ?
 AND ownership_generation = ?;
 
+-- Lock the resource and read its current owner for the subtree unlock.
 SELECT resource_id, lock_id, ownership_generation
 FROM `flocker_resource`
 WHERE resource_id IN (?)
 ORDER BY resource_id
 FOR UPDATE;
 
+-- Discover any descendants that must be unlocked with this resource.
 SELECT parent_resource_id, child_resource_id
 FROM `flocker_parenthood`
 WHERE parent_resource_id IN (?)
 ORDER BY parent_resource_id, child_resource_id
 LOCK IN SHARE MODE;
 
+-- Check for a locked parent outside the release set that would forbid unlocking.
 SELECT parent_resource_id, child_resource_id
 FROM `flocker_parenthood`
 WHERE child_resource_id IN (?)
 ORDER BY child_resource_id, parent_resource_id
 LOCK IN SHARE MODE;
 
+-- Clear this owner's lock and invalidate the old token by advancing the generation.
 UPDATE `flocker_resource`
 SET lock_id = NULL, ownership_generation = ownership_generation + 1
 WHERE lock_id = ?
 AND resource_id IN (?);
 
+-- Reload the unlocked resource and its new generation for the result.
 SELECT resource_id, lock_id, ownership_generation
 FROM `flocker_resource`
 WHERE resource_id IN (?)
 ORDER BY resource_id
 LOCK IN SHARE MODE;
 
+-- Populate the returned resource's child list after unlocking.
 SELECT parent_resource_id, child_resource_id
 FROM `flocker_parenthood`
 WHERE parent_resource_id IN (?)
 ORDER BY parent_resource_id, child_resource_id
 LOCK IN SHARE MODE;
 
+-- Populate its parent list after unlocking.
 SELECT parent_resource_id, child_resource_id
 FROM `flocker_parenthood`
 WHERE child_resource_id IN (?)
@@ -489,18 +604,22 @@ LOCK IN SHARE MODE;
 ### 7. Register an executor · guarded
 
 ```sql
+-- Register the application's node ID with the initial heartbeat and voting configuration.
 INSERT INTO `ephemeral_node` (ephemeral_node_id, owner_entity_id, voting, config, heartbeat_version,
     last_heartbeat_at)
 VALUES (?, ?, ?, ?, 0, ?);
 
+-- Create the executor's lock and obtain its generated ID from the insert reply.
 INSERT INTO `flocker_lock` () VALUES ();
 
+-- Link this node instance to its lock so either cleanup path can find it.
 INSERT INTO `cluster_executor_node` (ephemeral_node_id, lock_id) VALUES (?, ?);
 ```
 
 ### 8. Heartbeat · standalone
 
 ```sql
+-- Advance the heartbeat version and timestamp so old expiry votes no longer match.
 UPDATE `ephemeral_node`
 SET heartbeat_version = heartbeat_version + 1, last_heartbeat_at = ?
 WHERE ephemeral_node_id = ?;
@@ -509,6 +628,7 @@ WHERE ephemeral_node_id = ?;
 ### 9. Read the voter snapshot · standalone
 
 ```sql
+-- Read nodes and their votes together, including nodes with no votes.
 SELECT n.ephemeral_node_id, n.owner_entity_id, n.voting, n.config, n.heartbeat_version,
     n.last_heartbeat_at, m.marked_node_id, m.marker_node_id, m.observed_version, m.elapsed_ms,
     m.marked_at
@@ -519,6 +639,7 @@ LEFT JOIN `ephemeral_node_mark` m ON m.marked_node_id = n.ephemeral_node_id;
 ### 10. Record an expiry vote · standalone
 
 ```sql
+-- Record or replace this voter's observation for the suspected node and heartbeat version.
 INSERT INTO `ephemeral_node_mark` (marked_node_id, marker_node_id, observed_version, elapsed_ms,
     marked_at)
 VALUES (?, ?, ?, ?, ?)
@@ -533,6 +654,7 @@ Otherwise bind the node ID, observed heartbeat version twice, live voter IDs
 and required quorum. If the query returns no row, roll back.
 
 ```sql
+-- Lock the target only if its heartbeat is unchanged and enough live voters agree.
 SELECT n.ephemeral_node_id
 FROM `ephemeral_node` n
 WHERE n.ephemeral_node_id = ?
@@ -549,12 +671,14 @@ FOR UPDATE;
 skip the rest of the shared cleanup.
 
 ```sql
+-- Serialize cleanup on the mapping and find the instance's lock if it still exists.
 SELECT lock_id FROM `cluster_executor_node` WHERE ephemeral_node_id = ? FOR UPDATE;
 ```
 
 If the mapping exists, read all resources held by its lock.
 
 ```sql
+-- Lock the resources held by this instance in ID order before releasing them.
 SELECT resource_id
 FROM `flocker_resource`
 WHERE lock_id = ?
@@ -565,23 +689,27 @@ FOR UPDATE;
 Only for a nonempty result, clear and reload the returned resource IDs.
 
 ```sql
+-- Release the selected holdings and invalidate all their old ownership tokens.
 UPDATE `flocker_resource`
 SET lock_id = NULL, ownership_generation = ownership_generation + 1
 WHERE lock_id = ?
 AND resource_id IN (?);
 
+-- Reload the released resources and generations for unlockAll's result.
 SELECT resource_id, lock_id, ownership_generation
 FROM `flocker_resource`
 WHERE resource_id IN (?)
 ORDER BY resource_id
 LOCK IN SHARE MODE;
 
+-- Load child edges for the resources returned by unlockAll.
 SELECT parent_resource_id, child_resource_id
 FROM `flocker_parenthood`
 WHERE parent_resource_id IN (?)
 ORDER BY parent_resource_id, child_resource_id
 LOCK IN SHARE MODE;
 
+-- Load parent edges to complete the unlockAll result.
 SELECT parent_resource_id, child_resource_id
 FROM `flocker_parenthood`
 WHERE child_resource_id IN (?)
@@ -593,8 +721,10 @@ For an existing mapping, delete it and the lock even if no resources were held.
 Local loss and normal shutdown finish here. Voters delete the Ephemra node row separately.
 
 ```sql
+-- Remove the mapping so a second cleanup sees that this instance was handled.
 DELETE FROM `cluster_executor_node` WHERE ephemeral_node_id = ?;
 
+-- Delete the executor's lock so future claims cannot use it.
 DELETE FROM `flocker_lock` WHERE lock_id = ?;
 ```
 
@@ -603,8 +733,10 @@ even if local loss had already removed the executor mapping. All voter steps
 share one commit.
 
 ```sql
+-- Remove votes both by this node and against it.
 DELETE FROM `ephemeral_node_mark` WHERE marked_node_id = ? OR marker_node_id = ?;
 
+-- Remove the expired instance in the same transaction as voter cleanup.
 DELETE FROM `ephemeral_node` WHERE ephemeral_node_id = ?;
 ```
 
@@ -614,6 +746,7 @@ Compare the returned rows to local reservations. Each orphan starts a separate
 release transaction as shown under 6 and 14.
 
 ```sql
+-- Find this lock's holdings and generations for comparison with local reservations.
 SELECT r.resource_id, r.ownership_generation, f.flow_id
 FROM `flocker_resource` r
 JOIN `flower_flow` f ON f.flow_key = r.resource_id
@@ -623,6 +756,7 @@ WHERE r.lock_id = ?;
 ### 15. Retrieve a Flow by ID · standalone
 
 ```sql
+-- Load the stored state by FlowId even if the Flow has already finished.
 SELECT flow_id, flow_type_name, `status`, `version`, `at`, execute_at, `checkpoint`, failure
 FROM `flower_flow`
 WHERE flow_id = ?;
@@ -631,6 +765,7 @@ WHERE flow_id = ?;
 ### 16. List running Flows · standalone
 
 ```sql
+-- Return all RUNNING records, including owned Flows and those not yet due.
 SELECT flow_id, flow_type_name, `status`, `version`, `at`, execute_at, `checkpoint`, failure
 FROM `flower_flow`
 WHERE `status` = 'RUNNING';
