@@ -49,7 +49,11 @@ executor.shutdown().join();                       // then close the pool
 - **Starting.** `executor.start(flow)` starts a Flow, and its first save creates it, owned by this process. A
   clustered Flow started with the engine's own `runFlow` is refused (`UnmanagedStartException`).
 - **Pick-up.** Each process polls for due, RUNNING Flows of its FlowTypes that nobody owns. It acquires them and
-  resumes them from their last checkpoint.
+  resumes them from their last checkpoint. It reads them a page at a time in due order, and by default tries each
+  page's in random order, so processes polling together don't all try the same Flows in turn. A Flow due later may
+  then go before others of its page. `shufflePickUpPage(false)` tries them in due order instead. When 2,000 Flows
+  were due at once, that meant fewer lost attempts and lock waits, and no clear difference in throughput (see
+  [the comparison](docs/benchmark-comparison.md)): measure your own workload.
 - **Release.** A Flow is released when its execution ends without finishing it, and on shutdown. A periodic sweep
   releases anything the process's lock still holds without an execution.
 - **Shutdown** stops new work, stops the Flows' scheduler, drains and releases, then closes the Ephemra node. Close

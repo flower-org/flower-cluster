@@ -49,6 +49,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -64,6 +65,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.annotation.Nullable;
@@ -154,6 +156,8 @@ public final class ClusterExecutor {
   private final Set<Class<?>> flowTypes;
   private final List<String> flowTypeNames;
   private final int pickUpPageSize;
+  /** Shuffles a page's candidates; null to try them in due order. */
+  @Nullable private final Supplier<? extends Random> pageShuffle;
   private final String pickUpFirstSql;
   private final String pickUpNextSql;
   private final String sweepSql;
@@ -247,6 +251,7 @@ public final class ClusterExecutor {
     flowTypes = Set.copyOf(builder.flowTypes);
     flowTypeNames = Collections.unmodifiableList(names);
     pickUpPageSize = builder.pickUpPageSize;
+    pageShuffle = builder.shufflePickUpPage ? builder.pageRandom : null;
 
     // Due candidates nobody owns, in a total order (due time, then flow_key), read a page at a time from where
     // the last page ended: candidates skipped in Java (deferred, reserved) never hide the ones after them
@@ -848,8 +853,8 @@ public final class ClusterExecutor {
    * null, reserves and starts acquiring up to {@code capacity} of them, and goes on to the next page while there's
    * capacity left and the page was full.
    *
-   * <p>A page's candidates are tried in random order: executors polling together read the same page, and would
-   * otherwise race each other for its Flows one by one. The next page still starts after the last row as read.
+   * <p>A page's candidates are tried in random order, or in due order: see {@link Builder#shufflePickUpPage}. Either
+   * way the next page starts after the last row as read.
    */
   private Future<Void> pickUpPage(
       Node current,
@@ -873,19 +878,25 @@ public final class ClusterExecutor {
               int left = capacity;
               LocalDateTime lastDue = null;
               long lastKey = 0;
-              List<Row> candidates = new ArrayList<>(rows.size());
+              Row last = null;
+              List<Row> shuffled = pageShuffle == null ? null : new ArrayList<>(rows.size());
               for (Row row : rows) {
-                candidates.add(row);
+                last = row;
+                if (shuffled != null) {
+                  shuffled.add(row);
+                }
               }
-              if (!candidates.isEmpty()) {
-                // Before shuffling: a cursor from any other row would skip candidates, or read them again
-                Row last = candidates.get(candidates.size() - 1);
+              if (last != null) {
+                // The last as read, whatever the order they're tried in: a cursor from any other row would skip
+                // candidates, or read them again
                 lastDue = last.getLocalDateTime("due");
                 lastKey = last.getLong("flow_key");
               }
-              Collections.shuffle(candidates, ThreadLocalRandom.current());
+              if (shuffled != null && pageShuffle != null) {
+                Collections.shuffle(shuffled, pageShuffle.get());
+              }
               Instant now = Instant.now();
-              for (Row row : candidates) {
+              for (Row row : shuffled != null ? shuffled : rows) {
                 if (left > 0 && eligible(row.getString("flow_id"), now)) {
                   Reservations.Reservation reservation = reservations.tryReserve(row.getString("flow_id"));
                   if (reservation != null) {
@@ -1293,9 +1304,15 @@ public final class ClusterExecutor {
     private Duration sweepInterval = Duration.ofMinutes(1);
     private Duration drainTimeout = Duration.ofSeconds(30);
     private Duration unresumableBackoff = Duration.ofMinutes(5);
+    /** {@link #shufflePickUpPage}'s default. */
+    static final boolean SHUFFLE_PICK_UP_PAGE = true;
+
     private int maxRunning = 1_000;
     private int releaseAttempts = 10;
     private int pickUpPageSize = 100;
+    private boolean shufflePickUpPage = SHUFFLE_PICK_UP_PAGE;
+    /** Asked for each page: a {@link ThreadLocalRandom} belongs to the thread using it. */
+    private Supplier<? extends Random> pageRandom = ThreadLocalRandom::current;
     private Set<Checkpoint> checkpoints = FlowerPersistence.DEFAULT_CHECKPOINTS;
     private Clock clock = Clock.systemUTC();
     private RetryPolicy retry = RetryPolicy.DEFAULT;
@@ -1444,6 +1461,25 @@ public final class ClusterExecutor {
     /** How many candidates pick-up reads per query; it reads more pages while it has capacity. Defaults to 100. */
     public Builder pickUpPageSize(int value) {
       pickUpPageSize = requirePositive(value, "pickUpPageSize");
+      return this;
+    }
+
+    /**
+     * Whether pick-up tries each page's candidates in random order, rather than in due order, those due together by
+     * their row key. Defaults to true. Executors polling together read the same pages, so in due order they try the
+     * same Flows at the same time. Shuffled, each page is still tried before the next, but within one a Flow due
+     * later may go first. Which one contends less depends on how Flows become due: when 2,000 were due at once, due
+     * order did, with no clear difference in throughput (see docs/benchmark-comparison.md). Measure it with your own
+     * workload. Changes nothing else: what's read, how much, and how a Flow is acquired and owned are the same.
+     */
+    public Builder shufflePickUpPage(boolean value) {
+      shufflePickUpPage = value;
+      return this;
+    }
+
+    /** For tests: what shuffles each page, e.g. a seeded {@link Random}, in place of {@link ThreadLocalRandom}. */
+    Builder pageRandom(Supplier<? extends Random> value) {
+      pageRandom = Objects.requireNonNull(value, "pageRandom");
       return this;
     }
 

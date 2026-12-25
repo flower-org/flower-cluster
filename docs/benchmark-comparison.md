@@ -103,5 +103,31 @@ benchmark assertion. B1822's 8.8 Flows/s came as the host's load rose. It's kept
 - 150 Flows drain in 4 to 17 seconds, less than one executor's capacity each: a burst, not a sustained rate.
   Don't compare their Flows/s with the 2,000-Flow trials'.
 - 20 connections has two pairs, 182 has three trials a version, on a host doing other work.
-- The conditional UPDATE was never measured without the shuffle.
+- The conditional UPDATE wasn't measured without the shuffle here; the next section does.
 - MySQL and Galera passed the integration tests, but weren't benchmarked.
+
+# Conditional acquisition with and without the shuffle, 25 December 2026
+
+The conditional `UPDATE` alone, trying a page's candidates in due order, against the same with the shuffle
+(`1807ab8`). 2,000 Flows, four executors, 20 connections each, on the same MariaDB and settings as above. One warm-up
+trial, not counted, then three pairs in alternating order. No step was repeated and no executor lost its node.
+
+| Trial | Version | Flows/s | p95 s | p99 s | Attempts per win | Mean acquisition body ms | Lock waits | Lock wait s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| C20w | conditional, warm-up | 26.8 | 67.5 | 71.9 | 3.13 | 240 | 1004 | 57.5 |
+| C201 | conditional | 34.1 | 53.8 | 57.0 | 3.09 | 190 | 1064 | 46.3 |
+| D201 | shuffle+conditional | 36.7 | 50.5 | 53.5 | 3.35 | 173 | 1415 | 58.3 |
+| D202 | shuffle+conditional | 32.1 | 59.6 | 61.3 | 3.27 | 205 | 1292 | 59.5 |
+| C202 | conditional | 37.2 | 50.1 | 52.5 | 3.17 | 179 | 1147 | 50.6 |
+| C203 | conditional | 37.7 | 49.6 | 52.1 | 3.00 | 178 | 1033 | 42.2 |
+| D203 | shuffle+conditional | 36.2 | 52.1 | 54.3 | 3.32 | 180 | 1290 | 54.9 |
+
+- **The shuffle made contention worse.** It had more attempts and more lock waits in every pair: medians of 6,641
+  attempts against 6,176, and 1,292 lock waits against 1,064, for 58.3 s of waiting against 46.3 s.
+- **It wasn't faster.** The medians are 36.2 Flows/s with it and 37.2 without. It won the first pair and lost the
+  other two, so the difference in throughput is within the noise.
+- **Decision: configurable.** This is one workload, a burst of Flows all due at once; others may favour either order.
+  `ClusterExecutor.builder(...).shufflePickUpPage(false)` tries a page's Flows in due order. The default stays `true`,
+  random order. `FLOWER_BENCHMARK_SHUFFLE` compares the two with one build.
+
+The host had other work during the trials. MySQL and Galera weren't benchmarked.

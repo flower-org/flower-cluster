@@ -346,6 +346,11 @@ acquisition counters against `ACQUIRED` acquisitions. Set `FLOWER_BENCHMARK_OBSE
 without observers, as every run before them did. Compare the two for the observers' cost; with
 observers, numbers aren't strictly comparable with older runs. Seeders are never observed.
 
+Set `FLOWER_BENCHMARK_SHUFFLE=1` for the competing executors to try each pick-up page's Flows in random
+order, or `0` for due order. Unset, they use the executor's default, random. Each report says which it
+used, so the two can be compared with one build. Earlier reports don't say: due order up to `30a5e39`,
+random from `99fae61`.
+
 Run from the Poplavok root against a scratch database. The test drops and recreates tables with the
 `cluster_bench_` prefix. Configure `FLOWER_MYSQL_DATABASE`, `FLOWER_MYSQL_USER` and
 `FLOWER_MYSQL_PASSWORD` if they differ from the test defaults. Set `FLOWER_MYSQL_PORT` for the first

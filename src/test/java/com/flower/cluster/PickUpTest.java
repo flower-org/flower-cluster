@@ -1,9 +1,9 @@
 package com.flower.cluster;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
@@ -19,21 +19,24 @@ import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 /**
- * Pick-up's paging, capacity and accounting, with its candidates tried in random order within a page. Without a
- * database: {@link FakeDatabase} answers the candidate query, and holds each acquisition at its connection's
- * checkout until the test fails it. No assertion depends on the order the shuffle gives.
+ * Pick-up's paging, order, capacity and accounting, with each page's candidates tried in due order and in random
+ * order. Without a database: {@link FakeDatabase} answers the candidate query, and holds each acquisition at its
+ * connection's checkout until the test fails it. The random order is a seeded one, so each test knows it.
  *
  * <p>That executors racing for the same Flows own each exclusively is the database's doing: {@code
  * ClusterExecutorIT.manyFlowsUnderContentionEachFinishOnce}.
@@ -41,193 +44,280 @@ import org.junit.jupiter.api.Test;
 public class PickUpTest {
   private static final ClusterExecutor.Node NODE = new ClusterExecutor.Node("node", 7);
   private static final LocalDateTime DUE = LocalDateTime.of(2026, 1, 1, 0, 0);
+  private static final long SEED = 42;
 
-  private final FakeDatabase database = new FakeDatabase();
-  private final RecordingClusterObserver observer = new RecordingClusterObserver();
-  private final List<ClusterExecutor> executors = new ArrayList<>();
-
-  @AfterEach
-  void shutDown() throws Exception {
-    database.failAcquisitions();
-    for (ClusterExecutor executor : executors) {
-      executor.shutdown().get(30, TimeUnit.SECONDS);
+  /** {@code shufflePickUpPage(false)}. */
+  @Nested
+  class DueOrder extends Cases {
+    DueOrder() {
+      super(false);
     }
-  }
 
-  @Test
-  void everyCandidateIsTriedOnceAcrossPages() {
-    // Three to a due time, so pages of 4 end within one: the cursor needs both its parts
-    database.candidates(10, i -> DUE.plusSeconds(i / 3));
-    ClusterExecutor executor = executor(100, 4);
-    executor.pickUp(NODE);
-
-    // Each page starts after the last row of the one before, as read, whatever order that one was tried in
-    assertEquals(List.of("first", "after 4", "after 8"), database.pages);
-    assertEquals(10, database.checkouts.size());
-    assertRound(executor, 10, 10, false);
-    assertTried(flowIds(1, 10));
-  }
-
-  @Test
-  void pagingIsUnaffectedByTheShuffleRoundAfterRound() {
-    database.candidates(30, i -> DUE.plusSeconds(i / 4));
-    ClusterExecutor executor = executor(100, 7);
-    for (int round = 1; round <= 50; round++) {
-      database.pages.clear();
+    @Test
+    void neverAsksForRandomness() {
+      database.candidates(8, i -> DUE.plusSeconds(i));
+      ClusterExecutor executor =
+          start(
+              builder(100, 4)
+                  .shufflePickUpPage(false)
+                  .pageRandom(
+                      () -> {
+                        throw new AssertionError("shuffled");
+                      }));
       executor.pickUp(NODE);
-      assertEquals(List.of("first", "after 7", "after 14", "after 21", "after 28"), database.pages);
+      assertRound(executor, 8, 8, false);
+      assertEquals(flowIds(1, 8), tried());
+    }
+  }
+
+  /** {@code shufflePickUpPage(true)}. */
+  @Nested
+  class RandomOrder extends Cases {
+    RandomOrder() {
+      super(true);
+    }
+
+    /** Without the option set: shuffled by the given source, so not in due order. */
+    @Test
+    void isTheDefault() {
+      database.candidates(10, i -> DUE.plusSeconds(i));
+      Random random = new Random(SEED);
+      ClusterExecutor executor = start(builder(100, 10).pageRandom(() -> random));
+      executor.pickUp(NODE);
+
+      assertRound(executor, 10, 10, false);
+      List<String> shuffled = flowIds(1, 10);
+      Collections.shuffle(shuffled, new Random(SEED));
+      assertNotEquals(flowIds(1, 10), shuffled, "this seed doesn't shuffle: use another");
+      assertEquals(shuffled, tried());
+    }
+
+    /** With the source it has in production: every candidate still tried once, in whatever order. */
+    @Test
+    void worksWithItsOwnRandomness() {
+      database.candidates(10, i -> DUE);
+      ClusterExecutor executor = start(builder(100, 4));
+      executor.pickUp(NODE);
+
+      assertEquals(List.of("first", "after 4", "after 8"), database.pages);
+      assertRound(executor, 10, 10, false);
+      assertEquals(10, tried().size());
+      assertEquals(new HashSet<>(flowIds(1, 10)), new HashSet<>(tried()));
+    }
+  }
+
+  /** What holds in either order. */
+  abstract static class Cases {
+    private final boolean shuffle;
+    final FakeDatabase database = new FakeDatabase();
+    final RecordingClusterObserver observer = new RecordingClusterObserver();
+    private final List<ClusterExecutor> executors = new ArrayList<>();
+    /** Gives what the executor's own source gives: both are seeded alike, and asked for the same pages in turn. */
+    private final Random expected = new Random(SEED);
+
+    Cases(boolean shuffle) {
+      this.shuffle = shuffle;
+    }
+
+    @AfterEach
+    void shutDown() throws Exception {
       database.failAcquisitions();
-      assertEquals(round, executor.pickUpRounds());
-      List<ClusterObserver.Acquisition> all = observer.of(ClusterObserver.Acquisition.class);
-      List<String> tried =
-          all.subList((round - 1) * 30, all.size()).stream()
-              .map(ClusterObserver.Acquisition::flowId)
-              .collect(Collectors.toList());
-      assertEquals(30, tried.size());
-      assertEquals(flowIds(1, 30), new HashSet<>(tried));
+      for (ClusterExecutor executor : executors) {
+        executor.shutdown().get(30, TimeUnit.SECONDS);
+      }
+    }
+
+    @Test
+    void everyCandidateIsTriedOnceAcrossPages() {
+      // Three to a due time, so pages of 4 end within one: the cursor needs both its parts
+      database.candidates(10, i -> DUE.plusSeconds(i / 3));
+      ClusterExecutor executor = executor(100, 4);
+      executor.pickUp(NODE);
+
+      // Each page starts after the last row of the one before, as read, whatever order that one was tried in
+      assertEquals(List.of("first", "after 4", "after 8"), database.pages);
+      assertEquals(10, database.checkouts.size());
+      assertRound(executor, 10, 10, false);
+      assertTried(flowIds(1, 10), inOrder(flowIds(1, 4), flowIds(5, 8), flowIds(9, 10)));
+    }
+
+    @Test
+    void everyRoundTriesEveryCandidate() {
+      database.candidates(30, i -> DUE.plusSeconds(i / 4));
+      ClusterExecutor executor = executor(100, 7);
+      for (int round = 1; round <= 5; round++) {
+        database.pages.clear();
+        executor.pickUp(NODE);
+        assertEquals(List.of("first", "after 7", "after 14", "after 21", "after 28"), database.pages);
+        database.failAcquisitions();
+        assertEquals(round, executor.pickUpRounds());
+        // Each page shuffled anew
+        assertEquals(
+            inOrder(flowIds(1, 7), flowIds(8, 14), flowIds(15, 21), flowIds(22, 28), flowIds(29, 30)),
+            tried().subList((round - 1) * 30, tried().size()));
+      }
+    }
+
+    @Test
+    void aFullLastPageIsFollowedByAnEmptyOne() {
+      database.candidates(8, i -> DUE);
+      ClusterExecutor executor = executor(100, 4);
+      executor.pickUp(NODE);
+
+      assertEquals(List.of("first", "after 4", "after 8"), database.pages);
+      assertRound(executor, 8, 8, false);
+      assertTried(flowIds(1, 8), inOrder(flowIds(1, 4), flowIds(5, 8)));
+    }
+
+    @Test
+    void noMoreThanTheCapacityIsTriedFromAPage() {
+      database.candidates(10, i -> DUE.plusSeconds(i));
+      ClusterExecutor executor = executor(3, 10);
+      executor.pickUp(NODE);
+
+      assertEquals(3, executor.reservedFlows());
+      assertEquals(List.of("first"), database.pages);
+      assertRound(executor, 10, 3, true);
+      assertTried(flowIds(1, 3), inOrder(flowIds(1, 10)).subList(0, 3));
+    }
+
+    @Test
+    void theCapacityLeftCarriesOverToTheNextPage() {
+      database.candidates(20, i -> DUE.plusSeconds(i));
+      ClusterExecutor executor = executor(6, 4);
+      executor.pickUp(NODE);
+
+      assertEquals(6, executor.reservedFlows());
+      assertEquals(List.of("first", "after 4"), database.pages);
+      assertRound(executor, 8, 6, true);
+      // The first page whole, and two of the second: due order holds between pages
+      assertTried(flowIds(1, 6), inOrder(flowIds(1, 4), flowIds(5, 8)).subList(0, 6));
+      assertEquals(Set.copyOf(flowIds(1, 4)), Set.copyOf(tried().subList(0, 4)));
+    }
+
+    @Test
+    void skippedCandidatesTakeNoCapacity() {
+      database.candidates(8, i -> DUE.plusSeconds(i));
+      ClusterExecutor executor = executor(5, 4);
+      // Reserved already, which takes one of the 5; and run here by an execution, which takes none
+      Reservations.Reservation reserved = executor.reservations().tryReserve("flow-2");
+      assertNotNull(reserved);
+      executor.executionReserved("flow-4");
+      executor.executionReserved("flow-5");
+      executor.pickUp(NODE);
+
+      // Of the second page's three left, two fit
+      assertEquals(5, executor.reservedFlows());
+      assertRound(executor, 8, 4, true);
+      List<String> eligible = inOrder(flowIds(1, 4), flowIds(5, 8));
+      eligible.removeAll(List.of("flow-2", "flow-4", "flow-5"));
+      assertTried(List.of("flow-1", "flow-3", "flow-6", "flow-7"), eligible.subList(0, 4));
+      executor.reservations().remove(reserved);
+    }
+
+    @Test
+    void aPageOfOnlySkippedCandidatesDoesntHideTheNext() {
+      database.candidates(3, i -> DUE);
+      ClusterExecutor executor = executor(1, 2);
+      executor.executionReserved("flow-1");
+      executor.executionReserved("flow-2");
+      executor.pickUp(NODE);
+
+      assertEquals(List.of("first", "after 2"), database.pages);
+      assertRound(executor, 3, 1, true);
+      assertEquals(List.of("flow-3"), tried());
+    }
+
+    @Test
+    void noCandidates() {
+      ClusterExecutor executor = executor(5, 4);
+      executor.pickUp(NODE);
+
+      assertEquals(List.of("first"), database.pages);
+      assertRound(executor, 0, 0, false);
+      assertEquals(List.of(), tried());
+    }
+
+    @Test
+    void pagesOfOneKeepDueOrder() {
+      database.candidates(3, i -> DUE.plusSeconds(i));
+      ClusterExecutor executor = executor(100, 1);
+      executor.pickUp(NODE);
+
+      assertEquals(List.of("first", "after 1", "after 2", "after 3"), database.pages);
+      assertRound(executor, 3, 3, false);
+      assertEquals(flowIds(1, 3), tried());
+    }
+
+    private ClusterExecutor executor(int maxRunning, int pageSize) {
+      Random random = new Random(SEED);
+      return start(builder(maxRunning, pageSize).shufflePickUpPage(shuffle).pageRandom(() -> random));
+    }
+
+    ClusterExecutor.Builder builder(int maxRunning, int pageSize) {
+      return ClusterExecutor.builder(database.pool, "unit")
+          .flowTypes(ClusterItFlow.class)
+          .drainTimeout(Duration.ofSeconds(5))
+          .maxRunning(maxRunning)
+          .pickUpPageSize(pageSize)
+          .clusterObserver(observer);
+    }
+
+    ClusterExecutor start(ClusterExecutor.Builder builder) {
+      ClusterExecutor executor = builder.build();
+      executors.add(executor);
+      return executor;
+    }
+
+    /** {@code pages}, one after the other, each in the order it should be tried in. Each call goes on from the last. */
+    @SafeVarargs
+    private List<String> inOrder(List<String>... pages) {
+      List<String> all = new ArrayList<>();
+      for (List<String> page : pages) {
+        List<String> ordered = new ArrayList<>(page);
+        if (shuffle) {
+          Collections.shuffle(ordered, expected);
+        }
+        all.addAll(ordered);
+      }
+      return all;
+    }
+
+    /** Exactly {@code inOrder} were tried, each once, in that order: {@code due}, if it's due order. */
+    private void assertTried(List<String> due, List<String> inOrder) {
+      assertEquals(inOrder, tried());
+      if (!shuffle) {
+        assertEquals(due, tried());
+      }
+    }
+
+    /** Ends the round's acquisitions, and checks what it reported: it completes only once they have. */
+    void assertRound(ClusterExecutor executor, int read, int reserved, boolean capacityFull) {
+      if (reserved > 0) {
+        assertEquals(0, executor.pickUpRounds(), "completed before its acquisitions");
+      }
+      database.failAcquisitions();
+      assertEquals(1, executor.pickUpRounds());
+      List<ClusterObserver.PickUpRound> rounds = observer.of(ClusterObserver.PickUpRound.class);
+      assertEquals(1, rounds.size());
+      ClusterObserver.PickUpRound round = rounds.get(0);
+      assertEquals(read, round.candidatesRead());
+      assertEquals(reserved, round.reserved());
+      assertEquals(0, round.acquired());
+      assertEquals(capacityFull, round.capacityFull());
+      assertNull(round.failure());
+    }
+
+    /** The FlowIds acquisitions were reported of, in the order they were tried: they're failed in that order. */
+    List<String> tried() {
+      return observer.of(ClusterObserver.Acquisition.class).stream()
+          .map(ClusterObserver.Acquisition::flowId)
+          .collect(Collectors.toList());
     }
   }
 
-  @Test
-  void aFullLastPageIsFollowedByAnEmptyOne() {
-    database.candidates(8, i -> DUE);
-    ClusterExecutor executor = executor(100, 4);
-    executor.pickUp(NODE);
-
-    assertEquals(List.of("first", "after 4", "after 8"), database.pages);
-    assertRound(executor, 8, 8, false);
-    assertTried(flowIds(1, 8));
-  }
-
-  @Test
-  void noMoreThanTheCapacityIsTriedFromAPage() {
-    database.candidates(10, i -> DUE.plusSeconds(i));
-    ClusterExecutor executor = executor(3, 10);
-    executor.pickUp(NODE);
-
-    assertEquals(3, executor.reservedFlows());
-    assertEquals(List.of("first"), database.pages);
-    assertRound(executor, 10, 3, true);
-    assertEquals(3, tried().size());
-    assertTrue(flowIds(1, 10).containsAll(tried()), tried().toString());
-  }
-
-  @Test
-  void theCapacityLeftCarriesOverToTheNextPage() {
-    database.candidates(20, i -> DUE.plusSeconds(i));
-    ClusterExecutor executor = executor(6, 4);
-    executor.pickUp(NODE);
-
-    assertEquals(6, executor.reservedFlows());
-    assertEquals(List.of("first", "after 4"), database.pages);
-    assertRound(executor, 8, 6, true);
-    // The first page whole, and two of the second: due order holds between pages
-    Set<String> tried = new HashSet<>(tried());
-    assertEquals(6, tried.size());
-    assertTrue(tried.containsAll(flowIds(1, 4)), tried.toString());
-    assertTrue(flowIds(1, 8).containsAll(tried), tried.toString());
-  }
-
-  @Test
-  void skippedCandidatesTakeNoCapacity() {
-    database.candidates(8, i -> DUE.plusSeconds(i));
-    ClusterExecutor executor = executor(5, 4);
-    // Reserved already, which takes one of the 5; and run here by an execution, which takes none
-    Reservations.Reservation reserved = executor.reservations().tryReserve("flow-2");
-    assertNotNull(reserved);
-    executor.executionReserved("flow-4");
-    executor.executionReserved("flow-5");
-    executor.pickUp(NODE);
-
-    // Of the second page's three left, two fit
-    assertEquals(5, executor.reservedFlows());
-    assertRound(executor, 8, 4, true);
-    Set<String> tried = new HashSet<>(tried());
-    assertEquals(4, tried.size());
-    assertTrue(tried.containsAll(Set.of("flow-1", "flow-3")), tried.toString());
-    assertTrue(Set.of("flow-1", "flow-3", "flow-6", "flow-7", "flow-8").containsAll(tried), tried.toString());
-    executor.reservations().remove(reserved);
-  }
-
-  @Test
-  void aPageOfOnlySkippedCandidatesDoesntHideTheNext() {
-    database.candidates(3, i -> DUE);
-    ClusterExecutor executor = executor(1, 2);
-    executor.executionReserved("flow-1");
-    executor.executionReserved("flow-2");
-    executor.pickUp(NODE);
-
-    assertEquals(List.of("first", "after 2"), database.pages);
-    assertRound(executor, 3, 1, true);
-    assertTried(Set.of("flow-3"));
-  }
-
-  @Test
-  void noCandidates() {
-    ClusterExecutor executor = executor(5, 4);
-    executor.pickUp(NODE);
-
-    assertEquals(List.of("first"), database.pages);
-    assertRound(executor, 0, 0, false);
-    assertTried(Set.of());
-  }
-
-  @Test
-  void pagesOfOneKeepDueOrder() {
-    database.candidates(3, i -> DUE.plusSeconds(i));
-    ClusterExecutor executor = executor(100, 1);
-    executor.pickUp(NODE);
-
-    assertEquals(List.of("first", "after 1", "after 2", "after 3"), database.pages);
-    assertRound(executor, 3, 3, false);
-    assertEquals(List.of("flow-1", "flow-2", "flow-3"), tried());
-  }
-
-  private ClusterExecutor executor(int maxRunning, int pageSize) {
-    ClusterExecutor executor =
-        ClusterExecutor.builder(database.pool, "unit")
-            .flowTypes(ClusterItFlow.class)
-            .drainTimeout(Duration.ofSeconds(5))
-            .maxRunning(maxRunning)
-            .pickUpPageSize(pageSize)
-            .clusterObserver(observer)
-            .build();
-    executors.add(executor);
-    return executor;
-  }
-
-  /** Ends the round's acquisitions, and checks what it reported: it completes only once they have. */
-  private void assertRound(ClusterExecutor executor, int read, int reserved, boolean capacityFull) {
-    if (reserved > 0) {
-      assertEquals(0, executor.pickUpRounds(), "completed before its acquisitions");
-    }
-    database.failAcquisitions();
-    assertEquals(1, executor.pickUpRounds());
-    List<ClusterObserver.PickUpRound> rounds = observer.of(ClusterObserver.PickUpRound.class);
-    assertEquals(1, rounds.size());
-    ClusterObserver.PickUpRound round = rounds.get(0);
-    assertEquals(read, round.candidatesRead());
-    assertEquals(reserved, round.reserved());
-    assertEquals(0, round.acquired());
-    assertEquals(capacityFull, round.capacityFull());
-    assertNull(round.failure());
-  }
-
-  /** The FlowIds acquisitions were reported of, in the order they were tried: they're failed in that order. */
-  private List<String> tried() {
-    return observer.of(ClusterObserver.Acquisition.class).stream()
-        .map(ClusterObserver.Acquisition::flowId)
-        .collect(Collectors.toList());
-  }
-
-  /** Exactly {@code expected} were tried, each once. */
-  private void assertTried(Set<String> expected) {
-    assertEquals(expected.size(), tried().size(), tried().toString());
-    assertEquals(expected, new HashSet<>(tried()));
-  }
-
-  private static Set<String> flowIds(int first, int last) {
-    return IntStream.rangeClosed(first, last).mapToObj(key -> "flow-" + key).collect(Collectors.toSet());
+  private static List<String> flowIds(int first, int last) {
+    return IntStream.rangeClosed(first, last).mapToObj(key -> "flow-" + key).collect(Collectors.toList());
   }
 
   private record Candidate(long key, LocalDateTime due) {}

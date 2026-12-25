@@ -68,6 +68,8 @@ import org.junit.jupiter.api.Timeout;
  *       database: not representative throughput
  *   <li>{@code FLOWER_BENCHMARK_LEAD_SECONDS}: from seeding's start to when every Flow is due, 120: seeding must
  *       finish, and the executors join, within it
+ *   <li>{@code FLOWER_BENCHMARK_SHUFFLE}: {@code 1} for the competing executors to try each pick-up page's Flows in
+ *       random order, {@code 0} for due order; the executor's default otherwise. The report says which
  *   <li>{@code FLOWER_BENCHMARK_OBSERVERS}: if {@code 0}, the competing executors run without observers, as every
  *       run did before them: compare the two for the observers' cost. Otherwise each has {@link
  *       BenchmarkObservers}, every module's, counting
@@ -120,6 +122,8 @@ public class ClusterBenchmarkIT {
   private static final EphemraConfig EPHEMRA = STRESS ? AGGRESSIVE : EphemraConfig.DEFAULTS;
   /** Whether the competing executors have observers: unless {@code FLOWER_BENCHMARK_OBSERVERS=0}. */
   private static final boolean OBSERVING = !"0".equals(System.getenv("FLOWER_BENCHMARK_OBSERVERS"));
+  /** The executor's own default, as {@code FLOWER_BENCHMARK_SHUFFLE} has it. */
+  private static final String SHUFFLE_DEFAULT = ClusterExecutor.Builder.SHUFFLE_PICK_UP_PAGE ? "1" : "0";
   /** How long the observers' window may stay open after the database's, for their counts to catch up. */
   private static final Duration OBSERVER_SETTLE = Duration.ofSeconds(5);
 
@@ -137,6 +141,11 @@ public class ClusterBenchmarkIT {
     assertTrue(
         heartbeatConnections >= 0 && heartbeatConnections < poolSize,
         "FLOWER_BENCHMARK_HEARTBEAT_POOL must be at least 0, and less than FLOWER_BENCHMARK_POOL");
+    String shuffleSetting = TestDatabases.env("FLOWER_BENCHMARK_SHUFFLE", SHUFFLE_DEFAULT);
+    assertTrue(
+        shuffleSetting.equals("0") || shuffleSetting.equals("1"),
+        "FLOWER_BENCHMARK_SHUFFLE must be 0 or 1, not " + shuffleSetting);
+    boolean shuffle = shuffleSetting.equals("1");
     long leadMillis = TimeUnit.SECONDS.toMillis(intEnv("FLOWER_BENCHMARK_LEAD_SECONDS", 120));
 
     List<MySQLConnectOptions> members = new ArrayList<>();
@@ -165,7 +174,7 @@ public class ClusterBenchmarkIT {
 
       // A Flow run without interruption: its version counts its committed checkpoints
       ClusterExecutor first =
-          executor(pool(vertx, members.get(0), poolSize, pools), null, null, "bench-seed-0", 1, 1, running);
+          executor(pool(vertx, members.get(0), poolSize, pools), null, null, "bench-seed-0", 1, 1, shuffle, running);
       FlowFuture<BenchFlow> reference = first.start(new BenchFlow(-1, 0));
       assertEquals("abc", reference.getFuture().get(60, TimeUnit.SECONDS).trail);
       long checkpointsPerFlow = Objects.requireNonNull(stored(first, reference.getFlowId().toString())).version();
@@ -177,7 +186,7 @@ public class ClusterBenchmarkIT {
       for (int from = 0; from < flowCount; from += PER_SEEDER) {
         seeders++;
         Pool seedPool = pool(vertx, members.get(seeders % members.size()), poolSize, pools);
-        ClusterExecutor seeder = executor(seedPool, null, null, "bench-seed-" + seeders, 1, 1, running);
+        ClusterExecutor seeder = executor(seedPool, null, null, "bench-seed-" + seeders, 1, 1, shuffle, running);
         for (int batch = from; batch < Math.min(flowCount, from + PER_SEEDER); batch += SEED_BATCH) {
           List<String> seeding = new ArrayList<>();
           for (int id = batch; id < Math.min(flowCount, batch + SEED_BATCH); id++) {
@@ -212,6 +221,7 @@ public class ClusterBenchmarkIT {
                 "bench-" + i,
                 capacity,
                 pageSize,
+                shuffle,
                 running);
         pickers.add(picker);
         joinedAs.add(Objects.requireNonNull(picker.currentNode()).nodeId());
@@ -316,6 +326,12 @@ public class ClusterBenchmarkIT {
           heartbeatConnections == 0
               ? "sharing each executor's pool"
               : "a pool of their own, " + heartbeatConnections + " of each executor's " + poolSize + " connections");
+      line(
+          report,
+          "pick-up order within a page: %s (FLOWER_BENCHMARK_SHUFFLE=%s%s)",
+          shuffle ? "random" : "due",
+          shuffleSetting,
+          System.getenv("FLOWER_BENCHMARK_SHUFFLE") == null ? ", the executor's default" : "");
       line(report, "seeding: %d ms, by %d seeders", seedingMillis, seeders);
       line(
           report,
@@ -437,6 +453,7 @@ public class ClusterBenchmarkIT {
       String executorId,
       int capacity,
       int pageSize,
+      boolean shuffle,
       List<ClusterExecutor> running)
       throws Exception {
     ClusterExecutor.Builder builder =
@@ -446,6 +463,7 @@ public class ClusterBenchmarkIT {
             .ephemraConfig(EPHEMRA)
             .maxRunning(capacity)
             .pickUpPageSize(pageSize)
+            .shufflePickUpPage(shuffle)
             .pollInterval(Duration.ofMillis(100))
             .sweepInterval(Duration.ofSeconds(1))
             .drainTimeout(Duration.ofSeconds(60));
