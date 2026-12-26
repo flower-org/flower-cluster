@@ -1,6 +1,6 @@
 # Transaction overhead reduction — proposed fix backlog
 
-**Status — backlog approved in review. FIX-01, FIX-02, FIX-13, FIX-04 and FIX-05 are done.**
+**Status — backlog approved in review. FIX-01, FIX-02, FIX-13, FIX-04, FIX-05 and FIX-14 are done.**
 See the [engineering notes](notes.md) for trade-offs and the
 [transaction inventory](transactions.md) for current SQL and operation numbers.
 
@@ -13,7 +13,8 @@ Savings are estimated uncached round trips unless stated otherwise.
 | FIX-01 | P0 | **Done.** Restore the production orphan sweep interval in the benchmark and establish a new baseline. | Minimal |
 | FIX-02 | P0 | **Done.** Add a benchmark switch for prepared statement caching and compare both settings on unchanged SQL. | Up to 23 per Flow then, 18 since FIX-04 |
 | FIX-13 | P0 | **Done.** Recommend prepared statement caching for every production pool, and run the integration tests with it. | [18.8% more Flows/s on Vert.x 5.2.5](benchmark.md#prepared-statement-cache) |
-| FIX-10a | P0 | Measure candidate refresh against a matched control and inspect discovery query plans (2). No code changes. | To measure |
+| FIX-14 | P0 | **Done.** Read a page of the backlog per pick-up query, not all of it (2). | [33.4% more Flows/s with 24,000 waiting](benchmark.md#pick-up-from-a-large-backlog) |
+| FIX-10a | P0 | **Query plans done.** Measure candidate refresh against a matched control and inspect discovery query plans (2). No code changes. | To measure |
 | FIX-03 | P1 | Replace generic resource deletion with a conditional DELETE during finalization (5). | 8 per completed Flow |
 | FIX-04 | P1 | **Done.** Eliminate the initial Flow SELECT before intermediate and final saves (4–5). | 10 per Flow |
 | FIX-05 | P1 | **Done.** Remove the hook savepoint pair only if rollback detection and retry behavior are preserved (4–5). | 10 per Flow |
@@ -42,6 +43,19 @@ Savings are estimated uncached round trips unless stated otherwise.
   On Galera, the driver lost a cached statement's parameter types after a
   conflict. The build uses the fixed driver in the `vertx-sql-client` submodule
   until a release has the fix.
+- **FIX-14. Done.** Each pick-up query read and sorted the whole due backlog on MariaDB
+  11.4.5 and MySQL 8.4.13: about 19 and 24 ms for a page of 20 with 24,000 Flows
+  waiting, and 175 and 204 ms with 200,000. The query now asks each status,
+  FlowType and kind of due time for its own first page, which
+  `idx_status_type_due` has in order. The candidates and their order don't change,
+  nor does the schema. With 200,000 waiting, a page of 20 now takes about 1 ms on
+  MariaDB. Its cost grows with the number of FlowTypes instead, and with owned
+  Flows and index entries not purged yet ([details](transactions.md)). An executor
+  now refuses FlowType names the store can't hold: with both `T` and `T `
+  registered, a page would have listed the same Flows twice. Three benchmark pairs
+  with 24,000 Flows waiting raised median throughput from 305.3 to 407.4 Flows/s
+  ([+33.4%](benchmark.md#pick-up-from-a-large-backlog)). Still to do: a trial with
+  a higher cache SQL limit.
 - **FIX-10a.** Use existing settings with shuffle on, page size 100 and
   concurrency 4. Alternate refresh off and refresh after 5 attempts on the
   same backlog. Compare losses per win, candidate query count and latency,
@@ -83,7 +97,8 @@ statement can run on a guarded connection or through an autocommit pool.
   guard's own finds the same rollbacks: at commit if the Flow update matched its
   row, or through `failAfterCheck` if it didn't. Tests roll the transaction back
   unseen before the hook, after its statement and after the update, each with a
-  current and a stale version. Throughput has not been measured yet.
+  current and a stale version. Median throughput rose from 246.0 to 255.2 Flows/s
+  (+3.7%) with the cache on and from 210.1 to 221.8 (+5.6%) with it off.
   **One accepted difference:** if the Flow update after a hidden rollback waits
   for a lock until it times out, the save fails with error 1205 and isn't
   retried, as for any lock timeout. The inner savepoint found the rollback before

@@ -102,7 +102,7 @@ final class BenchmarkDatabaseActivity {
     all.add(prepared("store: version reads before a write", tables, "SELECT flow_key, flow_type_name"));
     all.add(prepared("store: Flow reads", tables, "SELECT flow_id,"));
     // The executor
-    all.add(prepared("executor: pick-up queries", tables, "SELECT f.flow_key, f.flow_id"));
+    all.add(prepared("executor: pick-up queries", tables, "(SELECT f.flow_key, f.flow_id"));
     all.add(prepared("executor: sweeps of owned Flows", tables, "SELECT r.resource_id, r.ownership_generation"));
     all.add(prepared("executor: node inserts", tables, "INSERT INTO {executor_node}"));
     all.add(prepared("executor: node reads", tables, "SELECT lock_id FROM {executor_node}"));

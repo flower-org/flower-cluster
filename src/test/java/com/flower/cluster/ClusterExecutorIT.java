@@ -73,6 +73,7 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -85,6 +86,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -503,6 +505,140 @@ public class ClusterExecutorIT {
       all.add(count("SELECT " + column + " FROM {flocker_resource} WHERE resource_id = ?", flowKey));
     }
     return all;
+  }
+
+  // ---------------- Pick-up's query ----------------
+
+  /** Pick-up's query as it was before it was split into parts: every due Flow nobody owns, in order. */
+  private static final String ALL_CANDIDATES =
+      "SELECT f.flow_key, f.flow_id, COALESCE(f.execute_at, CAST('1000-01-01 00:00:00.000' AS DATETIME(3))) AS due,"
+          + " r.resource_id FROM {flow} f LEFT JOIN {flocker_resource} r ON r.resource_id = f.flow_key"
+          + " WHERE f.`status` IN ('SUBMITTED', 'RUNNING') AND f.flow_type_name IN ('A', 'B')"
+          + " AND (f.execute_at IS NULL OR f.execute_at <= UTC_TIMESTAMP(3)) AND r.lock_id IS NULL"
+          + " AND (r.resource_id IS NOT NULL OR f.`status` = 'SUBMITTED') ORDER BY due, f.flow_key";
+
+  /**
+   * Every page, one after another, whatever its size, gives the candidates one sorted query of all of them does: none
+   * missing, none twice, in the same order. The Flows are of every status, of types supported and not, without a due
+   * time, due at the time that stands for none, at the same times as others, or later, and with their resource free,
+   * owned or missing.
+   */
+  @Test
+  void pagesOfCandidatesAreTheSortedCandidates() throws Exception {
+    long seed = System.nanoTime();
+    Random random = new Random(seed);
+    long lockId = await(GuardedTransactions.run(pool, new MySqlFLockerEngine(pool, TABLES.flocker())::createLock));
+    try {
+      List<Tuple> flows = new ArrayList<>();
+      LocalDateTime base = LocalDateTime.of(2026, 1, 1, 0, 0);
+      for (int i = 0; i < 600; i++) {
+        int due = random.nextInt(10);
+        LocalDateTime executeAt =
+            due < 3
+                ? null
+                : due == 3
+                    ? CandidateQuery.NO_DUE_TIME
+                    : due == 4 ? LocalDateTime.of(2900, 1, 1, 0, 0) : base.plusSeconds(random.nextInt(20));
+        flows.add(
+            Tuple.of(
+                "candidate-" + i,
+                List.of("A", "B", "C").get(random.nextInt(3)),
+                List.of("SUBMITTED", "RUNNING", "RUNNING", "SUBMITTED", "FINISHED").get(random.nextInt(5)),
+                executeAt));
+      }
+      await(
+          pool.preparedQuery(
+                  TABLES.render(
+                      "INSERT INTO {flow} (flow_id, flow_type_name, `status`, `version`, execute_at, created_at,"
+                          + " updated_at) VALUES (?, ?, ?, 1, ?, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))"))
+              .executeBatch(flows));
+      List<Tuple> resources = new ArrayList<>();
+      for (Row row : await(pool.query(TABLES.render("SELECT flow_key FROM {flow}")).execute())) {
+        int resource = random.nextInt(3);
+        if (resource > 0) {
+          resources.add(Tuple.of(row.getLong(0), resource == 1 ? null : lockId));
+        }
+      }
+      await(
+          pool.preparedQuery(TABLES.render("INSERT INTO {flocker_resource} (resource_id, lock_id) VALUES (?, ?)"))
+              .executeBatch(resources));
+
+      List<String> all = new ArrayList<>();
+      await(pool.query(TABLES.render(ALL_CANDIDATES)).execute()).forEach(row -> all.add(candidate(row)));
+      assertTrue(all.size() > 50, all.size() + " candidates, seed " + seed);
+      for (int pageSize : new int[] {1, 3, 20, 1_000}) {
+        CandidateQuery query = new CandidateQuery(TABLES, List.of("A", "B"), pageSize);
+        List<String> paged = new ArrayList<>();
+        CandidateQuery.Statement next = query.first();
+        while (next != null) {
+          RowSet<Row> page = await(pool.preparedQuery(next.sql()).execute(next.args()));
+          Row last = null;
+          for (Row row : page) {
+            paged.add(candidate(row));
+            last = row;
+          }
+          assertTrue(page.size() <= pageSize && paged.size() <= all.size(), "page size " + pageSize + ", seed " + seed);
+          next = last == null ? null : query.after(last.getLocalDateTime("due"), last.getLong("flow_key"));
+        }
+        assertEquals(all, paged, "page size " + pageSize + ", seed " + seed);
+      }
+    } finally {
+      sql(TABLES.render("DELETE FROM {flocker_resource}"));
+      await(
+          pool.preparedQuery(TABLES.render("DELETE FROM {flocker_lock} WHERE lock_id = ?"))
+              .execute(Tuple.of(lockId)));
+    }
+  }
+
+  private static String candidate(Row row) {
+    return row.getLong("flow_key") + " " + row.getString("flow_id") + " " + row.getLocalDateTime("due") + " "
+        + row.getLong("resource_id");
+  }
+
+  /** With 10,000 Flows waiting, and as many finished, a page reads some of them, wherever it starts; not them all. */
+  @Test
+  void aPageOfCandidatesDoesNotReadTheBacklog() throws Exception {
+    String digits = "(SELECT 0 d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4"
+        + " UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9)";
+    for (String status : List.of("FINISHED", "SUBMITTED")) {
+      for (String due : List.of("NULL", "'2026-01-01 00:00:00.000' + INTERVAL a.d * 10 + b.d SECOND")) {
+        sql(
+            TABLES.render(
+                "INSERT INTO {flow} (flow_id, flow_type_name, `status`, `version`, execute_at, created_at, updated_at)"
+                    + " SELECT CONCAT('" + status + (due.equals("NULL") ? "-n-" : "-d-") + "', a.d, b.d, c.d, e.d),"
+                    + " 'A', '" + status + "', 1, " + due + ", UTC_TIMESTAMP(3), UTC_TIMESTAMP(3) FROM " + digits
+                    + " a, " + digits + " b, " + digits + " c, " + digits + " e WHERE e.d < 5"));
+      }
+    }
+    CandidateQuery query = new CandidateQuery(TABLES, List.of("A"), 20);
+    long middleKey = count("SELECT flow_key FROM {flow} WHERE flow_id = 'SUBMITTED-n-5000'");
+    Map<String, CandidateQuery.Statement> pages =
+        Map.of(
+            "first", query.first(),
+            "after one without a due time", query.after(CandidateQuery.NO_DUE_TIME, middleKey),
+            "after one with a due time", query.after(LocalDateTime.of(2026, 1, 1, 0, 0, 50), 0));
+    SqlConnection connection = await(pool.getConnection());
+    try {
+      for (Map.Entry<String, CandidateQuery.Statement> page : pages.entrySet()) {
+        long before = rowsRead(connection);
+        int size =
+            await(connection.preparedQuery(page.getValue().sql()).execute(page.getValue().args())).size();
+        long read = rowsRead(connection) - before;
+        assertEquals(20, size, page.getKey());
+        assertTrue(read < 2_000, read + " rows read for the page " + page.getKey());
+      }
+    } finally {
+      await(connection.close());
+    }
+  }
+
+  /** Rows the connection's statements have read, through an index or not; reading this adds some hundreds. */
+  private static long rowsRead(SqlConnection connection) throws Exception {
+    long read = 0;
+    for (Row row : await(connection.query("SHOW SESSION STATUS LIKE 'Handler_read%'").execute())) {
+      read += Long.parseLong(row.getString(1));
+    }
+    return read;
   }
 
   // ---------------- Submitting ----------------

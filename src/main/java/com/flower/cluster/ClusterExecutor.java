@@ -118,8 +118,6 @@ import javax.annotation.Nullable;
 public final class ClusterExecutor {
   private static final Logger LOGGER = Logger.getLogger(ClusterExecutor.class.getName());
   private static final TimeUnit MILLIS = TimeUnit.MILLISECONDS;
-  /** The due time pick-up orders Flows without one by: before any other. */
-  private static final String NO_DUE_TIME = "CAST('1000-01-01 00:00:00.000' AS DATETIME(3))";
 
   /** The cleanup contract flower-cluster's delete hook fulfils, required of the voters deleting its nodes. */
   public static final String DELETE_HOOK_VERSION = "flower-cluster-v1";
@@ -169,8 +167,7 @@ public final class ClusterExecutor {
   private final int maxConcurrentAcquisitions;
   /** After how many of a page's candidates it's read again; {@link Builder#NO_REFRESH} for never. */
   private final int refreshCandidatesAfter;
-  private final String pickUpFirstSql;
-  private final String pickUpNextSql;
+  private final CandidateQuery candidateQuery;
   private final String sweepSql;
   private final String insertNodeSql;
   private final String selectNodeSql;
@@ -270,8 +267,13 @@ public final class ClusterExecutor {
     List<String> names = new ArrayList<>();
     for (Class<?> flowType : builder.flowTypes) {
       requirePersistent(flowType);
+      String name = PersistentStateMapping.flowTypeName(flowType);
+      // Pick-up asks for each name apart: one the database takes for another would find that one's Flows again
+      MySqlFlowStore.requireValidFlowTypeName(name);
       engine.registerFlow(flowType);
-      names.add(PersistentStateMapping.flowTypeName(flowType));
+      if (!names.contains(name)) {
+        names.add(name);
+      }
     }
     flowTypeNames = Collections.unmodifiableList(names);
     pickUpPageSize = builder.pickUpPageSize;
@@ -281,19 +283,7 @@ public final class ClusterExecutor {
 
     // Due candidates nobody owns, in a total order (due time, then flow_key), read a page at a time from where
     // the last page ended: candidates skipped in Java (deferred, reserved) never hide the ones after them
-    String due = "COALESCE(f.execute_at, " + NO_DUE_TIME + ")";
-    String candidates =
-        "SELECT f.flow_key, f.flow_id, " + due + " AS due, r.resource_id FROM {flow} f "
-            + "LEFT JOIN {flocker_resource} r ON r.resource_id = f.flow_key "
-            + "WHERE f.`status` IN ('SUBMITTED', 'RUNNING') AND f.flow_type_name IN ("
-            + String.join(", ", Collections.nCopies(Math.max(1, names.size()), "?"))
-            + ") AND (f.execute_at IS NULL OR f.execute_at <= UTC_TIMESTAMP(3)) AND r.lock_id IS NULL "
-            // Only a Flow that never ran may lack a resource: its first acquisition creates it
-            + "AND (r.resource_id IS NOT NULL OR f.`status` = 'SUBMITTED') ";
-    String order = "ORDER BY due, f.flow_key LIMIT ?";
-    pickUpFirstSql = tables.render(candidates + order);
-    pickUpNextSql =
-        tables.render(candidates + "AND (" + due + " > ? OR (" + due + " = ? AND f.flow_key > ?)) " + order);
+    candidateQuery = new CandidateQuery(tables, flowTypeNames, pickUpPageSize);
     sweepSql =
         tables.render(
             "SELECT r.resource_id, r.ownership_generation, f.flow_id FROM {flocker_resource} r "
@@ -1086,17 +1076,12 @@ public final class ClusterExecutor {
    */
   private Future<Page> readPage(@Nullable Page previous) {
     LocalDateTime afterDue = previous == null ? null : previous.lastDue;
-    Tuple args = Tuple.tuple();
-    for (String name : flowTypeNames) {
-      args.addString(name);
-    }
-    if (previous != null && afterDue != null) {
-      args.addLocalDateTime(afterDue).addLocalDateTime(afterDue).addLong(previous.lastKey);
-    }
-    args.addInteger(pickUpPageSize);
+    CandidateQuery.Statement page =
+        previous == null || afterDue == null
+            ? candidateQuery.first()
+            : candidateQuery.after(afterDue, previous.lastKey);
     long started = observer.nanoTime();
-    Future<RowSet<Row>> query =
-        pool.preparedQuery(afterDue == null ? pickUpFirstSql : pickUpNextSql).execute(args);
+    Future<RowSet<Row>> query = pool.preparedQuery(page.sql()).execute(page.args());
     if (observer.enabled()) {
       query =
           query.andThen(
@@ -1691,7 +1676,9 @@ public final class ClusterExecutor {
     }
 
     /**
-     * The FlowTypes this executor runs: registered on its engine, and picked up. Each must be {@code @Persistent}: {@link #build()} refuses one that isn't.
+     * The FlowTypes this executor runs: registered on its engine, and picked up. Each must be
+     * {@code @Persistent}, with a name the store can hold ({@link MySqlFlowStore#requireValidFlowTypeName}): {@link
+     * #build()} refuses one that isn't.
      */
     public Builder flowTypes(Class<?>... value) {
       flowTypes = List.of(value);

@@ -90,6 +90,30 @@ Turn it on in production: see
 [flower-persistence-mysql's README](../../flower-persistence-mysql/README.md#connections). The benchmark still leaves
 it off unless `FLOWER_BENCHMARK_CACHE_STATEMENTS=1`, so results compare with earlier ones.
 
+## Pick-up from a large backlog
+
+FIX-14 made each pick-up query read a page of the waiting Flows rather than all of
+them. Medians of three alternating pairs with 24,000 Flows, all due at once:
+
+| Measure | Before | FIX-14 | Change |
+|---|---:|---:|---:|
+| Finished Flows/s | 305.3 | 407.4 | +33.4% |
+| Committed Transitions/s | 915.8 | 1,222.1 | +33.4% |
+| MariaDB CPU per Flow, ms | 12.988 | 8.851 | −31.9% |
+| Candidate query p50, ms | 58.7 | 29.4 | −49.9% |
+| Candidate query p99, ms | 134.2 | 117.4 | −12.5% |
+| Acquisitions lost to another executor | 32,671 | 23,560 | −27.9% |
+
+The pairs gained 37.8%, 31.1% and 30.5%. MariaDB's CPU per Flow no longer grows with
+the backlog: over the first 6,000 Flows it fell from 15.63 to 8.36 ms, over the last
+6,000 from 9.99 to 9.16 ms. Every Flow finished, and no step ran twice.
+
+Four executors with capacity 50 and 20 connections each, page size 20, shuffle on,
+refresh and notifications off, polling every 100 ms, the statement cache on, a fresh
+JVM per run. MariaDB 11.4.5 ran in memory (tmpfs) with a 128 MiB buffer pool, so the
+figures leave out the cost of a disk. A run lasts about a minute. Don't compare them
+with those of 2,000 Flows, where the JVM's warm-up takes much of the time.
+
 ## Observer trials on the SSD, December 2026
 
 These are preliminary results. The full observer comparison was paused after the Galera cluster

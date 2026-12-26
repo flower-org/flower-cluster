@@ -133,10 +133,10 @@ matched control. It cannot isolate the effect of refreshing.
 
 - Repeat on the current backlog workload with refresh off versus after 5,
   keeping page size 100, concurrency 4 and shuffle on in both cases.
-- Inspect the actual execution plan at different backlog sizes. Check whether
-  ordering by `COALESCE(execute_at, …), flow_key` requires scanning or sorting
-  the due backlog despite `idx_status_type_due`. If so, evaluate an indexed,
-  non-null due value before increasing query frequency.
+- The execution plan is known: ordering by `COALESCE(execute_at, …), flow_key`
+  over both statuses read and sorted the whole due backlog for each page. FIX-14
+  splits the query into parts the index has in order. Compare refresh settings
+  with that query, as each refresh used to pay for another sort.
 - Measure candidate queries, rows examined and returned, query latency,
   database CPU, losses per win and committed Transitions/s.
 

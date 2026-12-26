@@ -803,16 +803,19 @@ public class PickUpTest {
           });
     }
 
-    /** As the SQL's: (flowType, limit), or (flowType, due, due, flow_key, limit) for a page after another. */
+    /** As {@link CandidateQuery}'s: a page after another has the due time and key to start from, together. */
     private RowSet<Row> page(Tuple args) {
       List<Candidate> after = candidates;
-      if (args.size() == 2) {
+      int from = 0;
+      while (from < args.size()
+          && !(args.getValue(from) instanceof LocalDateTime && args.getValue(from + 1) instanceof Long)) {
+        from++;
+      }
+      if (from == args.size()) {
         pages.add("first");
       } else {
-        assertEquals(5, args.size());
-        LocalDateTime due = args.getLocalDateTime(1);
-        long key = args.getLong(3);
-        assertEquals(due, args.getLocalDateTime(2));
+        LocalDateTime due = args.getLocalDateTime(from);
+        long key = args.getLong(from + 1);
         pages.add("after " + key);
         after =
             candidates.stream()

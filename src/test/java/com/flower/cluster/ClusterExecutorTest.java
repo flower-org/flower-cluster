@@ -12,11 +12,13 @@ import com.flower.conf.FlowAlreadyRunningException;
 import com.flower.conf.Transition;
 import com.flower.engine.FlowerId;
 import com.flower.persistence.FlowResumeException;
+import com.flower.persistence.anno.Persistent;
 import io.vertx.core.Vertx;
 import io.vertx.mysqlclient.MySQLBuilder;
 import io.vertx.mysqlclient.MySQLConnectOptions;
 import io.vertx.sqlclient.Pool;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -52,6 +54,18 @@ public class ClusterExecutorTest {
             IllegalArgumentException.class,
             () -> ClusterExecutor.builder(pool, "unit").flowTypes(NotPersistentFlow.class).build());
     assertTrue(e.getMessage().contains("isn't @Persistent"), e.getMessage());
+  }
+
+  /** The database would take each name for another FlowType's: pick-up would find that one's Flows, some twice. */
+  @Test
+  void aFlowTypeWhoseNameTheDatabaseTakesForAnotherIsRefused() {
+    for (Class<?> flowType : List.of(TrailingSpaceFlow.class, UnpairedSurrogateFlow.class)) {
+      IllegalArgumentException e =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> ClusterExecutor.builder(pool, "unit").flowTypes(ClusterItFlow.class, flowType).build());
+      assertTrue(e.getMessage().contains("FlowType"), e.getMessage());
+    }
   }
 
   @Test
@@ -109,6 +123,24 @@ public class ClusterExecutorTest {
 
 @FlowType(name = "ClusterUnit_NotPersistent", firstStep = "only")
 class NotPersistentFlow {
+  @SimpleStepFunction
+  static Transition only(@Terminal Transition end) {
+    return end;
+  }
+}
+
+@FlowType(name = "ClusterIT_TwoStep ", firstStep = "only")
+@Persistent
+class TrailingSpaceFlow {
+  @SimpleStepFunction
+  static Transition only(@Terminal Transition end) {
+    return end;
+  }
+}
+
+@FlowType(name = "ClusterIT_TwoStep\ud800", firstStep = "only")
+@Persistent
+class UnpairedSurrogateFlow {
   @SimpleStepFunction
   static Transition only(@Terminal Transition end) {
     return end;

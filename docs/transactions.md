@@ -438,43 +438,72 @@ A SUBMITTED Flow can have no resource yet (3a) or a released resource (3b).
 A RUNNING Flow must have a released resource (3b). The read reserves nothing,
 so several executors can discover the same Flow.
 
-First page. The final parameter is the page size.
+Candidates come in order of due time, then `flow_key`. A Flow without a due time
+comes first. `idx_status_type_due` holds that order only within one status and
+FlowType, so the query asks each such part for its own first page and merges
+them. The database can stop after a page of each part instead of reading and
+sorting the whole backlog. The index is named so that no server walks the
+primary key past every finished Flow. Naming the resources' index too was tried
+and dropped: with 200 owned Flows it avoided a small sort on MariaDB, but the
+median rose from 2.18 to 2.55 ms.
+
+First page, for one FlowType. Each further FlowType adds the same four parts.
+Every part binds the FlowType and the page size, and the page size comes last.
 
 ```sql
 -- Find the earliest due, supported, unowned Flows without reserving them.
-SELECT f.flow_key, f.flow_id, COALESCE(f.execute_at, CAST('1000-01-01 00:00:00.000' AS DATETIME(3)))
-    AS due, r.resource_id
-FROM `flower_flow` f
+(SELECT f.flow_key, f.flow_id, CAST('1000-01-01' AS DATETIME(3)) AS due, r.resource_id
+FROM `flower_flow` f FORCE INDEX (idx_status_type_due)
 LEFT JOIN `flocker_resource` r ON r.resource_id = f.flow_key
-WHERE f.`status` IN ('SUBMITTED', 'RUNNING')
-AND f.flow_type_name IN (?)
-AND (f.execute_at IS NULL OR f.execute_at <= UTC_TIMESTAMP(3))
+WHERE f.`status` = 'SUBMITTED' AND f.flow_type_name = ? AND f.execute_at IS NULL
 AND r.lock_id IS NULL
-AND (r.resource_id IS NOT NULL OR f.`status` = 'SUBMITTED')
-ORDER BY due, f.flow_key
-LIMIT ?;
+ORDER BY f.flow_key LIMIT ?)
+UNION ALL
+-- The same for RUNNING Flows, which must have a resource.
+(SELECT f.flow_key, f.flow_id, CAST('1000-01-01' AS DATETIME(3)) AS due, r.resource_id
+FROM `flower_flow` f FORCE INDEX (idx_status_type_due)
+STRAIGHT_JOIN `flocker_resource` r ON r.resource_id = f.flow_key
+WHERE f.`status` = 'RUNNING' AND f.flow_type_name = ? AND f.execute_at IS NULL
+AND r.lock_id IS NULL
+ORDER BY f.flow_key LIMIT ?)
+UNION ALL
+-- Flows with a due time that has come. RUNNING ones follow in the same way.
+(SELECT f.flow_key, f.flow_id, f.execute_at AS due, r.resource_id
+FROM `flower_flow` f FORCE INDEX (idx_status_type_due)
+LEFT JOIN `flocker_resource` r ON r.resource_id = f.flow_key
+WHERE f.`status` = 'SUBMITTED' AND f.flow_type_name = ? AND f.execute_at <= UTC_TIMESTAMP(3)
+AND r.lock_id IS NULL
+ORDER BY f.execute_at, f.flow_key LIMIT ?)
+UNION ALL
+...
+ORDER BY due, flow_key LIMIT ?;
 ```
 
-Subsequent page. Bind the previous page's last SQL-ordered due value twice,
-then its last key and the page size. Shuffling happens in memory.
+A subsequent page starts after the previous page's last SQL-ordered due time and
+key. Shuffling happens in memory. The two conditions on the due time become:
 
-```sql
--- Continue strictly after the last SQL-ordered (due, flow_key) pair.
-SELECT f.flow_key, f.flow_id, COALESCE(f.execute_at, CAST('1000-01-01 00:00:00.000' AS DATETIME(3)))
-    AS due, r.resource_id
-FROM `flower_flow` f
-LEFT JOIN `flocker_resource` r ON r.resource_id = f.flow_key
-WHERE f.`status` IN ('SUBMITTED', 'RUNNING')
-AND f.flow_type_name IN (?)
-AND (f.execute_at IS NULL OR f.execute_at <= UTC_TIMESTAMP(3))
-AND r.lock_id IS NULL
-AND (r.resource_id IS NOT NULL OR f.`status` = 'SUBMITTED')
-AND (COALESCE(f.execute_at, CAST('1000-01-01 00:00:00.000' AS DATETIME(3))) > ? OR
-    (COALESCE(f.execute_at, CAST('1000-01-01 00:00:00.000' AS DATETIME(3))) = ?
-AND f.flow_key > ?))
-ORDER BY due, f.flow_key
-LIMIT ?;
-```
+| Part | Condition | Order |
+|---|---|---|
+| Due at the same time | `f.execute_at = ? AND f.flow_key > ?` | `f.flow_key` |
+| Due later | `f.execute_at > ?` | `f.execute_at, f.flow_key` |
+
+If the last candidate had no due time, a third part continues among the others
+without one: `f.execute_at IS NULL AND f.flow_key > ?`.
+
+What a page reads doesn't depend on how many Flows wait. It does depend on:
+
+- **Owned Flows.** Running Flows stay in the index with their last due time or
+  none, so the RUNNING parts read past the ones executing now. The executors'
+  capacity limits their number.
+- **Old index entries.** A Flow that changed status leaves its entry behind until
+  the server purges it, which it can't while an older transaction is open. With a
+  snapshot held across 100,000 changes, a page took about 12 ms on MariaDB rather
+  than 1 to 2. Avoid long transactions on this server, such as slow reports.
+- **FlowTypes.** Each adds four parts, or six after a Flow without a due time.
+  With 50 of them, a page took 24 to 42 ms on MariaDB.
+
+Beyond 2,048 characters, the driver's prepared statement cache leaves the
+statement out by default. See "Connections" in the README.
 
 ### 3a. Acquire a submitted Flow for the first time · guarded
 

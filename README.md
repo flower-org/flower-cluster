@@ -118,6 +118,10 @@ one's connections with an idle timeout, and with the driver's prepared statement
 about 30%. See [flower-persistence-mysql's README](../flower-persistence-mysql/README.md#connections) for both, for the
 server's limit on prepared statements, which all processes share, and for the driver the cache needs on Galera.
 
+The cache skips statements longer than 2,048 characters by default. Pick-up's query grows with the FlowTypes, and
+passes that with two of them: it's then prepared anew for each page, one more round trip.
+`setPreparedStatementCacheSqlLimit(...)` raises the limit. The effect on throughput hasn't been measured yet.
+
 **Heartbeats.** By default Ephemra's heartbeats share the executor's pool. Under load, Flow work can hold every
 connection: a heartbeat then waits for one, and if it waits past the node's local loss deadline (`expiryThreshold -
 safetyMargin`, 7 s with Ephemra's defaults), the process gives its node up, and its Flows are replayed elsewhere.
