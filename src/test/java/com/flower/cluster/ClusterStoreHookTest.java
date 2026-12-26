@@ -5,7 +5,6 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.flocker.mysql.OwnershipLostException;
-import com.flocker.mysql.ResourceNotFoundException;
 import com.flower.cluster.ScriptedDatabase.Answer;
 import com.flower.persistence.Checkpoint;
 import com.flower.persistence.FlowSave;
@@ -21,6 +20,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -34,15 +34,11 @@ class ClusterStoreHookTest {
   private static final OwnershipToken TOKEN = new OwnershipToken(5, 7, 3);
   private static final String FLOW_READ = "SELECT flow_key";
   private static final String FENCE = "UPDATE `flocker_resource` SET fence_count";
-  private static final String RESOURCE_ROW = "SELECT resource_id, lock_id";
-  private static final String EDGES = "SELECT parent_resource_id";
-  private static final String DELETE_EDGES = "DELETE FROM `flocker_parenthood`";
-  private static final String DELETE_RESOURCE = "DELETE FROM `flocker_resource`";
+  private static final String DELETE_RESOURCE =
+      "DELETE FROM `flocker_resource` WHERE resource_id = ? AND lock_id = ? AND ownership_generation = ?";
   private static final String SAVE = "UPDATE `flower_flow`";
-  private static final List<String> KNOWN =
-      List.of(FLOW_READ, FENCE, RESOURCE_ROW, EDGES, DELETE_EDGES, DELETE_RESOURCE, SAVE);
 
-  /** The answers to statements starting so: by default the resource is the token's, and every update matches. */
+  /** The answers to statements starting so: by default the token is the owner's, and every write matches. */
   private final Map<String, Answer> answers = new HashMap<>();
   private final ScriptedDatabase database =
       new ScriptedDatabase(
@@ -59,9 +55,6 @@ class ClusterStoreHookTest {
 
   @BeforeEach
   void setUp() {
-    answers.put(EDGES, Answer.none());
-    answers.put(
-        RESOURCE_ROW, Answer.row("resource_id", 5L, "lock_id", 7L, "ownership_generation", 3L));
     ClusterExecutor.Builder builder =
         ClusterExecutor.builder(database.pool(), "unit").flowTypes(ClusterItFlow.class);
     observed.observing(builder);
@@ -90,7 +83,7 @@ class ClusterStoreHookTest {
   @Test
   void aFinalSaveDeletesTheResourceAndUpdatesWithoutReadingTheFlow() throws Exception {
     assertEquals(3L, save(FLOW, Checkpoint.AFTER_FLOW).get(30, TimeUnit.SECONDS));
-    assertEquals(List.of(EDGES, RESOURCE_ROW, EDGES, DELETE_EDGES, DELETE_RESOURCE, SAVE), prepared());
+    assertEquals(List.of(DELETE_RESOURCE, SAVE), prepared());
   }
 
   /** Stale as well, as another execution saved it since: the lost ownership is found first, and nothing written. */
@@ -102,15 +95,24 @@ class ClusterStoreHookTest {
     assertOwnershipLost(HookedWrite.Kind.UPDATE);
   }
 
-  /** Finished by another execution, which deleted the resource: ownership lost, F-Locker's error its cause. */
+  /** Released since, or finished by another execution, which deleted the resource: nothing more is written. */
   @Test
-  void aFinalSaveWhoseResourceIsGoneLostItsOwnership() {
-    answers.put(RESOURCE_ROW, Answer.none());
+  void aFinalSaveWithoutOwnershipIsRefusedByTheHook() {
+    answers.put(DELETE_RESOURCE, Answer.updated(0));
     Throwable failure = failure(save(FLOW, Checkpoint.AFTER_FLOW));
-    OwnershipLostException lost = assertInstanceOf(OwnershipLostException.class, failure);
-    assertEquals(5, lost.resourceId());
-    assertInstanceOf(ResourceNotFoundException.class, lost.getCause());
+    assertEquals(5, assertInstanceOf(OwnershipLostException.class, failure).resourceId());
+    assertEquals(List.of(DELETE_RESOURCE), prepared());
     assertOwnershipLost(HookedWrite.Kind.FINAL);
+  }
+
+  /** A resource with an edge, which no Flow has: the database's refusal, neither retried nor ownership lost. */
+  @Test
+  void aFinalSaveTheForeignKeysRefuseFailsAsItIs() {
+    answers.put(DELETE_RESOURCE, Answer.failed(new MySQLException("a foreign key constraint fails", 1451, "23000")));
+    Throwable failure = failure(save(FLOW, Checkpoint.AFTER_FLOW));
+    assertEquals(1451, assertInstanceOf(MySQLException.class, failure).getErrorCode());
+    assertEquals(List.of(DELETE_RESOURCE), prepared());
+    assertEquals(List.of(), observed.of(ClusterObserver.OwnershipLost.class));
   }
 
   /** Still the owner, but not at the version expected: a conflict, and no ownership lost. */
@@ -174,11 +176,14 @@ class ClusterStoreHookTest {
 
   /** The store's and F-Locker's statements, without the guard's and the savepoints. */
   private List<String> prepared() {
-    return database.statements.stream().map(ClusterStoreHookTest::shortened).filter(KNOWN::contains).toList();
+    return database.statements.stream()
+        .map(ClusterStoreHookTest::shortened)
+        .filter(sql -> sql.startsWith("SELECT") || sql.contains("`flocker_") || sql.contains("`flower_flow`"))
+        .toList();
   }
 
   private static String shortened(String sql) {
-    return KNOWN.stream().filter(sql::startsWith).findFirst().orElse(sql);
+    return Stream.of(FLOW_READ, FENCE, DELETE_RESOURCE, SAVE).filter(sql::startsWith).findFirst().orElse(sql);
   }
 
   private static Throwable failure(CompletableFuture<?> write) {

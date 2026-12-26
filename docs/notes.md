@@ -10,8 +10,8 @@ describes what runs today. Operation numbers below refer to that inventory.
 2. Add a prepared statement cache switch to `ClusterBenchmarkIT` first.
    Only the raw benchmark currently probes caching. Compare cache settings
    on unchanged SQL, then keep caching off while measuring each SQL change.
-3. The initial Flow read (FIX-04) and the hook savepoint (FIX-05) are gone. Next
-   is finalization, followed by the acquisition lock read.
+3. The initial Flow read (FIX-04), the hook savepoint (FIX-05) and the generic
+   resource delete (FIX-03) are gone. Next is the acquisition lock read.
 4. Optimize individual release and node cleanup. Change discovery only if
    measurements support it. Review the outer transaction guard separately.
 
@@ -30,12 +30,12 @@ Each row incorporates the preceding changes. Backlog excludes submission.
 |---|---:|---:|---:|
 | Before FIX-04, uncached | 23 | 92 | 90 |
 | FIX-04: skip five initial Flow reads (4–5) | 18 | 82 | 80 |
-| Current, FIX-05: skip five hook savepoint pairs (4–5) | 18 | 72 | 70 |
-| Conditional resource delete (5) | 14 | 64 | 62 |
+| FIX-05: skip five hook savepoint pairs (4–5) | 18 | 72 | 70 |
+| Current, FIX-03: conditional resource delete (5) | 14 | 64 | 62 |
 | Skip the acquisition lock read (3a) | 13 | 62 | 60 |
 | Ideal warm statement cache on the remaining SQL | 13 | 49 | 48 |
 
-Caching alone could save at most 18 exchanges today. After the SQL changes
+Caching alone could save at most 14 exchanges today. After the SQL changes
 only 13 prepares remain to avoid. In that ideal case, six outer guards still
 account for 36 of 49 exchanges. These are protocol counts, not measured speedups.
 The [raw benchmark](benchmark-raw.md) uses a different checkpoint mix.
@@ -73,7 +73,7 @@ estimated round trips per attempt that currently reaches the resource write.
 | Late `NOT_RUNNING` after a successful resource write | 3 → 2 | 12 → 10 |
 
 For the three-Transition benchmark with one win and no losses, this would
-reduce the full lifecycle from 72 to 70 round trips. Each lost claim saves
+reduce the full lifecycle from 64 to 62 round trips. Each lost claim saves
 another two relative to today's cost. Throughput impact is unmeasured.
 
 ### What the explicit read buys us today
@@ -222,29 +222,14 @@ cannot preserve the required behavior.
 
 ## Use conditional writes for finalization and release
 
-**Proposed optimization for operations 5 and 6.** Flower creates standalone
+**Operations 5 and 6.** Flower creates standalone
 F-Locker resources with no parents or children. Acquisition already uses
-specialized methods. Finalization and release still pay for hierarchy checks
-and reads that standalone resources do not need.
+specialized methods, and so does finalization since FIX-03. Release still pays for
+hierarchy checks and reads that standalone resources do not need.
 
 ### 5. Finalize a Flow
 
-The generic `deleteResource()` looks up parents, locks and reads the resource,
-checks for children, removes incoming edges and deletes the resource. It
-refuses deletion if it finds children. Replace those five statements with
-one conditional delete in the existing finalization transaction.
-
-```sql
--- Delete only the resource still held under this exact ownership token.
-DELETE FROM flocker_resource
-WHERE resource_id = ? AND lock_id = ? AND ownership_generation = ?;
-```
-
-Require one affected row. If none matches, reject the final save and roll
-back. Treating a missing row as `OwnershipLostException` changes the current
-`ResourceNotFoundException` outcome. Check the hook refusal and observer
-events. Keep both savepoints for this experiment to isolate the delete.
-If the final update fails, rollback must restore the resource.
+Done with FIX-03: see [operation 5](transactions.md#5-finalize-an-existing-flow--guarded).
 
 ### 6. Release an unfinished Flow
 
@@ -275,12 +260,10 @@ that outcome.
 
 | Operation | Prepared statements today → proposed | Uncached round trips today → proposed |
 |---|---:|---:|
-| Finalization, including the Flow read and update | 6 → 2 | 18 → 10 |
 | Guarded release | 8 → 1 | 22 → 8 |
 | Autocommit release | 8 → 1 | 22 → 2 |
 
-Finalization alone would reduce the three-Transition lifecycle from 72 to 64
-round trips without losses. The 14 or 20 exchanges saved on release apply only
+The 14 or 20 exchanges saved on release apply only
 when an unfinished Flow is actually released. Normal completion skips operation 6.
 
 ### Checks before adoption
@@ -292,8 +275,8 @@ when an unfinished Flow is actually released. Normal completion skips operation 
 - Test stale generations, wrong owners, missing resources, repeated releases
   and a failed final save. Verify that stale operations leave a new owner
   untouched and that reacquisition advances the generation.
-- Race both writes against cleanup and reacquisition on one server and across
-  Galera members. Verify rollback and fencing, then measure the two paths
+- Race the release against cleanup and reacquisition on one server and across
+  Galera members. Verify rollback and fencing, then measure it
   separately using SQL traces and benchmark timings.
 
 ## Release all resources during node cleanup without reloading them

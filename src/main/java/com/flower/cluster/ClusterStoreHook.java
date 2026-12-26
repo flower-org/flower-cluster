@@ -3,7 +3,6 @@ package com.flower.cluster;
 import com.flocker.mysql.LockNotFoundException;
 import com.flocker.mysql.MySqlFLockerEngine;
 import com.flocker.mysql.OwnershipLostException;
-import com.flocker.mysql.ResourceNotFoundException;
 import com.flower.persistence.ExecutionContext;
 import com.flower.persistence.FlowWrite;
 import com.flower.persistence.mysql.FlowStoreHook;
@@ -69,28 +68,14 @@ final class ClusterStoreHook implements FlowStoreHook<OwnershipToken> {
         return withToken(write, execution)
             .compose(
                 token ->
+                    // A Flow's resource has no parents or children. One that's gone is ownership lost, like any other:
+                    // normally, another execution finished the Flow
                     flocker
-                        .deleteResource(tx, token.flowKey(), token.lockId(), token.generation())
-                        .map(ignored -> token)
-                        .recover(error -> Future.failedFuture(lostIfGone(token, error))));
+                        .deleteStandalone(tx, token.flowKey(), token.lockId(), token.generation())
+                        .map(ignored -> token));
       default:
         return Future.failedFuture(new IllegalStateException("Unexpected kind of write: " + write.kind()));
     }
-  }
-
-  /**
-   * A final write that finds its Flow's resource gone lost the Flow: normally, another execution finished it, which
-   * deletes the resource. F-Locker's error stays the cause, as an unfinished Flow without a resource would be damage.
-   */
-  private static Throwable lostIfGone(OwnershipToken token, Throwable error) {
-    Throwable cause = Transactions.unwrap(error);
-    if (!(cause instanceof ResourceNotFoundException)) {
-      return error;
-    }
-    OwnershipLostException lost =
-        new OwnershipLostException(token.flowKey(), token.lockId(), token.generation());
-    lost.initCause(cause);
-    return lost;
   }
 
   /** The execution's token, if it's live, and for the Flow written: never one that would fence another Flow. */

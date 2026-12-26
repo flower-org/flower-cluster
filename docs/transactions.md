@@ -184,7 +184,7 @@ attempt count to get the total.
 | Submission (1) | 1 | 1 | 0 | 2 | Commit |
 | First acquisition won (3a) | 1 | 3 | 6 | 12 | Commit |
 | Intermediate save (4) | 4 | 2 | 6 | 10 | Commit |
-| Final save (5) | 1 | 6 | 6 | 18 | Commit |
+| Final save (5) | 1 | 2 | 6 | 10 | Commit |
 | First acquisition lost to a duplicate insert (3a) | L | 2 | 6 | 10 | Rollback |
 | First acquisition of a Flow already finished (3a) | N | 3 | 6 | 12 | Rollback |
 
@@ -215,19 +215,21 @@ autocommit transaction.
 | Per completed Flow | Committed DB transactions | Prepared executions | Estimated round trips |
 |---|---:|---:|---:|
 | Backlog submission, measured separately | 1 | 1 | 2 |
-| Backlog, from due time to completion | 6 | 17 + 2L + 3N | 70 + 10L + 12N |
-| Immediate, including submission | 7 | 18 + 2L + 3N | 72 + 10L + 12N |
+| Backlog, from due time to completion | 6 | 13 + 2L + 3N | 62 + 10L + 12N |
+| Immediate, including submission | 7 | 14 + 2L + 3N | 64 + 10L + 12N |
 
-With no losses, **36 of 72** exchanges prepare and execute SQL and **36** run
+With no losses, **28 of 64** exchanges prepare and execute SQL and **36** run
 six guards. Reusing every prepared
-statement on a warm connection could save at most 18 exchanges. For a Flow
+statement on a warm connection could save at most 14 exchanges. For a Flow
 with the same checkpoint pattern and *n* Transitions, the whole lifecycle
-costs *n* + 4 commits and 42 + 10*n* + 10L + 12N round trips.
+costs *n* + 4 commits and 34 + 10*n* + 10L + 12N round trips.
 
 **Until FIX-04, each save read the Flow first.** That was one prepared statement
 and two round trips more per save: 22 and 90 for a backlog Flow, 23 and 92
 including submission. **Until FIX-05, each save also had the hook savepoint**, two
-round trips more: 80 and 82 with FIX-04 alone. The runs below are from before both.
+round trips more: 80 and 82 with FIX-04 alone. **Until FIX-03, the final save deleted
+the resource in five statements**, eight round trips more: 70 and 72. The runs below
+are from before all three.
 
 **Worked example from MariaDB.** In one shuffled backlog run, four executors
 read pages of 20 with unrestricted claims and no refresh. The submission
@@ -619,36 +621,18 @@ WHERE flow_id = ?;
 
 ### 5. Finalize an existing Flow · guarded
 
-The client verifies the lock ID and generation from the resource read before
-deleting the resource. The final update binds FINISHED or FAILED as the status.
+The delete matches only while the execution still owns the Flow. If it matches no
+row, the save fails with `OwnershipLostException`, whether the resource was
+released, taken or is gone. The final update binds FINISHED or FAILED as the
+status. If it fails, the rollback restores the resource.
+
+A Flow's resource has no parents or children. If it ever had one, the foreign keys
+of `flocker_parenthood` would refuse the delete with error 1451.
 
 ```sql
--- Find parents that F-Locker must lock before deleting a child. A Flow has none.
-SELECT parent_resource_id, child_resource_id
-FROM `flocker_parenthood`
-WHERE child_resource_id IN (?)
-ORDER BY child_resource_id, parent_resource_id
-LOCK IN SHARE MODE;
-
--- Lock the resource and read the owner and generation for the caller's token check.
-SELECT resource_id, lock_id, ownership_generation
-FROM `flocker_resource`
-WHERE resource_id IN (?)
-ORDER BY resource_id
-FOR UPDATE;
-
--- Check that the resource is a leaf. F-Locker rejects deletion if any child exists.
-SELECT parent_resource_id, child_resource_id
-FROM `flocker_parenthood`
-WHERE parent_resource_id IN (?)
-ORDER BY parent_resource_id, child_resource_id
-LOCK IN SHARE MODE;
-
--- Remove incoming parent edges. For a Flow this normally deletes zero rows.
-DELETE FROM `flocker_parenthood` WHERE child_resource_id = ?;
-
--- Remove the verified resource so the finished Flow can no longer be acquired.
-DELETE FROM `flocker_resource` WHERE resource_id = ?;
+-- Delete the resource under this exact token, so the finished Flow can't be acquired.
+DELETE FROM `flocker_resource`
+WHERE resource_id = ? AND lock_id = ? AND ownership_generation = ?;
 
 -- Persist FINISHED or FAILED only if the version and type still match and the Flow is not final.
 UPDATE `flower_flow`

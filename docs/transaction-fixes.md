@@ -1,6 +1,6 @@
 # Transaction overhead reduction — proposed fix backlog
 
-**Status — backlog approved in review. FIX-01, FIX-02, FIX-13, FIX-04, FIX-05 and FIX-14 are done.**
+**Status — backlog approved in review. FIX-01, FIX-02, FIX-13, FIX-04, FIX-05, FIX-14 and FIX-03 are done.**
 See the [engineering notes](notes.md) for trade-offs and the
 [transaction inventory](transactions.md) for current SQL and operation numbers.
 
@@ -11,11 +11,11 @@ Savings are estimated uncached round trips unless stated otherwise.
 | ID | Priority | Task | Potential savings |
 |---|---|---|---|
 | FIX-01 | P0 | **Done.** Restore the production orphan sweep interval in the benchmark and establish a new baseline. | Minimal |
-| FIX-02 | P0 | **Done.** Add a benchmark switch for prepared statement caching and compare both settings on unchanged SQL. | Up to 23 per Flow then, 18 since FIX-04 |
+| FIX-02 | P0 | **Done.** Add a benchmark switch for prepared statement caching and compare both settings on unchanged SQL. | Up to 23 per Flow then, 14 since FIX-03 |
 | FIX-13 | P0 | **Done.** Recommend prepared statement caching for every production pool, and run the integration tests with it. | [18.8% more Flows/s on Vert.x 5.2.5](benchmark.md#prepared-statement-cache) |
 | FIX-14 | P0 | **Done.** Read a page of the backlog per pick-up query, not all of it (2). | [33.4% more Flows/s with 24,000 waiting](benchmark.md#pick-up-from-a-large-backlog) |
 | FIX-10a | P0 | **Query plans done.** Measure candidate refresh against a matched control and inspect discovery query plans (2). No code changes. | To measure |
-| FIX-03 | P1 | Replace generic resource deletion with a conditional DELETE during finalization (5). | 8 per completed Flow |
+| FIX-03 | P1 | **Done.** Replace generic resource deletion with a conditional DELETE during finalization (5). | 8 per completed Flow |
 | FIX-04 | P1 | **Done.** Eliminate the initial Flow SELECT before intermediate and final saves (4–5). | 10 per Flow |
 | FIX-05 | P1 | **Done.** Remove the hook savepoint pair only if rollback detection and retry behavior are preserved (4–5). | 10 per Flow |
 | FIX-06 | P1 | Eliminate the executor lock SELECT during acquisition (3a–3b). | 2 per attempt reaching the resource write |
@@ -64,7 +64,7 @@ Savings are estimated uncached round trips unless stated otherwise.
 
 ### Main path
 
-**Proposed F-Locker API to settle before FIX-03.** Keep the existing general
+**F-Locker API.** `deleteStandalone` exists since FIX-03. The others are proposed. Keep the existing general
 methods available to other callers.
 
 | Task | Method | Zero affected rows |
@@ -78,17 +78,20 @@ lock ID has no such restriction. The two `tx` methods run in the caller's
 transaction. Accept a Vert.x `SqlClient` for `releaseStandalone` so the same
 statement can run on a guarded connection or through an autocommit pool.
 
-- **FIX-03.** Check resource ID, owner and generation in the DELETE. Verify
-  stale owners cannot finalize and a failed Flow update restores the resource
-  on rollback. Test unexpected edges in both directions.
+- **FIX-03. Done.** Final saves use `deleteStandalone`: one DELETE that checks the
+  resource ID, owner and generation, instead of five statements. A missing resource
+  is now reported as ownership lost without F-Locker's `ResourceNotFoundException` as
+  the cause: telling the cases apart takes another read. Error 1451, for a resource
+  with an edge, is passed on as it is, so the guard still looks for a hidden rollback.
+  Tests cover stale owners, a rollback that restores the resource, and edges in both
+  directions. To be benchmarked together with FIX-06.
 - **FIX-04. Done.** `FlowStoreHook.flowKey` lets a hook give the Flow's key,
   and `ClusterStoreHook` takes it from the ownership token. The store then skips
   the read and updates by key and FlowId. Hooks that don't know the key keep the
   read. The hook refuses a token of another Flow. A save both stale and without
   ownership is now reported as ownership lost, and a stale version found after
   the hook triggers `notCommitted` on the final failed attempt. A final save
-  whose resource is gone fails with `OwnershipLostException`, caused by F-Locker's
-  `ResourceNotFoundException`. On MariaDB 11.4.5, saves sent no version reads:
+  whose resource is gone fails with `OwnershipLostException`. On MariaDB 11.4.5, saves sent no version reads:
   five prepared executions fewer per Flow, as predicted. Five benchmark pairs per
   cache setting raised median throughput from 231.4 to 250.8 Flows/s (+8.4%) with
   the cache on and from 189.5 to 208.9 (+10.2%) with it off. MariaDB and the
@@ -179,8 +182,9 @@ These estimates include submission and assume no losses, retries or releases.
 |---|---:|
 | Before FIX-04 | 92 |
 | After FIX-04 | 82 |
-| Current, after FIX-05 | 72 |
-| After FIX-03 and FIX-06 as well | 62 |
+| After FIX-05 | 72 |
+| Current, after FIX-03 | 64 |
+| After FIX-06 as well | 62 |
 | With ideal warm caching on the remaining statements | 49 |
 
 Caching overlaps with SQL removal. Only 13 prepares remain after all four

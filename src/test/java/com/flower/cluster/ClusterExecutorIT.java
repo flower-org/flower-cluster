@@ -13,7 +13,6 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import com.flocker.mysql.MySqlFLockerEngine;
 import com.flocker.mysql.LockNotFoundException;
 import com.flocker.mysql.OwnershipLostException;
-import com.flocker.mysql.ResourceNotFoundException;
 import com.flower.anno.event.Concurrency;
 import com.flower.anno.event.EventFunction;
 import com.flower.anno.event.EventProfileContainer;
@@ -470,9 +469,8 @@ public class ClusterExecutorIT {
     StoredFlow finished = stored(executor, flowId);
     assertInstanceOf(
         OwnershipLostException.class, saveFailure(executor, flowId, 0, Checkpoint.BEFORE_STEP, execution));
-    Throwable lost = saveFailure(executor, flowId, 0, Checkpoint.AFTER_FLOW, execution);
-    assertInstanceOf(OwnershipLostException.class, lost);
-    assertInstanceOf(ResourceNotFoundException.class, lost.getCause());
+    assertInstanceOf(
+        OwnershipLostException.class, saveFailure(executor, flowId, 0, Checkpoint.AFTER_FLOW, execution));
     assertEquals(finished, stored(executor, flowId));
     assertEquals(
         List.of(HookedWrite.Kind.UPDATE, HookedWrite.Kind.FINAL),
@@ -1110,6 +1108,10 @@ public class ClusterExecutorIT {
    * F-Locker's fence, on its resource table: after a pick-up's lost commit, the first is recovery's release.
    * Ephemra's node fence sends the same {@code SET}, on its node table.
    */
+  /** A final save's first statement. */
+  private static final String FINAL_DELETE =
+      TABLES.render(
+          "DELETE FROM {flocker_resource} WHERE resource_id = ? AND lock_id = ? AND ownership_generation = ?");
   private static final String FENCE = TABLES.render("UPDATE {flocker_resource} SET fence_count = fence_count + 1");
 
   /**
@@ -2062,7 +2064,7 @@ public class ClusterExecutorIT {
    */
   @Test
   void onGaleraADeletionCommittedFirstRefusesTheSave() throws Exception {
-    saveRacingDeletionAcrossMembers(false);
+    saveRacingDeletionAcrossMembers(false, false);
   }
 
   /**
@@ -2071,23 +2073,41 @@ public class ClusterExecutorIT {
    */
   @Test
   void onGaleraASaveCommittedFirstIsKeptAndTheDeletionFollows() throws Exception {
-    saveRacingDeletionAcrossMembers(true);
+    saveRacingDeletionAcrossMembers(false, true);
+  }
+
+  /** As with an intermediate save: the Flow isn't finished, its resource not deleted, and the voters replay c. */
+  @Test
+  void onGaleraADeletionCommittedFirstRefusesTheFinalSave() throws Exception {
+    saveRacingDeletionAcrossMembers(true, false);
+  }
+
+  /** The Flow is finished, by the saver, and its resource gone: the deletion, done again, has nothing to release. */
+  @Test
+  void onGaleraAFinalSaveCommittedFirstIsKeptAndTheDeletionFollows() throws Exception {
+    saveRacingDeletionAcrossMembers(true, true);
   }
 
   /**
-   * A fenced save by an executor on member 1 races the voters' deletion of its node on member 2. The save after
-   * step b of a {@link ClusterItThreeStepFlow} is held at its COMMIT; then the saver loses its database, but for
-   * that held connection: its heartbeats stop, and the two voters, with the quorum of two, delete its node. Their
-   * delete hook unlocks the Flow's resource, which the save fences, and is held at its COMMIT too. Galera doesn't
-   * replicate row locks, so both wrote the resource's row, each on its own member. The first released commits; the
-   * other's COMMIT fails with error 1213. Either way the Flow is owned by exactly one side at a time: a save
-   * committed after the deletion would be a stale owner's write.
+   * A save by an executor on member 1 races the voters' deletion of its node on member 2. The save after step b of a
+   * {@link ClusterItThreeStepFlow}, or its final one, after c, is held at its COMMIT; then the saver loses its
+   * database, but for that held connection: its heartbeats stop, and the two voters, with the quorum of two, delete
+   * its node. Their delete hook unlocks the Flow's resource, which the save fences or deletes, and is held at its
+   * COMMIT too. Galera doesn't replicate row locks, so both wrote the resource's row, each on its own member. The
+   * first released commits; the other's COMMIT fails with error 1213. Either way the Flow is owned by exactly one side
+   * at a time: a save committed after the deletion would be a stale owner's write.
    *
+   * @param finalSave whether the save is the final one, which deletes the resource rather than fence it
    * @param saveWins whether the save's COMMIT is released first
    */
-  private void saveRacingDeletionAcrossMembers(boolean saveWins) throws Exception {
+  private void saveRacingDeletionAcrossMembers(boolean finalSave, boolean saveWins) throws Exception {
     MySQLConnectOptions member2 = galeraMember2();
     EphemraConfig quorumOfTwo = FAST.toBuilder().minQuorum(2).build();
+    // A Flow saved before its steps only has no save between c and the final one: a refused one replays c
+    Set<Checkpoint> checkpoints = finalSave ? BEFORE_STEPS : AFTER_ITERATIONS;
+    String step = finalSave ? "c" : "b";
+    String saved = finalSave ? "ab" : "a";
+    String marker = finalSave ? FINAL_DELETE : SAVE;
     String deleteHook = TABLES.render("DELETE FROM {executor_node} WHERE ephemeral_node_id = ?");
     try (FaultProxy votersProxy = new FaultProxy(member2.getHost(), member2.getPort())) {
       MySQLConnectOptions proxied =
@@ -2105,24 +2125,25 @@ public class ClusterExecutorIT {
             builder ->
                 builder
                     .flowTypes(ClusterItThreeStepFlow.class)
+                    .checkpoints(checkpoints)
                     .ephemraConfig(quorumOfTwo)
                     .retry(RetryPolicy.NONE),
             (saver, proxy) -> {
               ClusterItThreeStepFlow.reset();
               ClusterExecutor.Node node = Objects.requireNonNull(saver.currentNode());
               AtomicReference<FaultProxy.Hold> save = new AtomicReference<>();
-              // The voters' run of b, if they replay it, waits: the refused save's effects are checked first
+              // The voters' run of the step, if they replay it, waits: the refused save's effects are checked first
               CountDownLatch replay = new CountDownLatch(1);
               ClusterItThreeStepFlow.BEFORE_RETURNING.put(
-                  "b",
+                  step,
                   () -> {
-                    save.set(proxy.holdCommit(SAVE));
-                    ClusterItThreeStepFlow.BEFORE_RETURNING.put("b", () -> awaitQuietly(replay));
+                    save.set(proxy.holdCommit(marker));
+                    ClusterItThreeStepFlow.BEFORE_RETURNING.put(step, () -> awaitQuietly(replay));
                   });
               try {
                 Execution<ClusterItThreeStepFlow> running = run(saver, new ClusterItThreeStepFlow());
                 String flowId = running.getFlowId().toString();
-                awaitTrue(() -> save.get() != null, "the save after b armed");
+                awaitTrue(() -> save.get() != null, "the save after " + step + " armed");
                 FaultProxy.Hold saving = Objects.requireNonNull(save.get());
                 saving.reached.get(30, TimeUnit.SECONDS);
                 long flowKey = flowKey(flowId);
@@ -2132,6 +2153,7 @@ public class ClusterExecutorIT {
                   ClusterExecutor each =
                       configured(votersPool, voterId)
                           .flowTypes(ClusterItThreeStepFlow.class)
+                          .checkpoints(checkpoints)
                           .ephemraConfig(quorumOfTwo)
                           .build();
                   each.engine().registerEventProfile(ClusterItBrokenCleanup.class);
@@ -2142,26 +2164,33 @@ public class ClusterExecutorIT {
 
                 proxy.down();
                 deletion.reached.get(30, TimeUnit.SECONDS);
-                // Neither committed: the saver's node and ownership, the checkpoint after a
+                // Neither committed: the saver's node and ownership, the checkpoint before the save
                 assertEquals(
                     1, count("SELECT COUNT(*) FROM {ephemeral_node} WHERE ephemeral_node_id = ?", node.nodeId()));
                 assertEquals(
                     1,
                     count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id = ?",
                         flowKey, node.lockId()));
-                assertEquals("a", threeStepState(Objects.requireNonNull(stored(voter, flowId))).trail);
+                assertEquals(saved, threeStepState(Objects.requireNonNull(stored(voter, flowId))).trail);
 
                 if (saveWins) {
                   saving.release();
-                  awaitTrue(
-                      () -> "ab".equals(threeStepState(Objects.requireNonNull(stored(voter, flowId))).trail),
-                      "the save committed, and replicated to member 2");
-                  // Committed, so its fence matched the saver's lock and generation: it owned the Flow then. Not
-                  // checked further: the other voter's deletion, waiting behind the aborted one, may commit now
-                  // It runs c, but can't save it: its database is down
-                  ExecutionException e =
-                      assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
-                  assertTrue(hasCause(e, FlowPersistenceException.class), causes(e));
+                  // Committed, so it matched the saver's lock and generation: it owned the Flow then. Not checked
+                  // further: the other voter's deletion, waiting behind the aborted one, may commit now
+                  if (finalSave) {
+                    awaitTrue(
+                        () -> status(voter, flowId) == FlowStatus.FINISHED,
+                        "the final save committed, and replicated to member 2");
+                    assertEquals("abc", running.getFuture().get(30, TimeUnit.SECONDS).trail);
+                  } else {
+                    awaitTrue(
+                        () -> "ab".equals(threeStepState(Objects.requireNonNull(stored(voter, flowId))).trail),
+                        "the save committed, and replicated to member 2");
+                    // It runs c, but can't save it: its database is down
+                    ExecutionException e =
+                        assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
+                    assertTrue(hasCause(e, FlowPersistenceException.class), causes(e));
+                  }
                   deletion.release();
                 } else {
                   deletion.release();
@@ -2173,8 +2202,8 @@ public class ClusterExecutorIT {
                   ExecutionException e =
                       assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
                   assertTrue(hasMySqlError(e, 1213), causes(e));
-                  // Refused: the record is still at the checkpoint after a, whatever the voters do meanwhile
-                  assertEquals("a", threeStepState(Objects.requireNonNull(stored(voter, flowId))).trail);
+                  // Refused: the record is still at the checkpoint before it, whatever the voters do meanwhile
+                  assertEquals(saved, threeStepState(Objects.requireNonNull(stored(voter, flowId))).trail);
                   replay.countDown();
                 }
 
@@ -2191,8 +2220,10 @@ public class ClusterExecutorIT {
                 assertEquals("abc", threeStepState(Objects.requireNonNull(stored(voter, flowId))).trail);
                 assertEquals(1, ClusterItThreeStepFlow.A_RUNS.get(), "step a");
                 // A refused save's step replayed; a committed one's next step run by both, saved by the voters
-                assertEquals(saveWins ? 1 : 2, ClusterItThreeStepFlow.B_RUNS.get(), "step b");
-                assertEquals(saveWins ? 2 : 1, ClusterItThreeStepFlow.C_RUNS.get(), "step c");
+                int bRuns = finalSave || saveWins ? 1 : 2;
+                int cRuns = finalSave == saveWins ? 1 : 2;
+                assertEquals(bRuns, ClusterItThreeStepFlow.B_RUNS.get(), "step b");
+                assertEquals(cRuns, ClusterItThreeStepFlow.C_RUNS.get(), "step c");
                 assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey));
                 awaitTrue(
                     () -> voters.stream().allMatch(each -> each.reservedFlows() == 0), "reservations settled");

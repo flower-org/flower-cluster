@@ -79,7 +79,8 @@ creator.create(new OrderFlow(...), Instant.now().plus(Duration.ofHours(1)));  //
     locking read, before it locks;
   - every cleanup releasing and deleting in one transaction, a failed one rolling back whole, including the voters'
     deletion of the node;
-  - a Flow's resource having no children: pick-up locks it alone (`tryLockLeaf`), without looking for any;
+  - a Flow's resource having no parents and no children: pick-up locks it alone (`tryLockLeaf`), and the final write
+    deletes it alone (`deleteStandalone`), without looking for any;
   - a Flow's resource being deleted only together with its final write;
   - each node's lock being its own, never reused: a rejoined process gets a new node and a new lock;
   - the transaction guard, so a rollback Galera doesn't report can't commit half an acquisition.
