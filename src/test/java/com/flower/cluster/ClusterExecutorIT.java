@@ -39,6 +39,7 @@ import com.flower.ephemra.mysql.MySqlEphemraStore;
 import com.flower.mysql.transactions.CommitOutcomeUnknownException;
 import com.flower.mysql.transactions.FaultProxy;
 import com.flower.mysql.transactions.GuardedTransactions;
+import com.flower.mysql.transactions.HiddenRollbackException;
 import com.flower.mysql.transactions.RecordingObserver;
 import com.flower.mysql.transactions.TestDatabases;
 import com.flower.mysql.transactions.TransactionEvent;
@@ -58,7 +59,6 @@ import com.flower.persistence.mysql.MySqlFlowStore;
 import com.flower.persistence.mysql.RetryPolicy;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import io.vertx.mysqlclient.MySQLBuilder;
 import io.vertx.mysqlclient.MySQLConnectOptions;
 import io.vertx.mysqlclient.MySQLException;
 import io.vertx.sqlclient.Pool;
@@ -99,6 +99,7 @@ import java.util.logging.Filter;
 import java.util.logging.Logger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -140,7 +141,7 @@ public class ClusterExecutorIT {
     assumeTrue(host != null, "FLOWER_MYSQL_HOST not set");
     vertx = Vertx.vertx();
     options = connectOptions(host);
-    pool = MySQLBuilder.pool().with(new PoolOptions().setMaxSize(16)).connectingTo(options).using(vertx).build();
+    pool = TestDatabases.pool().with(new PoolOptions().setMaxSize(16)).connectingTo(options).using(vertx).build();
     for (String table :
         List.of(
             TABLES.executorNode(),
@@ -694,7 +695,7 @@ public class ClusterExecutorIT {
   @Test
   void shuttingDownBeforeTheNodeIsEstablishedFailsTheStart() throws Exception {
     // A pool of one connection, held: the node can't be inserted until it's returned
-    Pool small = MySQLBuilder.pool().with(new PoolOptions().setMaxSize(1)).connectingTo(options).using(vertx).build();
+    Pool small = TestDatabases.pool().with(new PoolOptions().setMaxSize(1)).connectingTo(options).using(vertx).build();
     try {
       SqlConnection held = await(small.getConnection());
       ClusterExecutor executor =
@@ -1497,7 +1498,7 @@ public class ClusterExecutorIT {
     Pool member2 =
         host2 == null
             ? null
-            : MySQLBuilder.pool()
+            : TestDatabases.pool()
                 .with(new PoolOptions().setMaxSize(16))
                 .connectingTo(galeraMember2())
                 .using(vertx)
@@ -1852,7 +1853,7 @@ public class ClusterExecutorIT {
       MySQLConnectOptions proxied =
           new MySQLConnectOptions(member2).setHost("127.0.0.1").setPort(votersProxy.port());
       Pool votersPool =
-          MySQLBuilder.pool().with(new PoolOptions().setMaxSize(16)).connectingTo(proxied).using(vertx).build();
+          TestDatabases.pool().with(new PoolOptions().setMaxSize(16)).connectingTo(proxied).using(vertx).build();
       List<ClusterExecutor> voters = new ArrayList<>();
       try {
         FaultProxy.Hold deletion = votersProxy.holdCommit(deleteHook);
@@ -2138,29 +2139,48 @@ public class ClusterExecutorIT {
                 assertEquals(0, lockedBy(pool, node), "nothing locked with the node's lock before its COMMIT");
 
                 CompletableFuture<Void> lossHook = null;
+                MySqlEphemraStore onMember2 = new MySqlEphemraStore(lossPool, TABLES.ephemra());
+                // Whether the last run found the node's row, locked from then on: without it, releaseNode does nothing
+                AtomicBoolean foundNode = new AtomicBoolean();
+                String lockNode =
+                    TABLES.render("SELECT lock_id FROM {executor_node} WHERE ephemeral_node_id = ? FOR UPDATE");
+                Supplier<CompletableFuture<Void>> runLossHook =
+                    () -> {
+                      foundNode.set(false);
+                      return onMember2.runLossHook(
+                          new LostNode(node.nodeId(), "it-subject", true, LossReason.ABANDON),
+                          (tx, lost) ->
+                              Transactions.toCompletable(
+                                  tx.preparedQuery(lockNode)
+                                      .execute(Tuple.of(lost.nodeId()))
+                                      .compose(
+                                          rows -> {
+                                            foundNode.set(rows.size() == 1);
+                                            return subject.releaseNode(tx, lost.nodeId());
+                                          })));
+                    };
+                // Of the loss hook, before and after its COMMIT is held together
+                int attempts = 0;
                 if (cleanup == Cleanup.VOTERS) {
                   proxy.down();
                 } else {
-                  MySqlEphemraStore onMember2 = new MySqlEphemraStore(lossPool, TABLES.ephemra());
                   // Until it reaches its COMMIT, held: a conflict before (1213, e.g. with the voters' heartbeats on
                   // member 2) fails it there, and it's run again; the proxy's arming carries over to the next one
-                  for (int attempt = 1; ; attempt++) {
-                    CompletableFuture<Void> running =
-                        onMember2.runLossHook(
-                            new LostNode(node.nodeId(), "it-subject", true, LossReason.ABANDON),
-                            (tx, lost) -> Transactions.toCompletable(subject.releaseNode(tx, lost.nodeId())));
+                  while (true) {
+                    attempts++;
+                    CompletableFuture<Void> running = runLossHook.get();
                     lossHook = running;
                     try {
                       CompletableFuture.anyOf(cleanupHold.reached, running).get(30, TimeUnit.SECONDS);
                     } catch (ExecutionException e) {
-                      if (attempt >= 5 || !isConflict(e)) {
+                      if (attempts >= 5 || !isConflict(e)) {
                         throw e;
                       }
                     }
                     if (cleanupHold.reached.isDone()) {
                       break;
                     }
-                    assertTrue(attempt < 5, "the loss hook never reached its COMMIT");
+                    assertTrue(attempts < 5, "the loss hook never reached its COMMIT");
                   }
                 }
                 cleanupHold.reached.get(30, TimeUnit.SECONDS);
@@ -2168,8 +2188,21 @@ public class ClusterExecutorIT {
                 if (!acquisitionWins) {
                   cleanupHold.release();
                   if (lossHook != null) {
-                    // First: if its COMMIT failed, that's why the lock below would never go
-                    lossHook.get(30, TimeUnit.SECONDS);
+                    // First: if its COMMIT failed, that's why the lock below would never go. Held, it can still lose a
+                    // conflict, e.g. with a heartbeat: then it's run again, the acquisition's COMMIT still held
+                    while (true) {
+                      try {
+                        lossHook.get(30, TimeUnit.SECONDS);
+                        break;
+                      } catch (ExecutionException e) {
+                        if (attempts >= 5 || !isConflict(e)) {
+                          throw e;
+                        }
+                        attempts++;
+                        lossHook = runLossHook.get();
+                      }
+                    }
+                    assertTrue(foundNode.get(), "cleaned up by the loss hook, not by another cleanup before it");
                   }
                   awaitTrue(() -> lockRows(pool, node) == 0, "the cleanup committed, and replicated to member 1");
                   held.release();
@@ -2449,7 +2482,7 @@ public class ClusterExecutorIT {
   }
 
   private Pool proxiedPool(MySQLConnectOptions direct, FaultProxy proxy) {
-    return MySQLBuilder.pool()
+    return TestDatabases.pool()
         .with(new PoolOptions().setMaxSize(16))
         .connectingTo(TestDatabases.proxied(direct, proxy))
         .using(Objects.requireNonNull(vertx))
@@ -2654,7 +2687,7 @@ public class ClusterExecutorIT {
     try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
       MySQLConnectOptions proxied = new MySQLConnectOptions(direct).setHost("127.0.0.1").setPort(proxy.port());
       Pool proxiedPool =
-          MySQLBuilder.pool().with(new PoolOptions().setMaxSize(8)).connectingTo(proxied).using(vertx).build();
+          TestDatabases.pool().with(new PoolOptions().setMaxSize(8)).connectingTo(proxied).using(vertx).build();
       try {
         beforeStart.accept(proxy);
         ClusterExecutor.Builder builder =
@@ -2707,11 +2740,12 @@ public class ClusterExecutorIT {
     awaitTrue(() -> executor.reservedFlows() == 0, "reservations settled");
   }
 
-  /** Whether {@code error} is a conflict a transaction may fail with before its COMMIT: a deadlock, or Galera's. */
+  /** Whether {@code error} is a conflict: a deadlock, Galera's, or Galera's unreported, found by the guard. */
   private static boolean isConflict(Throwable error) {
     Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
     for (Throwable cause = error; cause != null && seen.add(cause); cause = cause.getCause()) {
-      if (cause instanceof MySQLException && ((MySQLException) cause).getErrorCode() == 1213) {
+      if (cause instanceof HiddenRollbackException
+          || (cause instanceof MySQLException && ((MySQLException) cause).getErrorCode() == 1213)) {
         return true;
       }
     }
@@ -2818,7 +2852,7 @@ public class ClusterExecutorIT {
   }
 
   private Pool sizedPool(int connections) {
-    return MySQLBuilder.pool()
+    return TestDatabases.pool()
         .with(new PoolOptions().setMaxSize(connections))
         .connectingTo(Objects.requireNonNull(options))
         .using(Objects.requireNonNull(vertx))
@@ -2829,14 +2863,7 @@ public class ClusterExecutorIT {
 
   /** The database's connection options, from the environment; shared with {@link CrashingExecutor}. */
   static MySQLConnectOptions connectOptions(String host) {
-    return new MySQLConnectOptions()
-        .setHost(host)
-        .setPort(Integer.parseInt(env("FLOWER_MYSQL_PORT", "3306")))
-        .setDatabase(env("FLOWER_MYSQL_DATABASE", "flower"))
-        .setUser(env("FLOWER_MYSQL_USER", "flower"))
-        .setPassword(env("FLOWER_MYSQL_PASSWORD", "flower"))
-        .setIdleTimeout(30)
-        .setIdleTimeoutUnit(TimeUnit.SECONDS);
+    return TestDatabases.cachingStatements(TestDatabases.connectOptions(host));
   }
 
   /** A creator of these tests' Flows, on their own pool: never through an executor's proxy. */

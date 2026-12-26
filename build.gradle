@@ -22,9 +22,9 @@ dependencies {
     api project(':FLockerMySql')
     // Every transaction guarded against a rollback the database doesn't report
     api project(':flower-mysql-transactions')
-    api 'io.vertx:vertx-mysql-client:4.5.38'
-    api 'io.vertx:vertx-sql-client:4.5.38'
-    api 'io.vertx:vertx-core:4.5.38'
+    api 'io.vertx:vertx-mysql-client:5.2.5'
+    api 'io.vertx:vertx-sql-client:5.2.5'
+    api 'io.vertx:vertx-core:5.2.5'
 
     implementation 'com.google.code.findbugs:jsr305:3.0.2'
 

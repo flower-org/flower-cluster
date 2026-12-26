@@ -22,7 +22,6 @@ import com.flower.persistence.anno.Persist;
 import com.flower.persistence.anno.Persistent;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import io.vertx.mysqlclient.MySQLBuilder;
 import io.vertx.mysqlclient.MySQLConnectOptions;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
@@ -683,7 +682,7 @@ public class ClusterBenchmarkIT {
   }
 
   private static Pool pool(Vertx vertx, MySQLConnectOptions options, int size, List<Pool> pools) {
-    Pool pool = MySQLBuilder.pool().with(new PoolOptions().setMaxSize(size)).connectingTo(options).using(vertx).build();
+    Pool pool = TestDatabases.pool().with(new PoolOptions().setMaxSize(size)).connectingTo(options).using(vertx).build();
     pools.add(pool);
     return pool;
   }

@@ -71,7 +71,10 @@ public final class ClusterFlowCreator {
             builder.flowStoreObserver);
   }
 
-  /** A builder of a creator using {@code pool}: to the same database as the executors'. */
+  /**
+   * A builder of a creator using {@code pool}: to the same database as the executors', its connections configured by
+   * the caller, preferably with the driver's prepared statement cache on, as for {@link ClusterExecutor#builder}.
+   */
   public static Builder builder(Pool pool) {
     return new Builder(pool);
   }

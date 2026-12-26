@@ -332,6 +332,10 @@ public final class ClusterExecutor {
   /**
    * A builder of an executor using {@code pool}, as {@code executorId}: the Ephemra entity id of this executor,
    * stable across its restarts, 1 to 64 characters, not ending in a space.
+   *
+   * <p>The caller configures the pool's connections: an idle timeout, and preferably the driver's prepared statement
+   * cache, {@code MySQLConnectOptions.setCachePreparedStatements(true)}, which is off by default. See "Connections" in
+   * the README.
    */
   public static Builder builder(Pool pool, String executorId) {
     return new Builder(pool, executorId);
@@ -1625,7 +1629,8 @@ public final class ClusterExecutor {
      * the executor gives its node up, and its Flows with it. A few connections are enough: a node sends one
      * heartbeat at a time, besides at most {@code maxAbandonedOperations} abandoned ones still running. Use the same
      * database as the executor's pool; on Galera, preferably the same member. The caller owns it, as it does the
-     * executor's pool: it closes it after {@link ClusterExecutor#shutdown()}. Everything else, Ephemra's expiry
+     * executor's pool: it configures its connections alike, prepared statement cache included, and closes it after
+     * {@link ClusterExecutor#shutdown()}. Everything else, Ephemra's expiry
      * sweep and its delete and loss hooks included, stays on the executor's pool.
      */
     public Builder heartbeatPool(Pool value) {

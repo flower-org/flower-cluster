@@ -1,10 +1,10 @@
 package com.flower.cluster;
 
+import com.flower.mysql.transactions.TestDatabases;
 import com.flower.ephemra.EphemraConfig;
 import com.flower.persistence.FlowStatus;
 import com.flower.persistence.StoredFlow;
 import io.vertx.core.Vertx;
-import io.vertx.mysqlclient.MySQLBuilder;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
 import java.io.BufferedReader;
@@ -45,7 +45,7 @@ final class CrashingExecutor {
     long delayMillis = Long.parseLong(args[1]);
     Vertx vertx = Vertx.vertx();
     Pool pool =
-        MySQLBuilder.pool()
+        TestDatabases.pool()
             .with(new PoolOptions().setMaxSize(8))
             .connectingTo(
                 ClusterExecutorIT.connectOptions(Objects.requireNonNull(System.getenv("FLOWER_MYSQL_HOST"))))
@@ -54,8 +54,6 @@ final class CrashingExecutor {
     EphemraConfig quorumOfTwo = ClusterExecutorIT.FAST.toBuilder().minQuorum(2).build();
     ClusterExecutor executor = ClusterExecutorIT.configured(pool, "it-crash").ephemraConfig(quorumOfTwo).build();
     executor.start().get(30, TimeUnit.SECONDS);
-    ClusterExecutor.Node node = Objects.requireNonNull(executor.currentNode());
-    System.out.println(NODE + node.nodeId() + " " + node.lockId());
 
     List<String> flowIds = new ArrayList<>();
     for (int i = 0; i < flows; i++) {
@@ -81,6 +79,9 @@ final class CrashingExecutor {
       }
       System.out.println(FLOW + flowId);
     }
+    // Only now: a stall while starting up can lose the first node, and the executor then goes on as another
+    ClusterExecutor.Node node = Objects.requireNonNull(executor.currentNode());
+    System.out.println(NODE + node.nodeId() + " " + node.lockId());
     System.out.println(READY);
     System.out.flush();
     Thread.sleep(Long.MAX_VALUE);

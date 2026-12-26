@@ -55,6 +55,25 @@ The report has, each on its own line:
   submissions. MariaDB doesn't digest prepared executions, so there check the server-wide prepared executions and the
   rows by table.
 
+## Prepared statement cache
+
+Five pairs of runs on MariaDB 11.4.5 in December 2026, alternating between the cache off and on. Each run had 2,000
+Flows, four executors with 20 connections each, page 20, shuffle on, unrestricted acquisition and no refresh. No step
+ran again in any of them.
+
+| Median of five runs | Cache off | Cache on |
+| --- | ---: | ---: |
+| Finished Flows/s | 178.0 | 230.6 |
+| Committed Transitions/s | 534.1 | 691.9 |
+| Prepared executions | 49,878 | 49,651 |
+| Statements prepared | 49,878 | 915 |
+| Checkpoint connection wait, p99 | 134.2 ms | 100.7 ms |
+
+The cache won every pair, by 18.5% to 35.3%. Its slowest run (221.2 Flows/s) beat the fastest without it (190.8). Turn
+it on in production: see
+[flower-persistence-mysql's README](../../flower-persistence-mysql/README.md#connections). The benchmark still leaves
+it off unless `FLOWER_BENCHMARK_CACHE_STATEMENTS=1`, so results compare with earlier ones.
+
 ## Observer trials on the SSD, December 2026
 
 These are preliminary results. The full observer comparison was paused after the Galera cluster

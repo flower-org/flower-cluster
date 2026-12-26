@@ -12,6 +12,7 @@ Savings are estimated uncached round trips unless stated otherwise.
 |---|---|---|---|
 | FIX-01 | P0 | Restore the production orphan sweep interval in the benchmark and establish a new baseline. | Minimal |
 | FIX-02 | P0 | Add a benchmark switch for prepared statement caching and compare both settings on unchanged SQL. | Up to 23 per Flow today |
+| FIX-13 | P0 | Recommend prepared statement caching for every production pool, and run the integration tests with it. | Measured by FIX-02: about 30% more Flows/s |
 | FIX-10a | P0 | Measure candidate refresh against a matched control and inspect discovery query plans (2). No code changes. | To measure |
 | FIX-03 | P1 | Replace generic resource deletion with a conditional DELETE during finalization (5). | 8 per completed Flow |
 | FIX-04 | P1 | Eliminate the initial Flow SELECT before intermediate and final saves (4–5). | 10 per Flow |
@@ -32,6 +33,13 @@ Savings are estimated uncached round trips unless stated otherwise.
   independent of the benchmark. Record the effective interval in the baseline.
 - **FIX-02.** Report the cache setting. Measure warm and uncached runs
   separately. Keep caching off when isolating subsequent SQL changes.
+- **FIX-13.** No module builds a pool in production code, so callers must turn the
+  cache on. Document it, with its limits. Run the integration tests with the
+  cache on by default, and off with `FLOWER_IT_CACHE_STATEMENTS=0`. Verify hidden
+  rollbacks, retries and connection reuse both ways. Keep the benchmark's default.
+  On Galera, the driver lost a cached statement's parameter types after a
+  conflict. Move to Vert.x 5.2.5, with the driver fixed in the `vertx-sql-client`
+  submodule until a release has the fix.
 - **FIX-10a.** Use existing settings with shuffle on, page size 100 and
   concurrency 4. Alternate refresh off and refresh after 5 attempts on the
   same backlog. Compare losses per win, candidate query count and latency,
