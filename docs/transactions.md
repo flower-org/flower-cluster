@@ -1,4 +1,9 @@
-# SQL operations on one Flower Cluster executor
+# SQL transactions from Flow submission to completion
+
+The creator commits **one INSERT** (1). An executor discovers the Flow (2),
+claims it in a separate transaction (3a) and saves each checkpoint in its
+own transaction (4–5). The creator can return before any executor sees the
+Flow. A notification can shorten that wait without transferring ownership.
 
 By default, one page read can lead to dozens of independent acquisition
 transactions, up to the executor's remaining capacity. Set
@@ -12,7 +17,7 @@ for another candidate in the same round. Optional `refreshCandidatesAfter(k)`
 then lets the executor reread a page after starting `k` attempts if candidates
 remain. Skipped rows do not count. A refresh repeats operation 2 from the
 same cursor and skips keys already tried this round. It can change how often
-operations 2, 3a and 3b run without changing either transaction boundary.
+operations 2, 3a and 3b run without changing any transaction boundary.
 
 While claims are outstanding, other Flows can save checkpoints, Ephemra can
 heartbeat and a voter can clean up a failed peer. These operations share
@@ -31,8 +36,9 @@ its caller's transaction. A retry starts another attempt.
 
 The letters describe the normal SQL path. They say nothing about how many rows
 the database examines or locks, or whether the attempt commits. For example, a
-heartbeat increments the current version in one `UPDATE` (W). A losing claim
-executes a locking read and an `UPDATE` that affects zero rows (RW), then rolls back.
+heartbeat increments the current version in one `UPDATE` (W). After a locking
+read, a claim can lose to a duplicate `INSERT` (3a) or an `UPDATE` that affects
+zero rows (3b). Both paths are RW and roll back.
 
 **Statement** means one standalone SQL statement under autocommit.
 **Guarded** means one explicit transaction with rollback detection. The guard's
@@ -43,7 +49,7 @@ savepoints, connection setup and transaction control are excluded from these cla
 | # | Operation | Class | Boundary | Work and trigger |
 |---|---|---|---|---|
 | 1 | Submit a Flow | W | Statement per submission | `ClusterFlowCreator` inserts the Flow as SUBMITTED with its initial state. No resource, lock or cluster membership is involved. |
-| 2 | Discover candidates | R | Statement per page | Read due, SUBMITTED or RUNNING Flows of supported types that nobody owns. Runs at each poll and requested pickup. The read reserves nothing in SQL. |
+| 2 | Discover candidates | R | Statement per page | Read due, SUBMITTED or RUNNING Flows of supported types that nobody owns. A poll or pickup request can start a round if the executor has a node and spare capacity. The read reserves nothing in SQL. |
 | 3a | Acquire a submitted Flow for the first time | RW | Guarded per attempt | Check the executor lock, insert the resource already owned with `createLockedLeaf`, then read the Flow `FOR UPDATE` and verify identity and that it is still SUBMITTED. |
 | 3b | Reacquire a released Flow | RW | Guarded per attempt | Check the executor lock, conditionally claim the existing resource with `tryLockLeaf`, then read the Flow `FOR UPDATE` and verify identity and status. |
 | 4 | Save an intermediate checkpoint | RW | Guarded per save | The first is `BEFORE_FLOW`, which turns a SUBMITTED Flow RUNNING. Read the Flow's key, type, version and status, fence ownership, then conditionally update the Flow state and version. |
@@ -57,9 +63,20 @@ released before its first checkpoint: it is still SUBMITTED but already has a
 resource. A RUNNING Flow without a resource is never a candidate, and 3a
 refuses one if it meets it.
 
-**Creating is not acquiring.** The submission commits alone and leaves the Flow
-to whichever executor claims it. A notification sends no SQL. It asks an
-executor to run operation 2 now instead of at its next poll.
+**What survives a restart.** SUBMITTED means no execution checkpoint has
+committed. The owner may already have entered `BEFORE_FLOW`. If cleanup
+releases it then, the next owner uses 3b and starts from the submitted
+`@Persist` state with `wasResumed() == false`. The event can run twice.
+The generation changes on release and reacquisition, so a late save by the
+old owner fails the ownership fence. Once the first intermediate save commits,
+the Flow is RUNNING and a new owner resumes from the checkpoint.
+
+**Notification is optional.** After a confirmed commit, `ClusterFlowCreator`
+completes the caller's future before calling the notifier. A notifier failure
+leaves the submission intact. The benchmark's in-process `requestPickUp()`
+call issues no SQL itself. It requests normal discovery (2), without naming
+a Flow. Polling covers a missed request, a full executor, a future due time
+or a row that is not yet visible on another Galera member.
 
 **Nothing else creates a clustered Flow.** The store can still create a Flow
 with its first save in a guarded transaction, as standalone persistence does.
@@ -97,10 +114,11 @@ Operations 15 and 16 are caller-driven and need not occur during execution.
 
 ## Where operations compete
 
-- **Connections.** By default all operations use the main pool. With a separate
-  heartbeat pool, registration and heartbeat (7–8) use it. Voter work, loss
-  handling, acquisition, saves and releases still share the main pool. Even
-  claims for unrelated Flows can delay a checkpoint by occupying connections.
+- **Connections.** The creator uses its supplied pool. Executor operations
+  share the main pool by default. With a separate heartbeat pool, registration
+  and heartbeat (7–8) use it. Voter work, loss handling, acquisition, saves
+  and releases still share the main pool. Even claims for unrelated Flows
+  can delay a checkpoint by occupying connections.
 - **One Flow.** A discovery result can be stale immediately. Competing claims
   target the same resource with `WHERE resource_id = ? AND lock_id IS NULL`, or
   insert the same resource ID if it was never acquired. On one server the second
@@ -117,13 +135,12 @@ Operations 15 and 16 are caller-driven and need not occur during execution.
   load separately from the cost of a single release.
 
 Default pickup and orphan sweep intervals are **1 s** and **60 s**. The
-`ClusterBenchmarkIT` harness sets **100 ms** and **1 s** respectively. A pickup
-tick can skip a busy executor or fetch several pages, so the timer frequency
-alone does not tell us the SQL query rate. Notifications add rounds. They are
-coalesced: requests made while a round runs lead to one more. Under a steady
-stream of submissions a notified executor with free capacity can therefore run
-rounds back to back. The number of extra rounds is bounded by how long a round
-takes, not by the number of submissions.
+[cluster benchmark](benchmark.md) defaults to **100 ms** and **1 s**.
+Its backlog workload uses polling. In immediate mode the creator can notify
+one executor in turn (default), all executors or none. Requests arriving
+during one round coalesce into at most one follow-up round per executor.
+A busy executor can run rounds back to back. A round can read several pages
+or skip discovery entirely, so count candidate queries separately from requests.
 
 ## What each transaction pays for
 
@@ -157,7 +174,9 @@ hidden rollbacks and safe connection reuse.
 
 The three-step Flow of `ClusterBenchmarkIT` is submitted, acquired once and runs
 to the end. It commits five checkpoints: `BEFORE_FLOW`, one after each of its
-three steps and the final one. Its Transitions are the three in between.
+three steps and the final one. That gives three committed Flower
+Transitions. The table shows costs **per attempt**. Multiply each row by its
+attempt count to get the total.
 
 | Operation | Attempts per Flow | Prepared statements | Guard commands | Hook commands | Estimated round trips | Outcome |
 |---|---:|---:|---:|---:|---:|---|
@@ -166,20 +185,14 @@ three steps and the final one. Its Transitions are the three in between.
 | Intermediate save (4) | 4 | 3 | 6 | 2 | 14 | Commit |
 | Final save (5) | 1 | 7 | 6 | 2 | 22 | Commit |
 | First acquisition lost to a duplicate insert (3a) | L | 2 | 6 | 0 | 10 | Rollback |
-| First acquisition of a Flow already finished (3a) | Rare | 3 | 6 | 0 | 12 | Rollback |
+| First acquisition of a Flow already finished (3a) | N | 3 | 6 | 0 | 12 | Rollback |
 
-With **L** claims lost to a duplicate insert per win and no other retries or failures, that is
-**7 commits, L rollbacks, 23 + 2L prepared statements and 92 + 10L round
-trips** per Flow. In general, a Flow of **n** Transitions saves n + 1
-intermediate checkpoints and costs **n + 4 commits** and **50 + 14n + 10L
-round trips**. A MariaDB query log confirmed the counts of the submission, the
-won and lost first acquisition and both kinds of checkpoint.
-
-The last row is not part of L. An executor read the Flow as submitted, but by
-the time it inserts the resource, another has run and finished the Flow, and
-deleted its resource. The insert succeeds, the Flow read finds a final row
-(`NOT_RUNNING`), and the attempt rolls back after its third statement. A
-2,000-Flow run with 2,764 failed acquisitions had one of these.
+Let **L** count duplicate resource inserts per win and **N** count late
+`NOT_RUNNING` losses per win. A late loser saw a submitted Flow, but another
+executor finished it and deleted its resource before the loser tried to
+insert. The insert succeeds. The locking read finds the final Flow and the
+transaction rolls back, undoing the insert. This costs two more round trips
+than hitting a duplicate.
 
 A first acquisition costs what a reacquisition does: the insert of the owned
 resource takes the place of the conditional update. Each release and
@@ -192,7 +205,48 @@ prepared statements and 32 round trips. Submission, first acquisition and the
 trips, but 3 commits instead of 1. The submitter waits for 2 of the 28 round
 trips.
 
-### Released Flows, as in the raw benchmark
+### Which transactions the benchmark measures
+
+With one win per Flow and no other retries or failures, both workloads have
+**L + N rolled-back claims** per Flow. The difference is the creator's
+autocommit transaction.
+
+| Per completed Flow | Committed DB transactions | Prepared executions | Estimated round trips |
+|---|---:|---:|---:|
+| Backlog submission, measured separately | 1 | 1 | 2 |
+| Backlog, from due time to completion | 6 | 22 + 2L + 3N | 90 + 10L + 12N |
+| Immediate, including submission | 7 | 23 + 2L + 3N | 92 + 10L + 12N |
+
+With no losses, **46 of 92** exchanges prepare and execute SQL, **36** run
+six outer guards and **10** check five store hooks. Reusing every prepared
+statement on a warm connection could save at most 23 exchanges. For a Flow
+with the same checkpoint pattern and *n* Transitions, the whole lifecycle
+costs *n* + 4 commits and 50 + 14*n* + 10L + 12N round trips.
+
+**Worked example from MariaDB.** In one shuffled backlog run, four executors
+read pages of 20 with unrestricted claims and no refresh. The submission
+snapshot counted 2,000 prepared executions for 2,000 Flows. The 13.48 s
+execution window saw 2,000 wins, 2,763 duplicate losses, one late loss and
+10,000 committed checkpoints.
+
+- **148.4 Flows/s** gave **445.2 committed Flower Transitions/s** and
+  **741.9 checkpoints/s**. The 12,000 acquisition and save commits alone
+  account for about **890 committed database transactions/s**.
+- The model predicts **49,529 prepared executions** (22 × 2,000 + 2 × 2,763
+  + 3) and **207,642 round trips** (90 × 2,000 + 10 × 2,763 + 12).
+- MariaDB counted **49,963 prepared executions** server-wide over a slightly
+  wider 13.97 s interval. Of the 434 extra executions, 352 candidate queries,
+  20 heartbeats and five release fences account for 377. Four executors
+  sweeping once per second would add about 56 ownership reads (13), bringing
+  the estimate to 433. The sweep count is an estimate and the intervals
+  differ, so this is an approximate reconciliation.
+
+All five sweep releases (14) rolled back with `NOTHING_TO_RELEASE`. They
+changed no ownership. For example, a Flow can finish between the sweep read
+and the release fence. The report does not distinguish a missing resource
+from a changed ownership token.
+
+### Released Flows in the raw benchmark and earlier cluster runs
 
 For the [raw benchmark workload](benchmark-raw.md), creation and initial release
 happen before measurement. Each Flow is acquired once, saves two intermediate
@@ -215,15 +269,19 @@ because five resource deletion statements replace one ownership fence.
 The general F-Locker deletion path checks hierarchy edges even for a Flow
 with no parents or children.
 
-Let **L** be lost claims per win. With no other retries or failures, each
-completed Flow costs **4 commits, L rollbacks, 16 + 2L prepared statements
-and 62 + 10L round trips**. A losing claim saves only two round trips compared
-with a win. Round trips can overlap across connections, so their count alone
-cannot predict elapsed time.
+Here **L** counts zero-row conditional updates per win (3b). With no other
+retries or failures, each completed Flow costs **4 commits, L rollbacks,
+16 + 2L prepared statements and 62 + 10L round trips**. A losing claim saves
+only two round trips compared with a win. Round trips can overlap across
+connections, so their count alone cannot predict elapsed time.
 
 With no losses, a warm prepared statement cache could save **up to 16 of
 the 62 round trips** if every execution reused a statement already prepared
 on that connection. This is a theoretical bound for these four transactions.
+
+The following cluster results predate `ClusterFlowCreator`. Each Flow had
+already run one step and been released before measurement, leaving only two
+Transitions in the window.
 
 **Earlier shuffled runs without refresh.** Three RAM runs on 25 December 2026
 recorded 4,623, 4,552 and 4,323 lost claims for 2,000 wins each. Together that gives **L ≈ 2.25** (13,498 / 6,000).
@@ -235,10 +293,6 @@ statements/s, 200 committed
 database transactions/s and 112.5 rolled-back attempts/s. That corresponds
 to 100 committed Flower Transitions/s. A Transition and a database
 transaction are different units.
-
-The cluster benchmark runs from here to the implementation references predate
-`ClusterFlowCreator`. Their Flows had run one step and been released, so they
-have the costs of this section.
 
 **Single shuffled run with refresh.** On MariaDB over private loopback, four
 executors each limited to 4 outstanding claims read pages of 100 and refreshed
@@ -255,20 +309,20 @@ see the [raw benchmark](benchmark-raw.md) and [acquisition comparisons](benchmar
 
 ## Implementation references
 
+- [ClusterFlowCreator](../src/main/java/com/flower/cluster/ClusterFlowCreator.java) submits the initial state and optionally notifies executors.
 - [ClusterExecutor](../src/main/java/com/flower/cluster/ClusterExecutor.java) handles pickup, release, node hooks and orphan sweeps.
 - [ClusterStoreHook](../src/main/java/com/flower/cluster/ClusterStoreHook.java) ties ownership checks to store writes.
 - In a Poplavok checkout, the [persistence design](../../flower-persistence-mysql/docs/design.md#transactions) covers lock ordering, fencing and uncertain commits.
 
 ## Appendix. SQL in execution order
 
-The SQL below corresponds to these revisions in the Poplavok checkout, with the
-change that introduced `ClusterFlowCreator` applied on top of them.
+The SQL below corresponds to these revisions in the Poplavok checkout.
 
 | Repository | Commit |
 |---|---|
-| flower-cluster | `c3e7b4ca2626` |
-| F-Locker | `476cbce82f19` |
-| flower-persistence-mysql | `343b1fc5f849` |
+| flower-cluster | `6ceed96d6030` |
+| F-Locker | `ea4e37995602` |
+| flower-persistence-mysql | `a7182534c5e3` |
 | Ephemra | `b0cfd9479419` |
 | flower-mysql-transactions | `5f02d2107d63` |
 
@@ -285,19 +339,23 @@ The examples cover today's Flow resources, which have no parents or children.
 F-Locker still reads the edge table on several paths. Repeated queries below
 are actual repeated executions.
 
-**Verification.** A MariaDB 11.4.5 general log of a 30-Flow
-`ClusterBenchmarkIT` run with Vert.x 4.5.38 confirmed the command order per
-connection for winning and losing claims and both kinds of checkpoint.
-The measured workload produced 30 wins, 45 zero-row losses, 60 intermediate
-saves and 30 final saves. The log shows a prepare, execute and close for
-each prepared statement. The round-trip estimates above count replies, not
-TCP packets. That log predates `ClusterFlowCreator`. A second one, of 30
-submitted Flows and their reference Flow, confirmed the submission, winning and
-losing first acquisitions (3a), both kinds of checkpoint, and the candidate
-query with its left join, for first and subsequent pages. The late
-`NOT_RUNNING` rollback, the expiry vote, voter deletion and `listRunning` were
-checked against source only. Recheck the templates and call order when these
-implementations change.
+**Verification.** Two MariaDB 11.4.5 general logs show statement order per
+connection. With uncached statements, the driver prepares, executes and closes
+each statement. The estimates count replies, not TCP packets.
+
+| 30-Flow workload, excluding the reference Flow | Wins | Rolled-back claims | Intermediate saves | Final saves |
+|---|---:|---:|---:|---:|
+| Before separate submission (3b) | 30 | 45 zero-row updates | 60 | 30 |
+| Submitted Flows (3a) | 30 | 84 duplicate inserts | 120 | 30 |
+
+The second log also shows 31 standalone submission inserts including the
+reference Flow. Across the **entire trace**, including idle polling, the
+two `LEFT JOIN` templates in operation 2 ran 315 times for the first page
+and four times with a cursor. These are not per-Flow counts.
+
+The late `NOT_RUNNING` path was observed in benchmark counters. Its rollback
+sequence, the expiry vote, voter deletion and `listRunning` were checked
+against source only. Recheck the templates and call order when code changes.
 
 ### Shared envelope for guarded transactions
 
@@ -350,9 +408,13 @@ cannot undo an already committed transaction. Store writes also have a nested
 
 ### 1. Submit a Flow · standalone
 
-Autocommit stays on, so the statement commits by itself. The checkpoint column
-holds the Flow's initial state. `at` keeps its default, NULL: no Event has fired.
-A duplicate FlowId fails with error 1062.
+Autocommit stays on. The `checkpoint` column holds serialized initial
+`@Persist` state at version 1. The event marker `at` defaults to NULL.
+A duplicate FlowId fails with error 1062 and leaves the existing row intact.
+If the commit acknowledgement is lost, the outcome is unknown and the
+creator skips notification. Retry with the same FlowId so the unique key
+prevents a second submission. If that ID was reserved for this submission,
+a duplicate on retry confirms that the original submission was stored.
 
 ```sql
 -- Store a Flow that has not started, for any executor to acquire once it is due.
