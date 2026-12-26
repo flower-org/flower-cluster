@@ -1,6 +1,6 @@
 # Transaction overhead reduction — proposed fix backlog
 
-**Status — backlog approved in review. Implementation has not started.**
+**Status — backlog approved in review. FIX-01, FIX-02 and FIX-13 are done.**
 See the [engineering notes](notes.md) for trade-offs and the
 [transaction inventory](transactions.md) for current SQL and operation numbers.
 
@@ -10,9 +10,9 @@ Savings are estimated uncached round trips unless stated otherwise.
 
 | ID | Priority | Task | Potential savings |
 |---|---|---|---|
-| FIX-01 | P0 | Restore the production orphan sweep interval in the benchmark and establish a new baseline. | Minimal |
-| FIX-02 | P0 | Add a benchmark switch for prepared statement caching and compare both settings on unchanged SQL. | Up to 23 per Flow today |
-| FIX-13 | P0 | Recommend prepared statement caching for every production pool, and run the integration tests with it. | Measured by FIX-02: about 30% more Flows/s |
+| FIX-01 | P0 | **Done.** Restore the production orphan sweep interval in the benchmark and establish a new baseline. | Minimal |
+| FIX-02 | P0 | **Done.** Add a benchmark switch for prepared statement caching and compare both settings on unchanged SQL. | Up to 23 per Flow today |
+| FIX-13 | P0 | **Done.** Recommend prepared statement caching for every production pool, and run the integration tests with it. | [18.8% more Flows/s on Vert.x 5.2.5](benchmark.md#prepared-statement-cache) |
 | FIX-10a | P0 | Measure candidate refresh against a matched control and inspect discovery query plans (2). No code changes. | To measure |
 | FIX-03 | P1 | Replace generic resource deletion with a conditional DELETE during finalization (5). | 8 per completed Flow |
 | FIX-04 | P1 | Eliminate the initial Flow SELECT before intermediate and final saves (4–5). | 10 per Flow |
@@ -33,13 +33,15 @@ Savings are estimated uncached round trips unless stated otherwise.
   independent of the benchmark. Record the effective interval in the baseline.
 - **FIX-02.** Report the cache setting. Measure warm and uncached runs
   separately. Keep caching off when isolating subsequent SQL changes.
-- **FIX-13.** No module builds a pool in production code, so callers must turn the
-  cache on. Document it, with its limits. Run the integration tests with the
-  cache on by default, and off with `FLOWER_IT_CACHE_STATEMENTS=0`. Verify hidden
-  rollbacks, retries and connection reuse both ways. Keep the benchmark's default.
+- **FIX-13. Done.** Callers build the production pools. The READMEs recommend
+  caching and document its limits. The integration tests run with the cache on
+  by default and off with `FLOWER_IT_CACHE_STATEMENTS=0`. Hidden rollbacks,
+  retries and connection reuse were checked both ways. The benchmark still
+  defaults to off. On MariaDB 11.4.5 with Vert.x 5.2.5, caching raised median
+  throughput from [207.4 to 246.4 Flows/s (+18.8%)](benchmark.md#prepared-statement-cache).
   On Galera, the driver lost a cached statement's parameter types after a
-  conflict. Move to Vert.x 5.2.5, with the driver fixed in the `vertx-sql-client`
-  submodule until a release has the fix.
+  conflict. The build uses the fixed driver in the `vertx-sql-client` submodule
+  until a release has the fix.
 - **FIX-10a.** Use existing settings with shuffle on, page size 100 and
   concurrency 4. Alternate refresh off and refresh after 5 attempts on the
   same backlog. Compare losses per win, candidate query count and latency,

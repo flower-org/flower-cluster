@@ -57,20 +57,36 @@ The report has, each on its own line:
 
 ## Prepared statement cache
 
-Five pairs of runs on MariaDB 11.4.5 in December 2026, alternating between the cache off and on. Each run had 2,000
-Flows, four executors with 20 connections each, page 20, shuffle on, unrestricted acquisition and no refresh. No step
-ran again in any of them.
+Five pairs of runs per Vert.x version in December 2026. Each pair compared the cache off and on with the same
+code. FIX-02 ran off first in each pair. On 5.2.5 the order alternated, starting with off. Each version's ten runs
+were in one session. The two versions were measured at different times, so the comparison between them is
+indicative only.
 
-| Median of five runs | Cache off | Cache on |
-| --- | ---: | ---: |
-| Finished Flows/s | 178.0 | 230.6 |
-| Committed Transitions/s | 534.1 | 691.9 |
-| Prepared executions | 49,878 | 49,651 |
-| Statements prepared | 49,878 | 915 |
-| Checkpoint connection wait, p99 | 134.2 ms | 100.7 ms |
+Standalone MariaDB 11.4.5 and the executors shared one machine (Core i7-8550U, eight logical CPUs, Temurin
+17.0.21.1+2, `-Xmx512m`). MariaDB ran in Podman with its data on a 1,400 MiB tmpfs, a 128 MiB InnoDB buffer pool,
+`innodb_flush_log_at_trx_commit=1`, 820 connections allowed, binary logging and Performance Schema off.
+Galera wasn't benchmarked for this comparison.
 
-The cache won every pair, by 18.5% to 35.3%. Its slowest run (221.2 Flows/s) beat the fastest without it (190.8). Turn
-it on in production: see
+Each run had a backlog of 2,000 Flows due together after 16 s, submitted 16 at a time without a rate limit or
+notifications. Four executors, capacity 50 each, had 20 connections each, two reserved for heartbeats. Page 20,
+shuffle on, unrestricted acquisition, no refresh, 100 ms polls, 60 s orphan sweeps, 3 s heartbeats, 10 s expiry
+and observers on. No step ran again.
+
+| Median of five runs | 4.5.38 off (FIX-02) | 4.5.38 on | 5.2.5 off | 5.2.5 on |
+| --- | ---: | ---: | ---: | ---: |
+| Finished Flows/s | 178.0 | 230.6 | 207.4 | 246.4 |
+| Finished Flows/s, range | 170.0–190.8 | 221.2–240.8 | 204.7–209.3 | 239.2–250.2 |
+| Committed Transitions/s | 534.1 | 691.9 | 622.3 | 739.1 |
+| Prepared executions | 49,878 | 49,651 | 49,696 | 49,297 |
+| Statements prepared | 49,878 | 915 | 49,696 | 915 |
+| Checkpoint connection wait, p99 | 134.2 ms | 100.7 ms | 100.7 ms | 100.7 ms |
+
+The cache won every pair, by 18.5% to 35.3% on 4.5.38 and 15.1% to 21.8% on 5.2.5. On 5.2.5 it raised median
+throughput by **18.8%**. Across those ten runs the executors lost 26,008 acquisition attempts to one another for
+20,000 finished Flows. That's 1.30 losses per win, a lead for the
+[acquisition experiments in Performance.md](../../Performance.md#3-run-the-experiments-in-order).
+
+Turn it on in production: see
 [flower-persistence-mysql's README](../../flower-persistence-mysql/README.md#connections). The benchmark still leaves
 it off unless `FLOWER_BENCHMARK_CACHE_STATEMENTS=1`, so results compare with earlier ones.
 
@@ -211,7 +227,7 @@ per-executor acquisitions, heartbeat timeouts, seeding times and Galera counters
 | Percona | 50 | 23.6 | 70.8 | 41.07 | 75.48 | 83.85 | 84.75 | 21 | 28 |
 | Percona | 200 | 19.6 | 58.7 | 56.07 | 93.46 | 101.63 | 102.28 | 341 | 66 |
 
-¹ Estimated using only the three saves remaining per Flow at the due time. See [measurement details](#what-the-numbers-mean).
+¹ Estimated using only the three saves remaining per Flow at the due time. See [measurement details](#what-the-older-numbers-mean).
 
 ### How work was distributed
 
