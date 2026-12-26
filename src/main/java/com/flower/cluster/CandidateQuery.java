@@ -1,5 +1,8 @@
 package com.flower.cluster;
 
+import com.flocker.mysql.ResourceJoin;
+import com.flower.persistence.mysql.FlowStoreTables;
+import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.Tuple;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -29,8 +32,14 @@ final class CandidateQuery {
   static final LocalDateTime NO_DUE_TIME = LocalDateTime.of(1000, 1, 1, 0, 0);
 
   private static final String NO_DUE_TIME_SQL = "CAST('1000-01-01' AS DATETIME(3))";
-  private static final String INDEX = "FORCE INDEX (idx_status_type_due)";
+  private static final String INDEX = "FORCE INDEX (" + FlowStoreTables.DUE_INDEX + ")";
   private static final String DUE = "f.execute_at <= UTC_TIMESTAMP(3)";
+
+  /** Whether a candidate has a resource: one that was never acquired doesn't. */
+  static boolean hasResource(Row candidate) {
+    // By position, the fourth in select(): the column's name is F-Locker's
+    return candidate.getLong(3) != null;
+  }
 
   /** A statement, and its parameters. */
   record Statement(String sql, Tuple args) {}
@@ -67,22 +76,23 @@ final class CandidateQuery {
   private record Part(String due, String where, String order) {}
 
   private String union(ClusterTables tables, List<Part> parts) {
+    ResourceJoin resource = tables.flocker().resourceJoin("r");
     List<String> selects = new ArrayList<>();
     for (int type = 0; type < Math.max(1, flowTypeNames.size()); type++) {
       for (Part part : parts) {
         // Only a Flow that never ran may lack a resource: its first acquisition creates it
-        selects.add(select(part, "SUBMITTED", "LEFT JOIN"));
-        selects.add(select(part, "RUNNING", "STRAIGHT_JOIN"));
+        selects.add(select(part, "SUBMITTED", "LEFT JOIN", resource));
+        selects.add(select(part, "RUNNING", "STRAIGHT_JOIN", resource));
       }
     }
     return tables.render(String.join(" UNION ALL ", selects) + " ORDER BY due, flow_key LIMIT ?");
   }
 
-  private static String select(Part part, String status, String join) {
-    return "(SELECT f.flow_key, f.flow_id, " + part.due + " AS due, r.resource_id FROM {flow} f " + INDEX + " "
-        + join + " {flocker_resource} r ON r.resource_id = f.flow_key WHERE f.`status` = '"
-        + status + "' AND f.flow_type_name = ? AND " + part.where + " AND r.lock_id IS NULL ORDER BY " + part.order
-        + " LIMIT ?)";
+  private static String select(Part part, String status, String join, ResourceJoin resource) {
+    return "(SELECT f.flow_key, f.flow_id, " + part.due + " AS due, " + resource.resourceId() + " FROM {flow} f "
+        + INDEX + " " + join + " " + resource.table() + " ON " + resource.resourceId()
+        + " = f.flow_key WHERE f.`status` = '" + status + "' AND f.flow_type_name = ? AND " + part.where + " AND "
+        + resource.isUnlocked() + " ORDER BY " + part.order + " LIMIT ?)";
   }
 
   /** The first page. */

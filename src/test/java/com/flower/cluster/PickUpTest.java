@@ -851,12 +851,12 @@ public class PickUpTest {
       return fake(
           Row.class,
           (proxy, method, args) -> {
-            switch ((String) args[0]) {
+            switch (args[0].toString()) {
               case "due":
                 return candidate.due;
               case "flow_key":
                 return candidate.key;
-              case "resource_id":
+              case "3": // resource_id
                 return candidate.key;
               case "flow_id":
                 return "flow-" + candidate.key;

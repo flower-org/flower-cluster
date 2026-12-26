@@ -3,6 +3,7 @@ package com.flower.cluster;
 import com.flocker.mysql.LockNotFoundException;
 import com.flocker.mysql.MySqlFLockerEngine;
 import com.flocker.mysql.OwnershipLostException;
+import com.flocker.mysql.ResourceJoin;
 import com.flower.conf.FlowAlreadyRunningException;
 import com.flower.conf.FlowFuture;
 import com.flower.engine.Flower;
@@ -284,10 +285,11 @@ public final class ClusterExecutor {
     // Due candidates nobody owns, in a total order (due time, then flow_key), read a page at a time from where
     // the last page ended: candidates skipped in Java (deferred, reserved) never hide the ones after them
     candidateQuery = new CandidateQuery(tables, flowTypeNames, pickUpPageSize);
+    ResourceJoin owned = tables.flocker().resourceJoin("r");
     sweepSql =
         tables.render(
-            "SELECT r.resource_id, r.ownership_generation, f.flow_id FROM {flocker_resource} r "
-                + "JOIN {flow} f ON f.flow_key = r.resource_id WHERE r.lock_id = ?");
+            "SELECT " + owned.resourceId() + ", " + owned.ownershipGeneration() + ", f.flow_id FROM " + owned.table()
+                + " JOIN {flow} f ON f.flow_key = " + owned.resourceId() + " WHERE " + owned.isLockedBy());
     insertNodeSql = tables.render("INSERT INTO {executor_node} (ephemeral_node_id, lock_id) VALUES (?, ?)");
     selectNodeSql = tables.render("SELECT lock_id FROM {executor_node} WHERE ephemeral_node_id = ? FOR UPDATE");
     deleteNodeSql = tables.render("DELETE FROM {executor_node} WHERE ephemeral_node_id = ?");
@@ -1178,7 +1180,7 @@ public final class ClusterExecutor {
   private Future<ClusterObserver.Acquisition.Outcome> acquire(
       Node current, Reservations.Reservation reservation, Row candidate, @Nullable RoundTracking round) {
     long flowKey = candidate.getLong("flow_key");
-    boolean first = candidate.getLong("resource_id") == null;
+    boolean first = !CandidateQuery.hasResource(candidate);
     long started = observer.nanoTime();
     AtomicReference<OwnershipToken> tentative = new AtomicReference<>();
     int outstanding = acquiring.incrementAndGet();
@@ -1370,9 +1372,8 @@ public final class ClusterExecutor {
                 if (reservation == null) {
                   continue;
                 }
-                OwnershipToken orphan =
-                    new OwnershipToken(
-                        row.getLong("resource_id"), current.lockId(), row.getLong("ownership_generation"));
+                // By position, in sweepSql: the columns' names are F-Locker's
+                OwnershipToken orphan = new OwnershipToken(row.getLong(0), current.lockId(), row.getLong(1));
                 log(Level.INFO, "Sweep: releasing " + reservation.flowId + ", held without an execution");
                 releases.add(
                     release(reservation.flowId, orphan, ClusterObserver.Release.Reason.SWEEP)

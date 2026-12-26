@@ -338,14 +338,14 @@ public class AcquisitionTest {
     return fake(
         Row.class,
         (proxy, method, args) -> {
-          switch ((String) args[0]) {
+          switch (args[0].toString()) {
             case "due":
               return LocalDateTime.of(2026, 1, 1, 0, 0);
             case "flow_key":
               return 1L;
             case "flow_id":
               return "flow-1";
-            case "resource_id":
+            case "3": // resource_id
               return hasResource ? 1L : null;
             default:
               return unexpected(proxy, method, args);
