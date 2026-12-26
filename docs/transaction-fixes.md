@@ -1,0 +1,161 @@
+# Transaction overhead reduction — proposed fix backlog
+
+**Status — backlog approved in review. Implementation has not started.**
+See the [engineering notes](notes.md) for trade-offs and the
+[transaction inventory](transactions.md) for current SQL and operation numbers.
+
+## Proposed order
+
+Savings are estimated uncached round trips unless stated otherwise.
+
+| ID | Priority | Task | Potential savings |
+|---|---|---|---|
+| FIX-01 | P0 | Restore the production orphan sweep interval in the benchmark and establish a new baseline. | Minimal |
+| FIX-02 | P0 | Add a benchmark switch for prepared statement caching and compare both settings on unchanged SQL. | Up to 23 per Flow today |
+| FIX-10a | P0 | Measure candidate refresh against a matched control and inspect discovery query plans (2). No code changes. | To measure |
+| FIX-03 | P1 | Replace generic resource deletion with a conditional DELETE during finalization (5). | 8 per completed Flow |
+| FIX-04 | P1 | Eliminate the initial Flow SELECT before intermediate and final saves (4–5). | 10 per Flow |
+| FIX-05 | P1 | Remove the hook savepoint pair only if rollback detection and retry behavior are preserved (4–5). | 10 per Flow |
+| FIX-06 | P1 | Eliminate the executor lock SELECT during acquisition (3a–3b). | 2 per attempt reaching the resource write |
+| FIX-12 | P1 | Review whether a checkpoint commit can be removed safely. Design only. | 1 commit per omitted save |
+| FIX-07 | P2 | Replace generic release with a conditional UPDATE, guarded or autocommit (6). | 14 or 20 per successful release |
+| FIX-08 | P2 | Release all holdings with one UPDATE during node cleanup (11–12). | 8 per cleanup with holdings |
+| FIX-09 | P2 | Bound memory used to track attempted Flow keys during candidate refresh (2). | Memory stability |
+| FIX-10b | P2 | Change discovery only if FIX-10a supports it and FIX-09 is complete (2). | Depends on measurements |
+| FIX-11 | P3 | Review remaining outer transaction guard overhead. | To assess |
+
+## Acceptance criteria
+
+### Baseline
+
+- **FIX-01.** Use the 60-second production default. Keep fast recovery tests
+  independent of the benchmark. Record the effective interval in the baseline.
+- **FIX-02.** Report the cache setting. Measure warm and uncached runs
+  separately. Keep caching off when isolating subsequent SQL changes.
+- **FIX-10a.** Use existing settings with shuffle on, page size 100 and
+  concurrency 4. Alternate refresh off and refresh after 5 attempts on the
+  same backlog. Compare losses per win, candidate query count and latency,
+  and committed Transitions/s. Inspect the plan for both discovery queries,
+  including rows examined and sorting as the backlog grows.
+
+### Main path
+
+**Proposed F-Locker API to settle before FIX-03.** Keep the existing general
+methods available to other callers.
+
+| Task | Method | Zero affected rows |
+|---|---|---|
+| FIX-03 | `deleteStandalone(tx, resourceId, lockId, generation)` | Fail with `OwnershipLostException` |
+| FIX-07 | `releaseStandalone(client, resourceId, lockId, generation)` | Return `false` |
+| FIX-08 | `releaseAll(tx, lockId)` | Return `0` |
+
+Both standalone methods require **no parents or children**. Bulk release by
+lock ID has no such restriction. The two `tx` methods run in the caller's
+transaction. Accept a Vert.x `SqlClient` for `releaseStandalone` so the same
+statement can run on a guarded connection or through an autocommit pool.
+
+- **FIX-03.** Check resource ID, owner and generation in the DELETE. Verify
+  stale owners cannot finalize and a failed Flow update restores the resource
+  on rollback. Test unexpected edges in both directions.
+- **FIX-04.** Prefer updating by FlowId. Verify that the token and FlowId
+  identify the same Flow. Address compatibility for hooks using
+  `HookedWrite.flowKey`. Update the `FlowStoreHook.notCommitted` Javadoc and
+  tests. A stale version detected after the hook runs now triggers that
+  callback on the final failed attempt. Retried attempts still skip it.
+- **FIX-05.** Depends on FIX-04's tested rollback check. Remove only the hook
+  savepoint pair. Exercise hidden rollbacks before, during and after the hook,
+  including a subsequent zero-row update. Preserve retries, observer outcomes
+  and safe connection reuse. Keep the inner check if these guarantees fail.
+- **FIX-06.** Adopt the [proposed F-Locker contract](notes.md#what-the-explicit-read-buys-us-today).
+  Empty means the claim lost and gives no guarantee that the lock exists.
+  Require foreign key checks. Map error 1452 from the executor lock foreign
+  key to `LockNotFoundException` and propagate unrelated failures. Test free,
+  held and duplicate resources with a missing lock. Race both acquisition
+  paths against cleanup on one server and across Galera members. Update the
+  lock order in `flower-persistence-mysql/docs/design.md` and the acquisition
+  dependencies in the [cluster README](../README.md).
+
+**Design FIX-04 and FIX-05 together, then implement in separate commits.**
+Implement and test the failure-only check in `GuardedTransactions` with
+**FIX-04**, before any diagnostic read after a zero-row Flow update. Even
+with the inner savepoint in place, a hidden rollback can occur between its
+release and the Flow update. A diagnostic read could then run in a new
+transaction. Test that exact sequence before starting FIX-05.
+
+Rolling back to the outer savepoint undoes the hook's writes, so use this
+check only when the attempt must already fail.
+
+```sql
+-- On a zero-row Flow update, check whether the original transaction survived.
+ROLLBACK TO SAVEPOINT flower_tx_guard;
+```
+
+- Error 1305 means the guard is missing. Test that this becomes a retryable
+  hidden rollback and skip the diagnostic read.
+- On success, classify the zero-row update as a write conflict. Any diagnostic
+  read now sees the transaction after rollback to the guard.
+- Propagate other errors. Verify full rollback and cleanup on every failure
+  path. Successful saves should issue no extra commands.
+
+### Review checkpoint frequency before P2
+
+**FIX-12. Design review only.** The user decides whether the change in
+recovery behavior is acceptable. Document the crash points, persisted state,
+events and steps that could replay, and any repeated external side effects.
+Evaluate these options independently.
+
+1. **Omit the `BEFORE_FLOW` checkpoint for submitted Flows.** The initial
+   state is already durable. Until the first step's save commits, the Flow
+   would remain SUBMITTED. A crash could replay completed `BEFORE_FLOW`
+   functions from the original submission and lose their unsaved state.
+2. **Combine the last step's checkpoint with finalization.** A crash before
+   the final commit could repeat the last step. Account for terminal delays,
+   `AFTER_FLOW` functions and their failures, which can extend the replay window.
+
+Each omitted intermediate save would remove one of seven lifecycle commits
+and 14 uncached round trips today, or 10 after FIX-04 and FIX-05. Measure
+durable storage and Galera separately if the user approves an implementation.
+The cost model below retains all five saves.
+
+### Rare paths and follow-up work
+
+- **FIX-07.** Verify generation advancement and safe retries after a lost
+  acknowledgement and reacquisition. Compare guarded and autocommit costs.
+  Autocommit bypasses the guard's `OP_RELEASE` events. Decide how to observe
+  release outcomes and compare counts across modes before selecting one.
+- **FIX-08.** Keep bulk release and lock deletion in one transaction. Test
+  empty and large ownership sets, rollback, lock ordering and concurrent claims.
+- **FIX-09.** Test a continuously replenished backlog. Show bounded memory
+  and progress. Document when a previously tried Flow can be attempted again.
+- **FIX-10b.** Proceed only after FIX-09 defines the tried-key rules and
+  FIX-10a shows a reason to change discovery. Retain a cursor fallback for
+  blocked candidates. Retrying a previously attempted Flow cannot count as
+  progress. Evaluate database sampling separately.
+- **FIX-11.** Document the failure each guard command prevents and the tests
+  needed before changing it. This task is a design review.
+
+## Cost model
+
+The three-Transition benchmark Flow has one winning claim and five saves.
+These estimates include submission and assume no losses, retries or releases.
+
+| Stage | Round trips per Flow |
+|---|---:|
+| Current | 92 |
+| After FIX-03 through FIX-06 | 62 |
+| With ideal warm caching on the remaining statements | 49 |
+
+Caching overlaps with SQL removal. Only 13 prepares remain after the four
+changes. Measure throughput independently of these protocol estimates.
+
+## Review and execution
+
+Start with the baseline once authorized. FIX-12 and FIX-11 are design
+reviews. Implementation of either requires a separate decision.
+
+After approval, keep each change independently reviewable. Include regression
+tests and affected documentation. Preserve ownership fencing, recovery and
+Galera correctness. Compare each optimization against a consistent baseline.
+
+Claude implements. Codex reviews and runs integration tests and benchmarks.
+The user coordinates reviews and makes all commits.

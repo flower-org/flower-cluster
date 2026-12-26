@@ -49,12 +49,12 @@ savepoints, connection setup and transaction control are excluded from these cla
 | # | Operation | Class | Boundary | Work and trigger |
 |---|---|---|---|---|
 | 1 | Submit a Flow | W | Statement per submission | `ClusterFlowCreator` inserts the Flow as SUBMITTED with its initial state. No resource, lock or cluster membership is involved. |
-| 2 | Discover candidates | R | Statement per page | Read due, SUBMITTED or RUNNING Flows of supported types that nobody owns. A poll or pickup request can start a round if the executor has a node and spare capacity. The read reserves nothing in SQL. |
+| 2 | Discover Flows eligible for acquisition | R | Statement per page | Read due, SUBMITTED or RUNNING Flows of supported types that nobody owns. A poll or pickup request can start a round if the executor has a node and spare capacity. The read reserves nothing in SQL. |
 | 3a | Acquire a submitted Flow for the first time | RW | Guarded per attempt | Check the executor lock, insert the resource already owned with `createLockedLeaf`, then read the Flow `FOR UPDATE` and verify identity and that it is still SUBMITTED. |
 | 3b | Reacquire a released Flow | RW | Guarded per attempt | Check the executor lock, conditionally claim the existing resource with `tryLockLeaf`, then read the Flow `FOR UPDATE` and verify identity and status. |
 | 4 | Save an intermediate checkpoint | RW | Guarded per save | The first is `BEFORE_FLOW`, which turns a SUBMITTED Flow RUNNING. Read the Flow's key, type, version and status, fence ownership, then conditionally update the Flow state and version. |
 | 5 | Finalize an existing Flow | RW | Guarded per final save | Check the stored Flow, delete its resource under the ownership token and persist FINISHED or FAILED. The final Flow row remains available. |
-| 6 | Release an unfinished Flow | RW | Guarded per release attempt | Fence the exact token and unlock the resource. Used after failed resume, interruption, shutdown or an uncertain commit. |
+| 6 | Release an unfinished Flow | RW | Guarded per release attempt | Fence the exact token and unlock the resource. Triggered by a failed resume, interruption, shutdown, an uncertain commit or a missing local reservation detected by operation 13. |
 
 **When each acquisition applies.** A submitted Flow has no resource until an
 acquisition of it commits (3a). From then on the resource exists until the
@@ -103,14 +103,13 @@ one cleanup transaction, even when it affects many Flows.
 
 | # | Operation | Class | Boundary | Work and trigger |
 |---|---|---|---|---|
-| 13 | Sweep for orphaned ownership | R | Statement per sweep | Read resources held by this executor with FlowIds and generations. Compare with local reservations after the read. |
-| 14 | Release an orphan | RW | Guarded per orphan attempt | Reuse operation 6 with the token observed by the sweep. A changed generation prevents a stale release. |
-| 15 | Retrieve a stored Flow | R | Statement per valid lookup | `FlowStore.get` reads by FlowId, including final records. |
-| 16 | List unfinished Flows | R | Statement per request | `FlowStore.listRunning` reads submitted and running records. Pickup uses the narrower query in operation 2. |
+| 13 | Find Flows owned by this executor but no longer running locally | R | Statement per sweep | Read all Flows held by this executor's lock, then check local reservations in memory. |
+| 14 | Retrieve a stored Flow | R | Statement per valid lookup | `FlowStore.get` reads by FlowId, including final records. |
+| 15 | List unfinished Flows | R | Statement per request | `FlowStore.listRunning` reads submitted and running records. Pickup uses the narrower query in operation 2. |
 
 The Ephemra voter sweep (9–11) detects lost **nodes**. The executor sweep
-(13–14) detects **ownership without a local reservation** on a live node.
-Operations 15 and 16 are caller-driven and need not occur during execution.
+(13) detects **ownership without a local reservation** on a live node.
+Operations 14 and 15 are caller-driven and need not occur during execution.
 
 ## Where operations compete
 
@@ -152,7 +151,7 @@ They exclude pool checkout, connection setup and network retransmissions.
 
 | Path | What the implementation does | Why |
 |---|---|---|
-| Standalone statements (1, 2, 8–10, 13, 15, 16) | No explicit transaction or savepoint. The voter snapshot (9) uses a plain query. The other reads and writes use prepared statements. | Each statement can complete independently. The submission needs no guard: with a single statement there is no gap in which a rollback could go unreported. |
+| Standalone statements (1, 2, 8–10, 13–15) | No explicit transaction or savepoint. The voter snapshot (9) uses a plain query. The other reads and writes use prepared statements. | Each statement can complete independently. The submission needs no guard: with a single statement there is no gap in which a rollback could go unreported. |
 | Every guarded attempt that reaches its body | Disable autocommit, begin through Vert.x and set `flower_tx_guard`. | A Galera rollback can surface on a statement close that has no reply. Autocommit off keeps subsequent writes from committing independently. The savepoint lets the caller detect the rollback. |
 | Guarded success | Release the guard, commit immediately and restore autocommit. | A missing savepoint aborts the attempt. Sending nothing between release and commit lets the commit report a conflict in that gap. |
 | Ordinary body failure, including a lost claim | Ask Vert.x to roll back, send a direct rollback and restore autocommit only after cleanup succeeds. | The driver rollback can fail. The direct command confirms the session is clean before restoring autocommit, which could otherwise commit outstanding work. |
@@ -241,7 +240,7 @@ execution window saw 2,000 wins, 2,763 duplicate losses, one late loss and
   the estimate to 433. The sweep count is an estimate and the intervals
   differ, so this is an approximate reconciliation.
 
-All five sweep releases (14) rolled back with `NOTHING_TO_RELEASE`. They
+All five sweep releases (6) rolled back with `NOTHING_TO_RELEASE`. They
 changed no ownership. For example, a Flow can finish between the sweep read
 and the release fence. The report does not distinguish a missing resource
 from a changed ownership token.
@@ -423,10 +422,12 @@ INSERT INTO `flower_flow` (flow_id, flow_type_name, `status`, `version`, execute
 VALUES (?, ?, 'SUBMITTED', 1, ?, ?, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3));
 ```
 
-### 2. Discover candidates · standalone
+### 2. Discover Flows eligible for acquisition · standalone
 
-A null `resource_id` in the result means that the Flow was never acquired, and
-selects 3a rather than 3b.
+A candidate is a due, unowned Flow of a type this executor supports.
+A SUBMITTED Flow can have no resource yet (3a) or a released resource (3b).
+A RUNNING Flow must have a released resource (3b). The read reserves nothing,
+so several executors can discover the same Flow.
 
 First page. The final parameter is the page size.
 
@@ -525,8 +526,23 @@ Only a successful commit publishes ownership.
 
 ### 4. Save an intermediate checkpoint · guarded
 
-The first read checks type, status and version. The fence binds the Flow key,
-lock ID and generation. Both updates must affect one row.
+**Why two updates?** The Flow version tells us whether the checkpoint is
+current. The lock ID and ownership generation tell us whether this executor
+still has the right to save it. Both checks must hold in the same transaction.
+
+Suppose executor A loads version 5, loses membership and has its ownership
+released by cleanup. Executor B acquires the Flow. Until B saves, the Flow
+is still at version 5, so A's late checkpoint would pass the version check
+alone. The first update rejects A's stale ownership token. The second saves
+the checkpoint only if the Flow still has the expected version, type and
+status. Both updates must affect one row or the transaction rolls back.
+
+**Why increment `fence_count`?** Ownership can change between the check and
+commit. On one server, the update locks the resource row until the transaction
+ends. On Galera, that lock cannot block cleanup on another member. Incrementing
+the counter makes the checkpoint write the same resource row that cleanup
+updates. Galera can then detect the conflict at certification and prevent
+both concurrent transactions from committing.
 
 ```sql
 -- Resolve the Flow key and check the stored type, status and version before the hook.
@@ -611,7 +627,12 @@ AND `status` IN ('SUBMITTED', 'RUNNING')
 AND flow_type_name = ?;
 ```
 
-### 6 and 14. Release a Flow or an orphan · guarded
+### 6. Release an unfinished Flow · guarded
+
+The executor calls `release()` with its execution token when it stops running
+an unfinished Flow. If the periodic check (13) finds a Flow with no local
+reservation, it calls the same method with the token read from the database.
+Both triggers run the same transaction.
 
 A zero-row fence stops the transaction. The caller treats stale ownership as
 already released. Otherwise the unlock increments the generation, then reloads
@@ -720,9 +741,9 @@ ON DUPLICATE KEY UPDATE observed_version = VALUES(observed_version), elapsed_ms 
     VALUES(elapsed_ms), marked_at = VALUES(marked_at);
 ```
 
-### 11 and 12. Delete an expired node or handle local loss · guarded
+### 11. Delete an expired node · guarded
 
-**Voter deletion only.** With no live voters the caller skips the transaction.
+With no live voters the caller skips the transaction.
 Otherwise bind the node ID, observed heartbeat version twice, live voter IDs
 and required quorum. If the query returns no row, roll back.
 
@@ -740,8 +761,8 @@ AND m.marker_node_id IN (?)) >= ?
 FOR UPDATE;
 ```
 
-**Both paths.** Local loss and normal shutdown start here. Lock the executor mapping. If absent,
-skip the rest of the shared cleanup.
+Lock the executor mapping. If it is absent, skip directly to deleting the
+expiry votes and the Ephemra node.
 
 ```sql
 -- Serialize cleanup on the mapping and find the instance's lock if it still exists.
@@ -791,7 +812,6 @@ LOCK IN SHARE MODE;
 ```
 
 For an existing mapping, delete it and the lock even if no resources were held.
-Local loss and normal shutdown finish here. Voters delete the Ephemra node row separately.
 
 ```sql
 -- Remove the mapping so a second cleanup sees that this instance was handled.
@@ -801,7 +821,7 @@ DELETE FROM `cluster_executor_node` WHERE ephemeral_node_id = ?;
 DELETE FROM `flocker_lock` WHERE lock_id = ?;
 ```
 
-**Voter deletion only.** Remove marks in both directions and delete the node,
+Remove marks in both directions and delete the node,
 even if local loss had already removed the executor mapping. All voter steps
 share one commit.
 
@@ -813,10 +833,75 @@ DELETE FROM `ephemeral_node_mark` WHERE marked_node_id = ? OR marker_node_id = ?
 DELETE FROM `ephemeral_node` WHERE ephemeral_node_id = ?;
 ```
 
-### 13. Sweep local ownership · standalone
+### 12. Handle local node loss or shutdown · guarded
 
-Compare the returned rows to local reservations. Each orphan starts a separate
-release transaction as shown under 6 and 14.
+On membership loss or normal shutdown, lock the executor mapping. If it is
+absent, cleanup is already complete and the transaction has no more work.
+The Ephemra node and its expiry votes remain for the voters to delete (11).
+
+```sql
+-- Serialize cleanup on the mapping and find the instance's lock if it still exists.
+SELECT lock_id FROM `cluster_executor_node` WHERE ephemeral_node_id = ? FOR UPDATE;
+```
+
+If the mapping exists, read all resources held by its lock.
+
+```sql
+-- Lock the resources held by this instance in ID order before releasing them.
+SELECT resource_id
+FROM `flocker_resource`
+WHERE lock_id = ?
+ORDER BY resource_id
+FOR UPDATE;
+```
+
+Only for a nonempty result, clear and reload the returned resource IDs.
+
+```sql
+-- Release the selected holdings and invalidate all their old ownership tokens.
+UPDATE `flocker_resource`
+SET lock_id = NULL, ownership_generation = ownership_generation + 1
+WHERE lock_id = ?
+AND resource_id IN (?);
+
+-- Reload the released resources and generations for unlockAll's result.
+SELECT resource_id, lock_id, ownership_generation
+FROM `flocker_resource`
+WHERE resource_id IN (?)
+ORDER BY resource_id
+LOCK IN SHARE MODE;
+
+-- Load child edges for the resources returned by unlockAll.
+SELECT parent_resource_id, child_resource_id
+FROM `flocker_parenthood`
+WHERE parent_resource_id IN (?)
+ORDER BY parent_resource_id, child_resource_id
+LOCK IN SHARE MODE;
+
+-- Load parent edges to complete the unlockAll result.
+SELECT parent_resource_id, child_resource_id
+FROM `flocker_parenthood`
+WHERE child_resource_id IN (?)
+ORDER BY child_resource_id, parent_resource_id
+LOCK IN SHARE MODE;
+```
+
+For an existing mapping, delete it and the lock even if no resources were held.
+
+```sql
+-- Remove the mapping so a second cleanup sees that this instance was handled.
+DELETE FROM `cluster_executor_node` WHERE ephemeral_node_id = ?;
+
+-- Delete the executor's lock so future claims cannot use it.
+DELETE FROM `flocker_lock` WHERE lock_id = ?;
+```
+
+### 13. Find Flows owned by this executor but no longer running locally · standalone
+
+The query returns every Flow held by this executor's lock. For each Flow,
+the executor checks its in-memory reservations. If it can reserve the Flow
+because no local reservation exists, it attempts to release ownership in a
+separate transaction (6).
 
 ```sql
 -- Find this lock's holdings and generations for comparison with local reservations.
@@ -826,7 +911,7 @@ JOIN `flower_flow` f ON f.flow_key = r.resource_id
 WHERE r.lock_id = ?;
 ```
 
-### 15. Retrieve a Flow by ID · standalone
+### 14. Retrieve a Flow by ID · standalone
 
 ```sql
 -- Load the stored state by FlowId even if the Flow has already finished.
@@ -835,7 +920,7 @@ FROM `flower_flow`
 WHERE flow_id = ?;
 ```
 
-### 16. List unfinished Flows · standalone
+### 15. List unfinished Flows · standalone
 
 ```sql
 -- Return all SUBMITTED and RUNNING records, including owned Flows and those not yet due.
