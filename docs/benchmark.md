@@ -16,6 +16,9 @@ before the measurement. The new workload does more per Flow, so **its Flows/s do
 | Commits, submission excluded | 4 | 6 |
 | Estimated round trips, no lost claims, submission excluded | 62 | 90 |
 
+**The orphan sweep interval changed as well,** from one second to the executor's 60-second default. The report
+gives it. Runs whose report doesn't swept every second, including the first ones of the new workload.
+
 Run the baseline again before comparing anything with it. The [transaction inventory](transactions.md#from-flows-per-second-to-database-transactions-per-second)
 derives both costs. The [raw benchmark](benchmark-raw.md) keeps the older mix.
 

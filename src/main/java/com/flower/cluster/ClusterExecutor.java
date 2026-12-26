@@ -1579,9 +1579,11 @@ public final class ClusterExecutor {
     private boolean voting = true;
     private int threads = TaskCheckingExecutor.DEFAULT_CORE_POOL_SIZE;
     private Duration pollInterval = Duration.ofSeconds(1);
-    private Duration sweepInterval = Duration.ofMinutes(1);
+    private Duration sweepInterval = SWEEP_INTERVAL;
     private Duration drainTimeout = Duration.ofSeconds(30);
     private Duration unresumableBackoff = Duration.ofMinutes(5);
+    /** {@link #sweepInterval}'s default. */
+    static final Duration SWEEP_INTERVAL = Duration.ofMinutes(1);
     /** {@link #shufflePickUpPage}'s default. */
     static final boolean SHUFFLE_PICK_UP_PAGE = true;
     /** {@link #maxConcurrentAcquisitions}'s default: no limit. */

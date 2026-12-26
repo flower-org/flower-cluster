@@ -130,6 +130,9 @@ import org.junit.jupiter.api.Timeout;
  * <p>Until December 2026 Flows were seeded by executors, which ran step a and released them: the window then had
  * reacquisitions, two Transitions and three checkpoints a Flow. It now has first acquisitions, which create the Flows'
  * F-Locker resources, three Transitions and five checkpoints: rates of the two don't compare.
+ *
+ * <p>Executors sweep for orphaned Flows as often as by default, every minute. Runs whose report doesn't give the
+ * interval swept every second, the first ones of this workload included.
  */
 @Timeout(value = 60, unit = TimeUnit.MINUTES, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 public class ClusterBenchmarkIT {
@@ -153,6 +156,8 @@ public class ClusterBenchmarkIT {
   private static final EphemraConfig EPHEMRA = STRESS ? AGGRESSIVE : EphemraConfig.DEFAULTS;
   /** Whether the competing executors have observers: unless {@code FLOWER_BENCHMARK_OBSERVERS=0}. */
   private static final boolean OBSERVING = !"0".equals(System.getenv("FLOWER_BENCHMARK_OBSERVERS"));
+  /** How often each executor sweeps for Flows it holds without running them: its own default, as in production. */
+  private static final Duration SWEEP_INTERVAL = ClusterExecutor.Builder.SWEEP_INTERVAL;
   /** The executor's own default, as {@code FLOWER_BENCHMARK_SHUFFLE} has it. */
   private static final String SHUFFLE_DEFAULT = ClusterExecutor.Builder.SHUFFLE_PICK_UP_PAGE ? "1" : "0";
   /** How long the observers' window may stay open after the database's, for their counts to catch up. */
@@ -459,6 +464,7 @@ public class ClusterBenchmarkIT {
               : "backlog: submitted before any executor started, due together");
       line(report, "notifications: %s", notifier.describe());
       line(report, "poll interval: %d ms", pollMillis);
+      line(report, "orphan sweep interval: %d s, the executor's default", SWEEP_INTERVAL.toSeconds());
       line(
           report,
           "submissions: %d at once, %s, by %d creator(s) with pools of their own",
@@ -635,7 +641,7 @@ public class ClusterBenchmarkIT {
             .pickUpPageSize(pageSize)
             .shufflePickUpPage(shuffle)
             .pollInterval(Duration.ofMillis(pollMillis))
-            .sweepInterval(Duration.ofSeconds(1))
+            .sweepInterval(SWEEP_INTERVAL)
             .drainTimeout(Duration.ofSeconds(60));
     if (acquisitionLimit != ClusterExecutor.Builder.UNLIMITED_ACQUISITIONS) {
       builder.maxConcurrentAcquisitions(acquisitionLimit);

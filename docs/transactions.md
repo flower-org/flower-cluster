@@ -134,7 +134,7 @@ Operations 14 and 15 are caller-driven and need not occur during execution.
   load separately from the cost of a single release.
 
 Default pickup and orphan sweep intervals are **1 s** and **60 s**. The
-[cluster benchmark](benchmark.md) defaults to **100 ms** and **1 s**.
+[cluster benchmark](benchmark.md) defaults to **100 ms** and the same **60 s**.
 Its backlog workload uses polling. In immediate mode the creator can notify
 one executor in turn (default), all executors or none. Requests arriving
 during one round coalesce into at most one follow-up round per executor.
@@ -236,9 +236,9 @@ execution window saw 2,000 wins, 2,763 duplicate losses, one late loss and
 - MariaDB counted **49,963 prepared executions** server-wide over a slightly
   wider 13.97 s interval. Of the 434 extra executions, 352 candidate queries,
   20 heartbeats and five release fences account for 377. Four executors
-  sweeping once per second would add about 56 ownership reads (13), bringing
-  the estimate to 433. The sweep count is an estimate and the intervals
-  differ, so this is an approximate reconciliation.
+  sweeping once per second, as this run did, would add about 56 ownership
+  reads (13), bringing the estimate to 433. The sweep count is an estimate and
+  the intervals differ, so this is an approximate reconciliation.
 
 All five sweep releases (6) rolled back with `NOTHING_TO_RELEASE`. They
 changed no ownership. For example, a Flow can finish between the sweep read
