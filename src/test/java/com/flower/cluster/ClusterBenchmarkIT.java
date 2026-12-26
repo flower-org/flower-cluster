@@ -98,6 +98,9 @@ import org.junit.jupiter.api.Timeout;
  *       since it started: more than the limit fails the benchmark
  *   <li>{@code FLOWER_BENCHMARK_REFRESH_AFTER}: each competing executor's refreshCandidatesAfter, which needs {@code
  *       FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY}; pages aren't read again, the executor's default, if unset
+ *   <li>{@code FLOWER_BENCHMARK_CACHE_STATEMENTS}: {@code 1} for each connection of the competing executors, those for
+ *       heartbeats included, to keep its prepared statements and reuse them; {@code 0}, the default and the driver's,
+ *       to prepare each anew for every execution. The creators' connections never keep any
  *   <li>{@code FLOWER_BENCHMARK_OBSERVERS}: if {@code 0}, the competing executors run without observers, as every
  *       run did before them: compare the two for the observers' cost. Otherwise each has {@link
  *       BenchmarkObservers}, every module's, counting
@@ -115,7 +118,7 @@ import org.junit.jupiter.api.Timeout;
  * rounds run; steps run again; executors that lost their membership; and on Galera, each member's certification
  * failures and brute-force aborts over the window.
  * Per member, from its status counters and its {@code performance_schema} where it has one, from the window's
- * start snapshot, just before the due time, to its end: prepared executions, transactions, statements by kind
+ * start snapshot, just before the due time, to its end: prepared executions, prepares, transactions, statements by kind
  * (heartbeats, acquisitions, checkpoints, finalizations, the guard's, ...), and row operations by table: see {@link
  * BenchmarkDatabaseActivity}. For {@code backlog}, the same over the submissions alone. The benchmark turns on the instruments that needs, where it may.
  *
@@ -213,6 +216,11 @@ public class ClusterBenchmarkIT {
     assertTrue(
         !refreshing || limited,
         "FLOWER_BENCHMARK_REFRESH_AFTER needs FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY");
+    String cacheSetting = TestDatabases.env("FLOWER_BENCHMARK_CACHE_STATEMENTS", "0");
+    assertTrue(
+        cacheSetting.equals("0") || cacheSetting.equals("1"),
+        "FLOWER_BENCHMARK_CACHE_STATEMENTS must be 0 or 1, not " + cacheSetting);
+    boolean cacheStatements = cacheSetting.equals("1");
     long leadMillis = TimeUnit.SECONDS.toMillis(intEnv("FLOWER_BENCHMARK_LEAD_SECONDS", 120));
 
     List<MySQLConnectOptions> members = new ArrayList<>();
@@ -293,7 +301,8 @@ public class ClusterBenchmarkIT {
       List<String> joinedAs = new ArrayList<>();
       List<BenchmarkObservers> observers = new ArrayList<>();
       for (int i = 0; i < executorCount; i++) {
-        MySQLConnectOptions member = members.get(i % members.size());
+        MySQLConnectOptions member =
+            new MySQLConnectOptions(members.get(i % members.size())).setCachePreparedStatements(cacheStatements);
         BenchmarkObservers observed = OBSERVING ? new BenchmarkObservers() : null;
         if (observed != null) {
           observers.add(observed);
@@ -433,6 +442,13 @@ public class ClusterBenchmarkIT {
           heartbeatConnections == 0
               ? "sharing each executor's pool"
               : "a pool of their own, " + heartbeatConnections + " of each executor's " + poolSize + " connections");
+      line(
+          report,
+          "prepared statements, competing executors: %s (FLOWER_BENCHMARK_CACHE_STATEMENTS=%s)",
+          cacheStatements
+              ? "kept by each connection and reused, after it prepared them once"
+              : "prepared anew for every execution",
+          cacheSetting);
       line(
           report,
           "pick-up order within a page: %s (FLOWER_BENCHMARK_SHUFFLE=%s%s)",

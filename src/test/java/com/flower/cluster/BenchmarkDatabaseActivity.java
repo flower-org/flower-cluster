@@ -19,7 +19,8 @@ import javax.annotation.Nullable;
  * which isn't the throughput window: heartbeats, sweeps and pick-up queries run before the Flows are due too.
  *
  * <ul>
- *   <li>Prepared executions, server-wide, from the {@code Com_stmt_execute} status counter: always available.
+ *   <li>Prepared executions, server-wide, from the {@code Com_stmt_execute} status counter: always available. And
+ *       prepares, from {@code Com_stmt_prepare}: about as many without a statement cache, and few with a warm one.
  *   <li>Transactions, server-wide: every client's, autocommitted statements included, so Ephemra's heartbeats too;
  *       read-write and read-only. From {@code events_transactions_summary_global_by_event_name}.
  *   <li>Statements run in the benchmark's schema, by kind: each statement digest is labelled by what sends it (Ephemra,
@@ -120,11 +121,12 @@ final class BenchmarkDatabaseActivity {
 
   /**
    * What a server did so far, when: parts it can't report are null, with why in {@link #missing}. Prepared
-   * executions are {@code Com_stmt_execute}, server-wide.
+   * executions are {@code Com_stmt_execute}, and prepares {@code Com_stmt_prepare}, server-wide.
    */
   record Snapshot(
       long takenAtNanos,
       @Nullable Long preparedExecutions,
+      @Nullable Long prepares,
       @Nullable long[] transactions,
       @Nullable Map<String, Digest> digests,
       @Nullable Map<String, long[]> rows,
@@ -153,21 +155,30 @@ final class BenchmarkDatabaseActivity {
     long takenAt = System.nanoTime();
     List<String> missing = new ArrayList<>();
     Long prepared = null;
+    Long prepares = null;
     try {
-      List<Row> rows = rows(member, "SHOW GLOBAL STATUS LIKE 'Com\\_stmt\\_execute'");
-      if (rows.isEmpty()) {
+      Map<String, Long> status = new HashMap<>();
+      for (Row row :
+          rows(member, "SHOW GLOBAL STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')")) {
+        status.put(
+            String.valueOf(row.getValue(0)).toLowerCase(Locale.ROOT), Long.parseLong(String.valueOf(row.getValue(1))));
+      }
+      prepared = status.get("com_stmt_execute");
+      prepares = status.get("com_stmt_prepare");
+      if (prepared == null) {
         missing.add("prepared executions: no Com_stmt_execute");
-      } else {
-        prepared = Long.parseLong(String.valueOf(rows.get(0).getValue(1)));
+      }
+      if (prepares == null) {
+        missing.add("statements prepared: no Com_stmt_prepare");
       }
     } catch (Exception e) {
-      missing.add("prepared executions: " + e.getMessage());
+      missing.add("prepared executions, and statements prepared: " + e.getMessage());
     }
 
     Long on = scalar(member, "SELECT @@performance_schema");
     if (on == null || on == 0) {
       missing.add("transactions, statements and rows: performance_schema is off");
-      return new Snapshot(takenAt, prepared, null, null, null, missing);
+      return new Snapshot(takenAt, prepared, prepares, null, null, null, missing);
     }
     Map<String, Boolean> enabled = new HashMap<>();
     try {
@@ -182,7 +193,7 @@ final class BenchmarkDatabaseActivity {
       }
     } catch (Exception e) {
       missing.add("transactions, statements and rows: their setup unreadable: " + e.getMessage());
-      return new Snapshot(takenAt, prepared, null, null, null, missing);
+      return new Snapshot(takenAt, prepared, prepares, null, null, null, missing);
     }
 
     long[] transactions = null;
@@ -257,7 +268,7 @@ final class BenchmarkDatabaseActivity {
         missing.add("rows: " + e.getMessage());
       }
     }
-    return new Snapshot(takenAt, prepared, transactions, digests, rowOps, missing);
+    return new Snapshot(takenAt, prepared, prepares, transactions, digests, rowOps, missing);
   }
 
   /** The report's lines for what happened between {@code before} and {@code after}. */
@@ -283,6 +294,17 @@ final class BenchmarkDatabaseActivity {
       preparedRan = pa - pb;
       lines.add(
           format("prepared executions, server-wide: %.1f/s (%d)", preparedRan / seconds, preparedRan));
+    }
+    Long sb = before.prepares();
+    Long sa = after.prepares();
+    if (sb != null && sa != null) {
+      long sent = sa - sb;
+      lines.add(
+          format(
+              "statements prepared, server-wide: %.1f/s (%d)%s",
+              sent / seconds,
+              sent,
+              preparedRan > 0 ? format(", %.1f%% of the executions", 100.0 * sent / preparedRan) : ""));
     }
 
     long[] tb = before.transactions();

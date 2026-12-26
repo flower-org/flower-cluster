@@ -420,6 +420,13 @@ is larger. Each report says which. Among the observers' counts, `candidate-query
 those reading a page again included, `candidate-query-latency` how long each took, the wait for a connection
 included, and `candidate-query-returned` the rows returned: compare their cost with the losses saved.
 
+Set `FLOWER_BENCHMARK_CACHE_STATEMENTS=1` for each connection of the competing executors to keep its prepared
+statements and reuse them, or `0`, the default, to prepare each anew for every execution, as every earlier run did.
+Their heartbeat connections follow the setting too. The creators' never cache, so submission stays comparable. Each
+report says which, and for each member how many statements were prepared next to how many were executed. A connection
+prepares each statement on first use, also inside the measured window, so a cached run starts partly cold. Its share
+of prepares shows how much. Leave the cache off when measuring a change to the SQL.
+
 Run from the Poplavok root against a scratch database. The test drops and recreates tables with the
 `cluster_bench_` prefix. Configure `FLOWER_MYSQL_DATABASE`, `FLOWER_MYSQL_USER` and
 `FLOWER_MYSQL_PASSWORD` if they differ from the test defaults. Set `FLOWER_MYSQL_PORT` for the first
