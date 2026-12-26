@@ -853,6 +853,8 @@ public class PickUpTest {
                 return candidate.due;
               case "flow_key":
                 return candidate.key;
+              case "resource_id":
+                return candidate.key;
               case "flow_id":
                 return "flow-" + candidate.key;
               default:

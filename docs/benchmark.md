@@ -1,8 +1,56 @@
 # Picking up 2,000 Flows at once
 
-This benchmark measures how quickly four executors drain a backlog of persistent Flows. The Flows have
-already run step `a` and saved a delayed Transition. They become due together. Each executor competes for
-ownership, resumes a Flow, runs `b` and `c`, and persists the result. The steps do almost no application work.
+This benchmark measures how quickly four executors run persistent Flows that other code submitted. Each executor
+competes for ownership, starts a Flow, runs its steps `a`, `b` and `c`, and persists the result. The steps do almost
+no application work.
+
+**The workload changed in December 2026,** when `ClusterFlowCreator` separated creating a Flow from running it.
+Every result below predates that. In those runs temporary executors had run step `a` and released the Flows
+before the measurement. The new workload does more per Flow, so **its Flows/s do not compare with the older ones**:
+
+| Per Flow, in the measured window | Until December 2026 | Now |
+| --- | ---: | ---: |
+| Acquisition | One of an existing resource | One that creates the resource |
+| Committed checkpoints | 3 | 5 |
+| Committed Transitions | 2 | 3 |
+| Commits, submission excluded | 4 | 6 |
+| Estimated round trips, no lost claims, submission excluded | 62 | 90 |
+
+Run the baseline again before comparing anything with it. The [transaction inventory](transactions.md#from-flows-per-second-to-database-transactions-per-second)
+derives both costs. The [raw benchmark](benchmark-raw.md) keeps the older mix.
+
+## Workloads and measures
+
+| `FLOWER_BENCHMARK_WORKLOAD` | What happens | What it shows |
+| --- | --- | --- |
+| `backlog` (default) | Every Flow is submitted before any executor starts, due together `FLOWER_BENCHMARK_LEAD_SECONDS` later. | The executors' throughput alone, at full contention. Creation is measured separately, on an otherwise idle database. |
+| `immediate` | Executors are running and idle. The Flows are submitted, due at once. | Response, and throughput with creation competing for the same database. |
+
+For `immediate`, `FLOWER_BENCHMARK_NOTIFY` chooses whom a submission notifies: `one` executor in turn (the
+default), `all`, or `off`, when executors only poll. The notifier calls executors of the same JVM directly, so it has
+no transport delay. `FLOWER_BENCHMARK_POLL_MILLIS` sets the poll interval. With the benchmark's usual
+100 ms, polling alone already responds within about 100 ms. Compare at the 1,000 ms the executor defaults to as well.
+A backlog has no notifications: nothing announces that a Flow became due.
+
+`FLOWER_BENCHMARK_SUBMIT_CONCURRENCY` (16) bounds the submissions outstanding, and
+`FLOWER_BENCHMARK_SUBMIT_RATE` the submissions started per second. Without a rate, submission outruns execution and
+the latencies of `immediate` mostly measure the queue. Set a rate well below the completed Flows/s to measure
+response. The creators use connections of their own, that many for each member, besides the executors'.
+
+The report has, each on its own line:
+
+- **creation**, Flows/s, and the latency of each `create()` until its acknowledgement;
+- **create() to step a's first run**, for `immediate`;
+- **eligible to step a's first run**, and to step c's. A Flow is eligible once it's due, or for `immediate` once its
+  submission is acknowledged. An executor may start it a moment earlier, which counts as zero;
+- **successful acquisitions**, and from the observers those tried and lost;
+- **finished Flows, committed Transitions and committed checkpoints** per second. A submission is no checkpoint. A
+  Flow's first and last checkpoints have no Transition;
+- **notifications** sent, pick-ups they requested, and rounds run: many requests share a round;
+- **database transactions and statements** over the window. For `backlog`, also over the submissions alone: expect one
+  `INSERT` a Flow and no F-Locker or Ephemra statement. For `immediate`, the window's counts include the
+  submissions. MariaDB doesn't digest prepared executions, so there check the server-wide prepared executions and the
+  rows by table.
 
 ## Observer trials on the SSD, December 2026
 
@@ -235,7 +283,9 @@ If that change fails the safety checks or leaves substantial queueing, test a se
 `maxRunning` as the budget for executions. A smaller page alone does not enforce this limit,
 since one poll can request more pages before earlier acquisitions finish.
 
-## What the numbers mean
+## What the older numbers mean
+
+For the results on this page, all from before the workload changed:
 
 - **Flows/s** divides 2,000 by the time from the common due time to the last Flow's first run of `c`.
   The clock stops before that Flow's last two saves. The test separately waits for every final commit.
@@ -344,7 +394,7 @@ at the window's end, and a CSV of every count next to the report. Two cross-chec
 the database: committed checkpoints against committed `UPDATE` and `FINAL` writes, and the executors'
 acquisition counters against `ACQUIRED` acquisitions. Set `FLOWER_BENCHMARK_OBSERVERS=0` to run
 without observers, as every run before them did. Compare the two for the observers' cost; with
-observers, numbers aren't strictly comparable with older runs. Seeders are never observed.
+observers, numbers aren't strictly comparable with older runs. The creators are never observed.
 
 Set `FLOWER_BENCHMARK_SHUFFLE=1` for the competing executors to try each pick-up page's Flows in random
 order, or `0` for due order. Unset, they use the executor's default, random. Each report says which it
@@ -381,6 +431,18 @@ export FLOWER_BENCHMARK_LEAD_SECONDS=120
 for capacity in 50 10 200
 do
   FLOWER_BENCHMARK_CAPACITY="$capacity" gradle :flower-cluster:test --rerun \
+    --tests com.flower.cluster.ClusterBenchmarkIT || break
+done
+```
+
+For the effect of notifications, submit to running executors at a rate they sustain, with and without:
+
+```sh
+export FLOWER_BENCHMARK_WORKLOAD=immediate FLOWER_BENCHMARK_CAPACITY=50
+export FLOWER_BENCHMARK_SUBMIT_RATE=50 FLOWER_BENCHMARK_POLL_MILLIS=1000
+for notify in off one all
+do
+  FLOWER_BENCHMARK_NOTIFY="$notify" gradle :flower-cluster:test --rerun \
     --tests com.flower.cluster.ClusterBenchmarkIT || break
 done
 ```

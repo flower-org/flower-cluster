@@ -144,7 +144,7 @@ observer and labels; the labels are constants, documented per module:
 |---|---|---|---|
 | flower-cluster | `ClusterExecutor.OP_ACQUIRE` | `cluster.acquire` | acquiring a Flow to resume it |
 | flower-cluster | `ClusterExecutor.OP_RELEASE` | `cluster.release` | releasing a Flow |
-| flower-persistence-mysql | `MySqlFlowStore.OP_SAVE` | `store.save` | a write, a Flow's create included |
+| flower-persistence-mysql | `MySqlFlowStore.OP_SAVE` | `store.save` | a write, a Flow's create included; not a submission, which has no transaction |
 | Ephemra | `MySqlEphemraStore.OP_INSERT_NODE` | `ephemra.insertNode` | a node's insert, with its hook |
 | Ephemra | `MySqlEphemraStore.OP_DELETE_NODE` | `ephemra.deleteNode` | an expired node's delete, with its hook |
 | Ephemra | `MySqlEphemraStore.OP_LOSS_HOOK` | `ephemra.lossHook` | a loss hook |
@@ -314,7 +314,7 @@ public interface FlowStoreObserver {
 public record FlowWriteEvent(
     String flowTypeName,            // a label: FlowTypes are few
     String flowId,                  // for logs only
-    HookedWrite.Kind kind,          // CREATE, UPDATE, FINAL: the hook's own classification
+    HookedWrite.Kind kind,          // SUBMIT, CREATE, UPDATE, FINAL: SUBMIT is a submission, which no hook sees
     @Nullable Checkpoint checkpoint, // the checkpoint saved; null for a fail, which keeps none
     FlowStatus resultingStatus,     // RUNNING, FINISHED, FAILED: what the record says if it committed
     Outcome outcome,
@@ -372,6 +372,7 @@ public interface ClusterObserver {
 
   record PickUpRound(
       Duration duration,              // until its acquisitions all ended
+      boolean requested,              // requestPickUp() was called for it, however often; else the poll's alone
       int candidatesRead,             // one read again counts each time
       int reserved,
       int acquired,
@@ -417,25 +418,30 @@ public interface ClusterObserver {
 
 As implemented, differing from the first sketch:
 
-- **Acquisitions are pick-ups only.** A Flow created here is owned by its first write, a `CREATE` that the
-  `FlowStoreObserver` already reports; reporting it again would count it twice. Pick-up never retries an
+- **Submissions aren't the executor's.** A `ClusterFlowCreator` has a `FlowStoreObserver` of its own
+  (`flowStoreObserver(...)`), told of each submission as a `SUBMIT` write. Its executor-side counterpart is the Flow's
+  first `ACQUIRED` acquisition. Notifications aren't reported: a notifier can count them itself, and
+  `PickUpRound.requested` tells which rounds they led to. A request while the executor is full is reported as a round
+  that read nothing, `capacityFull`; one without an established node isn't.
+- **Acquisitions are pick-ups,** the first of a submitted Flow included. Pick-up never retries an
   acquisition, as a Flow not acquired is left to the next round, so the event has no attempts or retries: a
   conflict is the outcome `CONFLICT`.
 - **Typed outcomes.** `TAKEN_BY_ANOTHER` is an empty `tryLockLeaf` of F-Locker's: the Flow's resource is locked, or
-  gone, as another executor finished the Flow already. Which of the two isn't read. `LOCK_GONE` is its
-  `LockNotFoundException`, and `NOT_RUNNING` a free Flow whose row is no longer RUNNING. F-Locker's
+  gone, as another executor finished the Flow already. Which of the two isn't read. For a submitted Flow's first
+  acquisition it's an empty `createLockedLeaf`: another executor created the resource. `LOCK_GONE` is its
+  `LockNotFoundException`, and `NOT_RUNNING` a free Flow whose row is final, or gone. F-Locker's
   two "not found" exceptions are new in F-Locker, subclasses of the `NoSuchElementException` it threw before: the
   lock is checked first, so a gone lock is never mistaken for a finished Flow.
 - **Releases never fail.** They're retried on any failure, so their retries count a fifth reason, `FAILED` (e.g. no
   connection), and `OUTCOME_UNKNOWN`; one whose attempts run out, or that can't be retried once the executor's timer
-  stops, is `GAVE_UP`, left to the sweep. A release of an uncertain token, a pick-up's or a create's whose commit
+  stops, is `GAVE_UP`, left to the sweep. A release of an uncertain token, of an acquisition whose commit
   wasn't acknowledged, is `UNKNOWN_OUTCOME_RECOVERY` whichever path settles it. `RESUME_FAILED` is a Flow acquired
   whose resume failed unexpectedly.
 - **Ownership refusals.** The store hook's refusals are an `OwnershipRefusedException` of its own (the reservation
   released, the node not established or gone, the Flow reserved already), F-Locker's `OwnershipLostException` from a
   fence or delete, or its `LockNotFoundException`. `FlowStoreHook.refused` recognizes exactly those, so the store
   reports them `REFUSED_BY_HOOK`. `onOwnershipLost` is the subset that refused a Flow an execution here held: an
-  `UPDATE`, or a `FINAL` write after the first. A refused create never owned anything.
+  `UPDATE` or a `FINAL` write.
 - **Shutdown phases.** Each is reported once it ends, from the first `shutdown()`; one interrupted reports nothing.
   `NODE_CLOSED` comes when the close completes, however long after a `shutdown()` future timed out; it's
   `completed` only if the close succeeded within the close timeout, twice the drain timeout, from its start.

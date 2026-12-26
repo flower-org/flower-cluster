@@ -52,6 +52,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -68,6 +69,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -82,11 +84,14 @@ import javax.annotation.Nullable;
  * ClusterExecutor executor = ClusterExecutor.builder(pool, "executor-1")
  *     .flowTypes(OrderFlow.class, ShipmentFlow.class)
  *     .build();
- * executor.start().join();                  // established in the cluster
- * FlowFuture<OrderFlow> order = executor.start(new OrderFlow(...));
+ * executor.start().join();                  // established in the cluster: picks up Flows from now on
  * ...
  * executor.shutdown().join();               // then close the pool
  * }</pre>
+ *
+ * <p>It creates no Flows: a {@link ClusterFlowCreator} does, in any process, whether executors run or not. They meet
+ * in the database only. To pick up a new Flow sooner than the next poll, have its creator's {@link
+ * FlowSubmissionNotifier} lead to {@link #requestPickUp()}.
  *
  * <p>Each executor process:
  *
@@ -94,8 +99,8 @@ import javax.annotation.Nullable;
  *   <li>is an Ephemra node, with an F-Locker lock of its own (a row of {@code cluster_executor_node}). Its
  *       executions own Flows with that lock. Losing the node releases all of them: the voting nodes' delete hook,
  *       and this process's loss hook, unlock everything the lock holds, and delete it.
- *   <li>runs the Flows it starts ({@link #start}): their first save creates them, owned by this process;
- *   <li>picks up Flows nobody owns that are due, of its FlowTypes, and resumes them from their last checkpoint;
+ *   <li>picks up Flows nobody owns that are due, of its FlowTypes: starts those that never ran, from the very
+ *       beginning, and resumes the others from their last checkpoint;
  *   <li>releases a Flow when its execution ends without finishing it, e.g. its save failed;
  *   <li>periodically sweeps Flows its lock holds that no execution of it does, and releases them.
  * </ul>
@@ -124,7 +129,7 @@ public final class ClusterExecutor {
 
   /**
    * The operation labels of the executor's own transactions, as reported to a {@link TransactionObserver}: acquiring
-   * a Flow to resume it, and releasing one. The stores' transactions carry their own labels: {@link
+   * a Flow to run it, and releasing one. The stores' transactions carry their own labels: {@link
    * MySqlFlowStore#OP_SAVE}, {@code MySqlEphemraStore.OP_*} and {@code MySqlFLockerEngine.OP_*}.
    */
   public static final String OP_ACQUIRE = "cluster.acquire";
@@ -156,7 +161,6 @@ public final class ClusterExecutor {
   private final MySqlFlowStore store;
   private final FlowerPersistence persistence;
   private final Ephemra.NodeBuilder<SqlConnection> nodeBuilder;
-  private final Set<Class<?>> flowTypes;
   private final List<String> flowTypeNames;
   private final int pickUpPageSize;
   /** Shuffles a page's candidates; null to try them in due order. */
@@ -194,6 +198,15 @@ public final class ClusterExecutor {
   private final AtomicReference<Node> node = new AtomicReference<>();
   private final AtomicBoolean started = new AtomicBoolean();
   private final AtomicBoolean pickingUp = new AtomicBoolean();
+  /**
+   * A pick-up was asked for, and no round has started since. Set by {@link #requestPickUp}, and taken by the next round
+   * before it reads anything, whoever started it.
+   */
+  private final AtomicBoolean pickUpRequested = new AtomicBoolean();
+  /** Whose node a requested round runs as: {@link #currentNode}, but for tests. */
+  private volatile Supplier<Node> requestedAs = this::currentNode;
+  /** Told of each execution started or resumed here, for tests. */
+  private final Consumer<FlowFuture<?>> onExecution;
   /** Pick-up rounds completed, for tests: that rounds ran while something was held. */
   private final AtomicLong pickUpRounds = new AtomicLong();
   private final AtomicBoolean sweeping = new AtomicBoolean();
@@ -222,6 +235,7 @@ public final class ClusterExecutor {
     maxRunning = builder.maxRunning;
     releaseAttempts = builder.releaseAttempts;
     onUnresumable = builder.onUnresumable;
+    onExecution = builder.onExecution;
 
     flowScheduler = TaskCheckingExecutor.builder().corePoolSize(builder.threads).build();
     engine = new Flower(flowScheduler);
@@ -240,7 +254,7 @@ public final class ClusterExecutor {
         new MySqlFlowStore(
             pool,
             tables.flows(),
-            new ClusterStoreHook(this, ephemraStore, flocker),
+            new ClusterStoreHook(this, flocker),
             builder.retry,
             transactionObserver,
             builder.flowStoreObserver);
@@ -259,7 +273,6 @@ public final class ClusterExecutor {
       engine.registerFlow(flowType);
       names.add(PersistentStateMapping.flowTypeName(flowType));
     }
-    flowTypes = Set.copyOf(builder.flowTypes);
     flowTypeNames = Collections.unmodifiableList(names);
     pickUpPageSize = builder.pickUpPageSize;
     pageShuffle = builder.shufflePickUpPage ? builder.pageRandom : null;
@@ -270,11 +283,13 @@ public final class ClusterExecutor {
     // the last page ended: candidates skipped in Java (deferred, reserved) never hide the ones after them
     String due = "COALESCE(f.execute_at, " + NO_DUE_TIME + ")";
     String candidates =
-        "SELECT f.flow_key, f.flow_id, " + due + " AS due FROM {flow} f "
-            + "JOIN {flocker_resource} r ON r.resource_id = f.flow_key "
-            + "WHERE f.`status` = 'RUNNING' AND f.flow_type_name IN ("
+        "SELECT f.flow_key, f.flow_id, " + due + " AS due, r.resource_id FROM {flow} f "
+            + "LEFT JOIN {flocker_resource} r ON r.resource_id = f.flow_key "
+            + "WHERE f.`status` IN ('SUBMITTED', 'RUNNING') AND f.flow_type_name IN ("
             + String.join(", ", Collections.nCopies(Math.max(1, names.size()), "?"))
-            + ") AND (f.execute_at IS NULL OR f.execute_at <= UTC_TIMESTAMP(3)) AND r.lock_id IS NULL ";
+            + ") AND (f.execute_at IS NULL OR f.execute_at <= UTC_TIMESTAMP(3)) AND r.lock_id IS NULL "
+            // Only a Flow that never ran may lack a resource: its first acquisition creates it
+            + "AND (r.resource_id IS NOT NULL OR f.`status` = 'SUBMITTED') ";
     String order = "ORDER BY due, f.flow_key LIMIT ?";
     pickUpFirstSql = tables.render(candidates + order);
     pickUpNextSql =
@@ -343,8 +358,8 @@ public final class ClusterExecutor {
    * Initializes the engines, starts this process's Ephemra node, and once it's established, picking up Flows and
    * sweeping.
    *
-   * @return completes once the node is established and the executor is ready to start Flows; fails if the node
-   *     fails, or the executor is shut down first
+   * @return completes once the node is established and the executor can acquire Flows; fails if the node fails,
+   *     or the executor is shut down first
    * @throws IllegalStateException if it was started or shut down already
    */
   public CompletableFuture<Void> start() {
@@ -389,28 +404,42 @@ public final class ClusterExecutor {
   }
 
   /**
-   * Starts a new Flow of one of this executor's FlowTypes. Its first save creates it in the store, owned by this
-   * process; if that fails, e.g. the node isn't established, the Flow fails with {@code FlowPersistenceException}.
+   * Asks for a round of pick-up now, rather than at the next poll, e.g. as Flows were submitted. Never blocks nor
+   * throws, from any thread and at any time.
    *
-   * @throws IllegalArgumentException if {@code flow} isn't of one of this executor's FlowTypes ({@link
-   *     Builder#flowTypes})
-   * @throws IllegalStateException if the executor isn't started, or is shutting down
+   * <p>A hint, not a command: the round is an ordinary one, within the executor's capacity and limits, and what it may
+   * acquire is decided in the database alone. Rounds never overlap, so requests are coalesced: those made before a
+   * round starts share it, and those made while one runs share one more after it, since the running one may have read
+   * its candidates before what they're about. Only a request starts another round, so none run in a loop.
+   *
+   * <p>Dropped, and left to the next poll, if the executor isn't started or established, is shutting down, or holds
+   * {@code maxRunning} Flows when its round would start.
    */
-  public <T> FlowFuture<T> start(T flow) {
-    if (!flowTypes.contains(flow.getClass())) {
-      throw new IllegalArgumentException(
-          flow.getClass().getName() + " isn't one of this executor's FlowTypes: " + flowTypes);
+  public void requestPickUp() {
+    if (pickUpRequested.compareAndSet(false, true)) {
+      scheduleRequestedPickUp();
     }
-    if (!started.get() || isShuttingDown()) {
-      throw new IllegalStateException("The executor isn't running");
-    }
-    return persistence.start(flow, new ClusterExecutionContext(this));
   }
 
-  private boolean isShuttingDown() {
-    synchronized (lifecycle) {
-      return shuttingDown;
+  private void scheduleRequestedPickUp() {
+    try {
+      timer.execute(
+          () ->
+              periodic(
+                  () -> {
+                    // Taken already by a round that started meanwhile
+                    if (pickUpRequested.get()) {
+                      pickUp(requestedAs);
+                    }
+                  }));
+    } catch (RejectedExecutionException e) {
+      // Shut down: other executors, or this one's next start, poll
     }
+  }
+
+  /** For tests: whose node requested rounds run as, without an established one. */
+  void requestedAs(Supplier<Node> nodes) {
+    requestedAs = nodes;
   }
 
   /** How many Flows this process holds or is acquiring or releasing: its reservations. */
@@ -484,8 +513,8 @@ public final class ClusterExecutor {
 
   /**
    * Delete and loss hooks: releases everything the node's lock holds, and deletes its row and lock. Whichever hook
-   * reads the row first does it; the other finds no row, and does nothing. In one transaction, the hook's: a create
-   * or pick-up locking with the lock either commits first, and is released here, or finds the lock gone. Package
+   * reads the row first does it; the other finds no row, and does nothing. In one transaction, the hook's: an
+   * acquisition locking with the lock either commits first, and is released here, or finds the lock gone. Package
    * visible for tests, which run it as a loss hook on another Galera member.
    */
   Future<Void> releaseNode(SqlConnection tx, String nodeId) {
@@ -558,11 +587,9 @@ public final class ClusterExecutor {
   /** The execution ended: its Flow is released unless it was finished, and its reservation removed. */
   void executionEnded(ClusterExecutionContext execution) {
     Reservations.Reservation reservation = execution.reservation();
-    if (reservation != null) {
-      // A final record deleted the resource: nothing left to release
-      settle(reservation, !execution.finalRecordWritten(), ClusterObserver.Release.Reason.EXECUTION_ENDED);
-      liveExecutions.computeIfPresent(reservation.flowId, (flowId, count) -> count > 1 ? count - 1 : null);
-    }
+    // A final record deleted the resource: nothing left to release
+    settle(reservation, !execution.finalRecordWritten(), ClusterObserver.Release.Reason.EXECUTION_ENDED);
+    liveExecutions.computeIfPresent(reservation.flowId, (flowId, count) -> count > 1 ? count - 1 : null);
   }
 
   /** {@code execution} holds a reservation of {@code flowId}, until it ends. */
@@ -801,23 +828,44 @@ public final class ClusterExecutor {
    * visible for tests, which run it without an established node.
    */
   void pickUp(Supplier<Node> nodes) {
-    Node current = nodes.get();
-    if (current == null) {
+    if (!pickingUp.compareAndSet(false, true)) {
+      // A request stays set: the running round's end sees it
       return;
     }
-    if (reservations.isClosed() || flowTypeNames.isEmpty()) {
-      return;
+    // Taken before anything is read: what a request made from now on is about may not be in this round's pages
+    boolean requested = pickUpRequested.getAndSet(false);
+    boolean running = false;
+    try {
+      running = startRound(nodes, requested);
+    } finally {
+      if (!running) {
+        roundEnded();
+      }
+    }
+  }
+
+  /** The next round may start; it does at once if one was asked for since this one started. */
+  private void roundEnded() {
+    pickingUp.set(false);
+    if (pickUpRequested.get()) {
+      scheduleRequestedPickUp();
+    }
+  }
+
+  /** Starts a round, which calls {@link #roundEnded} once it has ended; false if there's none to run. */
+  private boolean startRound(Supplier<Node> nodes, boolean requested) {
+    Node current = nodes.get();
+    if (current == null || reservations.isClosed() || flowTypeNames.isEmpty()) {
+      return false;
     }
     int capacity = maxRunning - reservations.size();
     if (capacity <= 0) {
       if (observer.enabled()) {
-        ClusterObserver.PickUpRound full = new ClusterObserver.PickUpRound(Duration.ZERO, 0, 0, 0, 0, true, null);
+        ClusterObserver.PickUpRound full =
+            new ClusterObserver.PickUpRound(Duration.ZERO, requested, 0, 0, 0, 0, true, null);
         observer.call("onPickUpRound", o -> o.onPickUpRound(full));
       }
-      return;
-    }
-    if (!pickingUp.compareAndSet(false, true)) {
-      return;
+      return false;
     }
     RoundTracking round = observer.enabled() ? new RoundTracking() : null;
     // Its acquisitions always end with it, also after a page's read failed, which is then the round's failure
@@ -827,8 +875,8 @@ public final class ClusterExecutor {
             : pickUpWithin(maxConcurrentAcquisitions, current, nodes, capacity, round);
     picked.onComplete(
             done -> {
-              pickingUp.set(false);
               pickUpRounds.incrementAndGet();
+              roundEnded();
               if (done.failed()) {
                 log(Level.WARNING, "Picking up Flows failed", done.cause());
               }
@@ -836,6 +884,7 @@ public final class ClusterExecutor {
                 ClusterObserver.PickUpRound event =
                     new ClusterObserver.PickUpRound(
                         Duration.ofNanos(Math.max(0, System.nanoTime() - round.started)),
+                        requested,
                         round.read,
                         round.reserved,
                         round.acquired.get(),
@@ -845,6 +894,7 @@ public final class ClusterExecutor {
                 observer.call("onPickUpRound", o -> o.onPickUpRound(event));
               }
             });
+    return true;
   }
 
   /**
@@ -903,7 +953,7 @@ public final class ClusterExecutor {
               if (round != null) {
                 round.reserved++;
               }
-              return acquire(current, reservation, row.getLong("flow_key"), round);
+              return acquire(current, reservation, row, round);
             })
         .run()
         .map(
@@ -1092,7 +1142,7 @@ public final class ClusterExecutor {
                 if (left > 0) {
                   Reservations.Reservation reservation = reserve(row, now);
                   if (reservation != null) {
-                    acquisitions.add(acquire(current, reservation, row.getLong("flow_key"), round));
+                    acquisitions.add(acquire(current, reservation, row, round));
                     left--;
                   }
                 }
@@ -1128,13 +1178,18 @@ public final class ClusterExecutor {
   }
 
   /**
-   * Acquires a reserved Flow, and resumes it. One transaction: F-Locker's lock of the Flow's resource with this
-   * node's lock, and the Flow's row, read {@code FOR UPDATE}, still RUNNING. No fence of the Ephemra node: the lock
+   * Acquires a reserved Flow, and runs it. One transaction: F-Locker's lock of the Flow's resource with this node's
+   * lock, and the Flow's row, read {@code FOR UPDATE}, not final. A Flow that was never acquired has no resource: it's
+   * created, locked already, and then the row must still be SUBMITTED, so a Flow that ran never gets a new resource,
+   * whose generations would start over. Of several creating it, one commits: the others find the key taken, or on
+   * Galera fail certification. No fence of the Ephemra node: the lock
    * stands for it (see "Acquiring" in the README). Never fails: a Flow that can't be acquired is left to others, or
    * the next round. Completes with its outcome once an acquired Flow is on its way, not once it has run.
    */
   private Future<ClusterObserver.Acquisition.Outcome> acquire(
-      Node current, Reservations.Reservation reservation, long flowKey, @Nullable RoundTracking round) {
+      Node current, Reservations.Reservation reservation, Row candidate, @Nullable RoundTracking round) {
+    long flowKey = candidate.getLong("flow_key");
+    boolean first = candidate.getLong("resource_id") == null;
     long started = observer.nanoTime();
     AtomicReference<OwnershipToken> tentative = new AtomicReference<>();
     int outstanding = acquiring.incrementAndGet();
@@ -1147,9 +1202,8 @@ public final class ClusterExecutor {
             OP_ACQUIRE,
             transactionObserver,
             tx ->
-                // A Flow's resource has no children: ClusterStoreHook, the only one to create any, gives it no parents
-                flocker
-                    .tryLockLeaf(tx, flowKey, current.lockId())
+                // A Flow's resource has no children: only this creates any, without parents
+                claim(tx, flowKey, current.lockId(), first)
                     .compose(
                         generation -> {
                           if (generation.isEmpty()) {
@@ -1159,13 +1213,7 @@ public final class ClusterExecutor {
                           tentative.set(new OwnershipToken(flowKey, current.lockId(), generation.getAsLong()));
                           return store.getForUpdate(tx, flowKey);
                         })
-                    .compose(
-                        stored ->
-                            stored.isPresent()
-                                    && stored.get().status() == FlowStatus.RUNNING
-                                    && stored.get().flowId().equals(reservation.flowId)
-                                ? Future.succeededFuture(stored.get())
-                                : Future.failedFuture(new NotRunningException(reservation.flowId))))
+                    .compose(stored -> acquirable(stored.orElse(null), reservation.flowId, first)))
         .transform(
             acquired -> {
               acquiring.decrementAndGet();
@@ -1199,6 +1247,30 @@ public final class ClusterExecutor {
             });
   }
 
+  /** Locks the Flow's resource, creating it if it's its first acquisition; empty if another executor has it. */
+  private Future<OptionalLong> claim(SqlConnection tx, long flowKey, long lockId, boolean first) {
+    return first ? flocker.createLockedLeaf(tx, flowKey, lockId) : flocker.tryLockLeaf(tx, flowKey, lockId);
+  }
+
+  /**
+   * The row of the Flow just locked, if it may be run; otherwise fails, which rolls the lock back.
+   *
+   * @param first whether its resource was just created: then only if it never ran. The candidate was read as such, but
+   *     it may have run and finished since, which deleted its resource.
+   */
+  static Future<StoredFlow> acquirable(@Nullable StoredFlow stored, String flowId, boolean first) {
+    if (stored == null || stored.status().isFinal() || !stored.flowId().equals(flowId)) {
+      return Future.failedFuture(new NotRunningException(flowId));
+    }
+    if (first && stored.status() != FlowStatus.SUBMITTED) {
+      return Future.failedFuture(
+          new IllegalStateException(
+              "Flow " + flowId + " ran before, but its F-Locker resource is missing: it isn't created anew, as an"
+                  + " earlier owner's token might match it"));
+    }
+    return Future.succeededFuture(stored);
+  }
+
   /**
    * Another execution holds the Flow, or finished it, since the round read it. Expected, and frequent under
    * contention: one instance, without a stack trace, and immutable.
@@ -1212,12 +1284,12 @@ public final class ClusterExecutor {
     }
   }
 
-  /** The Flow an acquisition locked isn't RUNNING, or isn't the one reserved: finished or failed since it was read. */
+  /** The Flow an acquisition locked is final, or isn't the one reserved: finished or failed since it was read. */
   private static final class NotRunningException extends IllegalStateException {
     private static final long serialVersionUID = 1L;
 
     NotRunningException(String flowId) {
-      super("Flow " + flowId + " isn't RUNNING");
+      super("Flow " + flowId + " can't be run: it's finished, failed or gone");
     }
   }
 
@@ -1254,7 +1326,7 @@ public final class ClusterExecutor {
     ClusterExecutionContext execution = new ClusterExecutionContext(this, reservation);
     try {
       // Its end releases the Flow, or not if it finishes it
-      persistence.resume(stored, execution);
+      onExecution.accept(persistence.resume(stored, execution));
     } catch (FlowResumeException e) {
       // Ended by the refusal, so released
       if (isAlreadyRunning(e)) {
@@ -1334,7 +1406,7 @@ public final class ClusterExecutor {
    * Shuts down, in the order of "Shutdown" in flower-persistence-mysql's docs/design.md:
    *
    * <ol>
-   *   <li>closes the reservations: no more pick-ups or starts, and an acquisition committing from now on is
+   *   <li>closes the reservations: no more pick-ups, and an acquisition committing from now on is
    *       released rather than started;
    *   <li>stops the Flows' scheduler, and waits for it to terminate: no execution starts a write after that;
    *   <li>drains the reservations, with the database still needed: waits for acquisitions in flight to settle, and
@@ -1525,6 +1597,7 @@ public final class ClusterExecutor {
     private int refreshCandidatesAfter = NO_REFRESH;
     /** Asked for each page: a {@link ThreadLocalRandom} belongs to the thread using it. */
     private Supplier<? extends Random> pageRandom = ThreadLocalRandom::current;
+    private Consumer<FlowFuture<?>> onExecution = execution -> {};
     private Set<Checkpoint> checkpoints = FlowerPersistence.DEFAULT_CHECKPOINTS;
     private Clock clock = Clock.systemUTC();
     private RetryPolicy retry = RetryPolicy.DEFAULT;
@@ -1596,7 +1669,7 @@ public final class ClusterExecutor {
     }
 
     /**
-     * Told about each logical write of the executor's Flow store, once, with its final outcome: see {@link
+     * Told about each logical write of the executor's Flow store, submissions not among them, once, with its final outcome: see {@link
      * FlowStoreObserver}. A write refused as its execution no longer owns the Flow is {@code REFUSED_BY_HOOK}. None
      * by default.
      */
@@ -1611,8 +1684,7 @@ public final class ClusterExecutor {
     }
 
     /**
-     * The FlowTypes this executor runs: registered on its engine, started with {@link ClusterExecutor#start(Object)},
-     * and picked up. Each must be {@code @Persistent}: {@link #build()} refuses one that isn't.
+     * The FlowTypes this executor runs: registered on its engine, and picked up. Each must be {@code @Persistent}: {@link #build()} refuses one that isn't.
      */
     public Builder flowTypes(Class<?>... value) {
       flowTypes = List.of(value);
@@ -1664,7 +1736,7 @@ public final class ClusterExecutor {
       return this;
     }
 
-    /** The most Flows this process holds at once: pick-up stops at it; starts don't. Defaults to 1000. */
+    /** The most Flows this process holds at once: pick-up stops at it. Defaults to 1000. */
     public Builder maxRunning(int value) {
       maxRunning = requirePositive(value, "maxRunning");
       return this;
@@ -1723,6 +1795,12 @@ public final class ClusterExecutor {
     /** For tests: what shuffles each page, e.g. a seeded {@link Random}, in place of {@link ThreadLocalRandom}. */
     Builder pageRandom(Supplier<? extends Random> value) {
       pageRandom = Objects.requireNonNull(value, "pageRandom");
+      return this;
+    }
+
+    /** For tests: told of each execution started or resumed, on the acquiring thread. */
+    Builder onExecution(Consumer<FlowFuture<?>> value) {
+      onExecution = Objects.requireNonNull(value, "onExecution");
       return this;
     }
 

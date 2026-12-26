@@ -79,11 +79,11 @@ final class BenchmarkDatabaseActivity {
     all.add(prepared("Ephemra: mark upserts", tables, "INSERT INTO {ephemeral_mark}"));
     all.add(prepared("Ephemra: mark deletes", tables, "DELETE FROM {ephemeral_mark}"));
     // F-Locker
-    all.add(prepared("F-Locker: locks (acquisition attempts, creates)", tables, "UPDATE {flocker_resource} SET lock_id = ?,"));
+    all.add(prepared("F-Locker: locks (reacquisitions, tried)", tables, "UPDATE {flocker_resource} SET lock_id = ?,"));
     all.add(prepared("F-Locker: unlocks (releases)", tables, "UPDATE {flocker_resource} SET lock_id = NULL"));
     all.add(prepared("F-Locker: resource fences", tables, "UPDATE {flocker_resource} SET fence_count"));
     all.add(prepared("F-Locker: hierarchy bumps", tables, "UPDATE {flocker_resource} SET hierarchy_version"));
-    all.add(prepared("F-Locker: resource creates", tables, "INSERT INTO {flocker_resource}"));
+    all.add(prepared("F-Locker: resource creates (first acquisitions, tried)", tables, "INSERT INTO {flocker_resource}"));
     all.add(prepared("F-Locker: resource deletes (finalizations)", tables, "DELETE FROM {flocker_resource}"));
     all.add(prepared("F-Locker: resource reads", tables, "SELECT resource_id, lock_id, ownership_generation"));
     all.add(prepared("F-Locker: resources of a lock", tables, "SELECT resource_id FROM {flocker_resource}"));
@@ -95,7 +95,7 @@ final class BenchmarkDatabaseActivity {
     all.add(prepared("F-Locker: lock deletes", tables, "DELETE FROM {flocker_lock}"));
     // The store
     all.add(prepared("store: checkpoints (finalizations included)", tables, "UPDATE {flow} SET"));
-    all.add(prepared("store: Flow creates", tables, "INSERT INTO {flow}"));
+    all.add(prepared("store: Flow submissions", tables, "INSERT INTO {flow}"));
     all.add(
         new Kind(
             "store: Flow rows read FOR UPDATE (acquisitions)",
@@ -383,7 +383,7 @@ final class BenchmarkDatabaseActivity {
   /** Kinds every run has, shown even at zero when prepared executions are digested: a zero there is news. */
   private static boolean isFlowWork(String label) {
     return label.startsWith("Ephemra: heartbeats")
-        || label.startsWith("F-Locker: locks")
+        || label.startsWith("F-Locker: resource creates")
         || label.startsWith("F-Locker: resource deletes")
         || label.startsWith("store: checkpoints");
   }

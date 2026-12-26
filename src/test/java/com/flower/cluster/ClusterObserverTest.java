@@ -9,11 +9,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.flocker.mysql.LockNotFoundException;
 import com.flocker.mysql.OwnershipLostException;
 import com.flocker.mysql.ResourceNotFoundException;
-import com.flower.conf.FlowFuture;
 import com.flower.ephemra.AbandonedOperations;
 import com.flower.ephemra.EphemraObserver;
 import com.flower.mysql.transactions.CommitOutcomeUnknownException;
 import com.flower.mysql.transactions.HiddenRollbackException;
+import com.flower.persistence.Checkpoint;
+import com.flower.persistence.FlowSave;
 import com.flower.persistence.mysql.FlowWriteEvent;
 import com.flower.persistence.mysql.HookedWrite;
 import io.vertx.core.Vertx;
@@ -190,7 +191,7 @@ public class ClusterObserverTest {
 
   /**
    * The builder's observers reach the modules: the node's attempts to establish fail, each reported, and so does a
-   * Flow's create, whose connection is refused before its hook runs: a failure, never a refusal.
+   * write of its store, whose connection is refused before its hook runs: a failure, never a refusal.
    */
   @Test
   @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
@@ -205,13 +206,14 @@ public class ClusterObserverTest {
         EphemraObserver.EstablishAttempt.Outcome.FAILED,
         observer.of(EphemraObserver.EstablishAttempt.class).get(0).outcome());
 
-    FlowFuture<ClusterItFlow> created = executor.start(new ClusterItFlow(1));
-    assertThrows(ExecutionException.class, () -> created.getFuture().get(30, TimeUnit.SECONDS));
+    CompletableFuture<Long> save =
+        executor.store().save(new FlowSave("f", "ClusterIT_TwoStep", 1, Checkpoint.BEFORE_FLOW, null, new byte[0]));
+    assertThrows(ExecutionException.class, () -> save.get(30, TimeUnit.SECONDS));
     List<FlowWriteEvent> writes = observer.of(FlowWriteEvent.class);
     assertEquals(1, writes.size(), writes.toString());
-    assertEquals(HookedWrite.Kind.CREATE, writes.get(0).kind());
+    assertEquals(HookedWrite.Kind.UPDATE, writes.get(0).kind());
     assertEquals(FlowWriteEvent.Outcome.FAILED, writes.get(0).outcome());
-    assertEquals(created.getFlowId().toString(), writes.get(0).flowId());
+    assertEquals("f", writes.get(0).flowId());
 
     executor.shutdown().get(30, TimeUnit.SECONDS);
     assertEquals(3, observer.of(ClusterObserver.ShutdownPhase.class).size());

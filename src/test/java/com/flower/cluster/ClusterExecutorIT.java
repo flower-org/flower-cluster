@@ -26,6 +26,7 @@ import com.flower.anno.params.common.InOut;
 import com.flower.anno.params.transit.StepRef;
 import com.flower.anno.params.transit.Terminal;
 import com.flower.conf.FlowFuture;
+import com.flower.conf.FlowId;
 import com.flower.conf.InOutPrm;
 import com.flower.conf.Transition;
 import com.flower.engine.FlowerId;
@@ -50,6 +51,7 @@ import com.flower.persistence.PersistentStateMapping;
 import com.flower.persistence.StoredFlow;
 import com.flower.persistence.anno.Persist;
 import com.flower.persistence.anno.Persistent;
+import com.flower.persistence.mysql.FlowWriteConflictException;
 import com.flower.persistence.mysql.FlowWriteEvent;
 import com.flower.persistence.mysql.HookedWrite;
 import com.flower.persistence.mysql.MySqlFlowStore;
@@ -69,8 +71,10 @@ import io.vertx.sqlclient.Tuple;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
@@ -182,9 +186,9 @@ public class ClusterExecutorIT {
   }
 
   @Test
-  void aStartedFlowFinishesAndItsResourceIsDeleted() throws Exception {
+  void aSubmittedFlowFinishesAndItsResourceIsDeleted() throws Exception {
     ClusterExecutor executor = started("it-a");
-    FlowFuture<ClusterItFlow> running = executor.start(new ClusterItFlow(1));
+    Execution<ClusterItFlow> running = run(executor, new ClusterItFlow(1));
     assertEquals("ab", running.getFuture().get(30, TimeUnit.SECONDS).trail);
     String flowId = running.getFlowId().toString();
     StoredFlow stored = executor.store().get(flowId).get().orElseThrow();
@@ -206,7 +210,7 @@ public class ClusterExecutorIT {
   @Test
   void aShutDownExecutorsFlowIsPickedUpByAnother() throws Exception {
     ClusterExecutor first = started("it-a");
-    FlowFuture<ClusterItFlow> running = first.start(new ClusterItFlow(2_000));
+    Execution<ClusterItFlow> running = run(first, new ClusterItFlow(2_000));
     String flowId = running.getFlowId().toString();
     awaitTrue(() -> delayed(first, flowId), "saved with a due time");
     long flowKey = flowKey(flowId);
@@ -225,20 +229,24 @@ public class ClusterExecutorIT {
   }
 
   /**
-   * The builder's observer reaches every layer: the first executor's node insert (Ephemra), the Flow's create
-   * (flower-persistence-mysql), and its release at shutdown (the executor); the second's acquisition of it, and its
-   * saves. Every attempt gave its connection back.
+   * The builder's observer reaches every layer: the first executor's node insert (Ephemra), its acquisition of
+   * the Flow (the executor), the Flow's saves (flower-persistence-mysql), and its release at shutdown; the second's
+   * acquisition of it, and its saves. Every attempt gave its connection back.
    */
   @Test
   void eachLayersTransactionsAreReportedWithTheirLabels() throws Exception {
     RecordingObserver firstObserved = new RecordingObserver();
     ClusterExecutor first = started("it-a", builder -> builder.transactionObserver(firstObserved));
-    FlowFuture<ClusterItFlow> running = first.start(new ClusterItFlow(2_000));
+    Execution<ClusterItFlow> running = run(first, new ClusterItFlow(2_000));
     String flowId = running.getFlowId().toString();
     awaitTrue(() -> delayed(first, flowId), "saved with a due time");
     first.shutdown().get(60, TimeUnit.SECONDS);
     assertCommitted(
-        firstObserved, MySqlEphemraStore.OP_INSERT_NODE, MySqlFlowStore.OP_SAVE, ClusterExecutor.OP_RELEASE);
+        firstObserved,
+        MySqlEphemraStore.OP_INSERT_NODE,
+        ClusterExecutor.OP_ACQUIRE,
+        MySqlFlowStore.OP_SAVE,
+        ClusterExecutor.OP_RELEASE);
 
     RecordingObserver secondObserved = new RecordingObserver();
     ClusterExecutor second = started("it-b", builder -> builder.transactionObserver(secondObserved));
@@ -264,7 +272,7 @@ public class ClusterExecutorIT {
 
   /**
    * The builder's observers reach every module, and health() reports the node: the first executor establishes its
-   * node, heartbeats, creates a Flow and releases it at shutdown, phase by phase; the second picks it up and
+   * node, heartbeats, runs a new Flow and releases it at shutdown, phase by phase; the second picks it up and
    * finishes it.
    */
   @Test
@@ -277,7 +285,7 @@ public class ClusterExecutorIT {
     assertTrue(health.remainingValidity().compareTo(Duration.ZERO) > 0, health.toString());
     assertNotNull(health.sweep(), "a voting node's sweep");
 
-    FlowFuture<ClusterItFlow> running = first.start(new ClusterItFlow(2_000));
+    Execution<ClusterItFlow> running = run(first, new ClusterItFlow(2_000));
     String flowId = running.getFlowId().toString();
     awaitTrue(() -> delayed(first, flowId), "saved with a due time");
     awaitTrue(() -> first.health().running() == 1 && first.health().reserved() == 1, "running, as health says");
@@ -291,12 +299,15 @@ public class ClusterExecutorIT {
     assertTrue(
         firstObserved.of(EphemraObserver.Heartbeat.class).stream()
             .anyMatch(heartbeat -> heartbeat.decision() == EphemraObserver.Heartbeat.Decision.SUCCEEDED));
-    FlowWriteEvent create =
+    assertTrue(acquired(firstObserved, flowId));
+    FlowWriteEvent firstSave =
         firstObserved.of(FlowWriteEvent.class).stream()
-            .filter(write -> write.flowId().equals(flowId) && write.kind() == HookedWrite.Kind.CREATE)
+            .filter(write -> write.flowId().equals(flowId))
             .findFirst()
             .orElseThrow();
-    assertEquals(FlowWriteEvent.Outcome.COMMITTED, create.outcome());
+    assertEquals(HookedWrite.Kind.UPDATE, firstSave.kind());
+    assertEquals(Checkpoint.BEFORE_FLOW, firstSave.checkpoint());
+    assertEquals(FlowWriteEvent.Outcome.COMMITTED, firstSave.outcome());
     List<ClusterObserver.Release> releases = firstObserved.of(ClusterObserver.Release.class);
     assertEquals(1, releases.size(), releases.toString());
     assertEquals(flowId, releases.get(0).flowId());
@@ -345,7 +356,7 @@ public class ClusterExecutorIT {
             "it-a",
             builder ->
                 observed.observing(builder).onUnresumable((stored, e) -> unresumable.add(stored.flowId())));
-    FlowFuture<ClusterItFlow> running = executor.start(new ClusterItFlow(1_500));
+    Execution<ClusterItFlow> running = run(executor, new ClusterItFlow(1_500));
     String flowId = running.getFlowId().toString();
     awaitTrue(() -> delayed(executor, flowId), "saved with a due time");
     long flowKey = flowKey(flowId);
@@ -389,19 +400,282 @@ public class ClusterExecutorIT {
                     && acquired.outcome() == ClusterObserver.Acquisition.Outcome.ACQUIRED));
   }
 
+  // ---------------- Submitting ----------------
+
+  /**
+   * Flows are created with no executor running: nothing of the cluster is touched, only the Flows' rows written.
+   * Executors started later run them, normally and once each, and nothing is left of their ownership.
+   */
   @Test
-  void anExecutorCanStartFlowsAsSoonAsItsStartCompletes() throws Exception {
-    ClusterExecutor executor = built("it-a", builder -> {});
-    FlowFuture<ClusterItFlow> running =
-        executor.start().thenApply(ready -> executor.start(new ClusterItFlow(1))).get(30, TimeUnit.SECONDS);
-    assertEquals("ab", running.getFuture().get(30, TimeUnit.SECONDS).trail);
+  void flowsSubmittedWithoutExecutorsRunOnceTheyStart() throws Exception {
+    resetRuns();
+    long nodes = count("SELECT COUNT(*) FROM {ephemeral_node}");
+    long locks = count("SELECT COUNT(*) FROM {flocker_lock}");
+    long executorNodes = count("SELECT COUNT(*) FROM {executor_node}");
+    List<String> flowIds = new ArrayList<>();
+    for (int i = 0; i < 10; i++) {
+      flowIds.add(submitted(new ClusterItFlow(1)));
+    }
+    MySqlFlowStore reader = new MySqlFlowStore(pool, TABLES.flows());
+    for (String flowId : flowIds) {
+      StoredFlow stored = reader.get(flowId).get().orElseThrow();
+      assertEquals(FlowStatus.SUBMITTED, stored.status());
+      assertEquals(1, stored.version());
+      assertNull(stored.at());
+      assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey(flowId)));
+    }
+    assertEquals(nodes, count("SELECT COUNT(*) FROM {ephemeral_node}"));
+    assertEquals(locks, count("SELECT COUNT(*) FROM {flocker_lock}"));
+    assertEquals(executorNodes, count("SELECT COUNT(*) FROM {executor_node}"));
+    assertEquals(0, ClusterItFlow.A_RUNS.get(), "a step, on the creator");
+
+    ClusterExecutor first = started("it-a");
+    ClusterExecutor second = started("it-b");
+    for (String flowId : flowIds) {
+      awaitTrue(() -> status(first, flowId) == FlowStatus.FINISHED, "Flow " + flowId + " finished");
+      assertEquals("ab", finalState(Objects.requireNonNull(stored(first, flowId))).trail);
+      assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey(flowId)));
+    }
+    assertEquals(10, ClusterItFlow.A_RUNS.get(), "step a");
+    assertEquals(10, ClusterItFlow.B_RUNS.get(), "step b");
+    awaitTrue(() -> first.reservedFlows() == 0 && second.reservedFlows() == 0, "reservations settled");
+  }
+
+  /** The same FlowId twice: the second is refused, and the first runs, with its own state. */
+  @Test
+  void aFlowIdIsCreatedOnce() throws Exception {
+    ClusterFlowCreator creator = creator().build();
+    FlowerId flowId = new FlowerId();
+    assertEquals(flowId, creator.create(flowId, new ClusterItFlow(1), null).get(30, TimeUnit.SECONDS));
+    ExecutionException e =
+        assertThrows(
+            ExecutionException.class,
+            () -> creator.create(flowId, new ClusterItFlow(60_000), null).get(30, TimeUnit.SECONDS));
+    FlowCreationException refused = assertInstanceOf(FlowCreationException.class, e.getCause());
+    assertFalse(refused.outcomeUnknown());
+    assertInstanceOf(FlowWriteConflictException.class, refused.getCause());
+
+    ClusterExecutor executor = started("it-a");
+    awaitTrue(() -> status(executor, flowId.toString()) == FlowStatus.FINISHED, "finished");
+    // Still refused: a finished Flow's id isn't free
+    assertThrows(
+        ExecutionException.class,
+        () -> creator.create(flowId, new ClusterItFlow(1), null).get(30, TimeUnit.SECONDS));
+    assertEquals(FlowStatus.FINISHED, status(executor, flowId.toString()));
+  }
+
+  /** Submitted for later: neither acquired nor run before it's due, though executors look all along. */
+  @Test
+  void aDelayedSubmissionWaitsUntilItsDue() throws Exception {
+    resetRuns();
+    ClusterExecutor executor = started("it-a");
+    Instant due = Instant.now().plusSeconds(3);
+    String flowId = creator().build().create(new ClusterItFlow(1), due).get(30, TimeUnit.SECONDS).toString();
+    long flowKey = flowKey(flowId);
+    long rounds = executor.pickUpRounds();
+    executor.requestPickUp();
+    awaitTrue(() -> executor.pickUpRounds() >= rounds + 5, "pick-up rounds before it's due");
+    if (Instant.now().isBefore(due.minusMillis(500))) {
+      assertEquals(FlowStatus.SUBMITTED, status(executor, flowId));
+      assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+      assertEquals(0, ClusterItFlow.A_RUNS.get(), "step a, before it's due");
+    }
+    awaitTrue(() -> ClusterItFlow.A_RUNS.get() == 1, "started");
+    // The database's clock and this one may differ a little
+    assertTrue(Instant.now().isAfter(due.minusMillis(500)), "started before it was due");
+    awaitTrue(() -> status(executor, flowId) == FlowStatus.FINISHED, "finished");
+  }
+
+  /** An executor that hardly ever polls runs a Flow at once when told, and not when it isn't. */
+  @Test
+  void aNotificationSavesThePollsWait() throws Exception {
+    resetRuns();
+    RecordingClusterObserver observed = new RecordingClusterObserver();
+    ClusterExecutor executor =
+        started("it-a", builder -> observed.observing(builder).pollInterval(Duration.ofMinutes(10)));
+    String silent = submitted(new ClusterItFlow(1));
+    Thread.sleep(500);
+    assertEquals(FlowStatus.SUBMITTED, status(executor, silent), "nobody told the executor");
+
+    ClusterFlowCreator notifying = creator().notifier(executor::requestPickUp).build();
+    String told = notifying.create(new ClusterItFlow(1)).get(30, TimeUnit.SECONDS).toString();
+    awaitTrue(() -> status(executor, told) == FlowStatus.FINISHED, "finished");
+    // The round looks for whatever there is, not for the Flow it was told of
+    awaitTrue(() -> status(executor, silent) == FlowStatus.FINISHED, "the other finished too");
+    List<ClusterObserver.PickUpRound> rounds = observed.of(ClusterObserver.PickUpRound.class);
+    assertFalse(rounds.isEmpty());
+    assertTrue(rounds.stream().allMatch(ClusterObserver.PickUpRound::requested), rounds.toString());
+  }
+
+  /**
+   * Each of many Flows submitted at once, each telling every executor twice, is run once. All that competes for the
+   * tests' pool: the executors' heartbeats have connections of their own, and time, so that none loses its node, whose
+   * Flows would rightly run again.
+   */
+  @Test
+  void notifyingEveryExecutorRunsEachFlowOnce() throws Exception {
+    ClusterItLoadFlow.RUNS.clear();
+    EphemraConfig patient = FAST.toBuilder().expiryThreshold(Duration.ofSeconds(10)).build();
+    Pool heartbeats = sizedPool(6);
+    List<ClusterExecutor> competing = new ArrayList<>();
+    try {
+      for (String executorId : List.of("it-a", "it-b", "it-c")) {
+        ClusterExecutor executor =
+            configured(pool, executorId)
+                .flowTypes(ClusterItLoadFlow.class)
+                .ephemraConfig(patient)
+                .heartbeatPool(heartbeats)
+                .build();
+        competing.add(executor);
+        executor.start().get(30, TimeUnit.SECONDS);
+      }
+      notifyingEveryExecutorRunsEachFlowOnce(competing);
+    } finally {
+      // Before their heartbeats' pool closes
+      for (ClusterExecutor executor : competing) {
+        executor.shutdown().get(60, TimeUnit.SECONDS);
+      }
+      await(heartbeats.close());
+    }
+  }
+
+  private void notifyingEveryExecutorRunsEachFlowOnce(List<ClusterExecutor> competing) throws Exception {
+    List<ClusterExecutor.Node> nodes = new ArrayList<>();
+    for (ClusterExecutor executor : competing) {
+      nodes.add(Objects.requireNonNull(executor.currentNode()));
+    }
+    ClusterFlowCreator creator =
+        creator()
+            .notifier(
+                () -> {
+                  for (int i = 0; i < 2; i++) {
+                    competing.forEach(ClusterExecutor::requestPickUp);
+                  }
+                })
+            .build();
+    int flowCount = 60;
+    List<CompletableFuture<FlowId>> creating = new ArrayList<>();
+    for (int id = 0; id < flowCount; id++) {
+      creating.add(creator.create(new ClusterItLoadFlow(id, 0, 1)));
+    }
+    List<String> flowIds = new ArrayList<>();
+    for (CompletableFuture<FlowId> created : creating) {
+      String flowId = created.get(30, TimeUnit.SECONDS).toString();
+      flowIds.add(flowId);
+      awaitTrue(() -> status(competing.get(0), flowId) == FlowStatus.FINISHED, "Flow " + flowId + " finished");
+    }
+    // First: a node lost would explain a step run again. A rejoined executor has another node
+    for (int i = 0; i < nodes.size(); i++) {
+      assertEquals(nodes.get(i), competing.get(i).currentNode(), "the same node throughout");
+    }
+    for (int id = 0; id < flowCount; id++) {
+      String flowId = flowIds.get(id);
+      assertEquals("abc", loadState(Objects.requireNonNull(stored(competing.get(0), flowId))).trail);
+      assertEquals(List.of(1, 1, 1), Arrays.stream(ClusterItLoadFlow.runs(id)).boxed().toList());
+      assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey(flowId)));
+    }
+    assertEquals(flowCount, competing.stream().mapToLong(ClusterExecutor::acquisitions).sum());
+  }
+
+  /**
+   * A Flow with a checkpoint but no F-Locker resource, which can't happen: never acquired. Creating the resource anew
+   * would start its generations over, and an earlier owner's token could match one.
+   */
+  @Test
+  void aCheckpointedFlowWithoutAResourceIsNeverAcquired() throws Exception {
+    MySqlFlowStore plain = new MySqlFlowStore(pool, TABLES.flows());
+    String flowId = submitted(new ClusterItFlow(1));
+    byte[] state = Objects.requireNonNull(plain.get(flowId).get().orElseThrow().initialState());
+    plain.save(new FlowSave(flowId, "ClusterIT_TwoStep", 1, Checkpoint.BEFORE_FLOW, null, state)).get();
+    long flowKey = flowKey(flowId);
+    RecordingClusterObserver observed = new RecordingClusterObserver();
+    ClusterExecutor executor = started("it-a", observed::observing);
+    long rounds = executor.pickUpRounds();
+    awaitTrue(() -> executor.pickUpRounds() >= rounds + 5, "pick-up rounds");
+    assertEquals(List.of(), observed.of(ClusterObserver.Acquisition.class));
+    assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+    assertEquals(FlowStatus.RUNNING, status(executor, flowId));
+  }
+
+  /**
+   * A Flow's first save rolled back, its outcome unknown: the execution ends before any step, and the Flow, still
+   * SUBMITTED, is released. Its resource stays, so it's acquired again as any Flow is, and started from the beginning.
+   */
+  @Test
+  void aFirstSaveWhoseCommitIsDroppedStartsTheFlowAgain() throws Exception {
+    RecordingClusterObserver observed = new RecordingClusterObserver();
+    AtomicReference<CompletableFuture<Void>> applied = new AtomicReference<>();
+    withProxiedExecutor(
+        proxy -> applied.set(proxy.arm(FaultProxy.Fault.DROP_COMMIT, SAVE)),
+        observed::observing,
+        (executor, proxy) -> {
+          Execution<ClusterItFlow> first = run(executor, new ClusterItFlow(1));
+          String flowId = first.getFlowId().toString();
+          assertThrows(ExecutionException.class, () -> first.getFuture().get(30, TimeUnit.SECONDS));
+          Objects.requireNonNull(applied.get()).get(30, TimeUnit.SECONDS);
+          awaitTrue(() -> status(executor, flowId) == FlowStatus.FINISHED, "finished");
+          assertFinishedOnce(executor, flowId);
+          assertEquals(
+              2,
+              observed.of(ClusterObserver.Acquisition.class).stream()
+                  .filter(acquisition -> acquisition.outcome() == ClusterObserver.Acquisition.Outcome.ACQUIRED)
+                  .count());
+          assertEquals(
+              ClusterObserver.Release.Outcome.RELEASED,
+              observed.of(ClusterObserver.Release.class).get(0).outcome());
+        });
+  }
+
+  /**
+   * An executor lost between acquiring a submitted Flow and its first save: the voters release the Flow, which is
+   * still SUBMITTED, its resource kept with its generation counted on. Rejoined, the executor starts it from the
+   * beginning; nothing of it had run.
+   */
+  @Test
+  void anExecutorLostBeforeTheFirstSaveLeavesTheFlowToStartAgain() throws Exception {
+    EphemraConfig quorumOfTwo = FAST.toBuilder().minQuorum(2).build();
+    started("it-b", builder -> builder.ephemraConfig(quorumOfTwo).flowTypes());
+    started("it-c", builder -> builder.ephemraConfig(quorumOfTwo).flowTypes());
+    AtomicReference<FaultProxy.Hold> firstSave = new AtomicReference<>();
+    withProxiedExecutor(
+        // Its first statement, before it locks the resource: the voters' release would wait for it otherwise
+        proxy -> firstSave.set(proxy.hold(FENCE)),
+        builder -> builder.ephemraConfig(quorumOfTwo).retry(RetryPolicy.NONE),
+        (executor, proxy) -> {
+          ClusterExecutor.Node old = Objects.requireNonNull(executor.currentNode());
+          Execution<ClusterItFlow> lost = run(executor, new ClusterItFlow(1));
+          String flowId = lost.getFlowId().toString();
+          Objects.requireNonNull(firstSave.get()).reached.get(30, TimeUnit.SECONDS);
+          long flowKey = flowKey(flowId);
+          assertEquals(old.lockId(), count("SELECT lock_id FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+          assertEquals(
+              1, count("SELECT ownership_generation FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+
+          proxy.down();
+          awaitTrue(
+              () -> count("SELECT COUNT(*) FROM {ephemeral_node} WHERE ephemeral_node_id = ?", old.nodeId()) == 0,
+              "the node deleted by the voters");
+          assertEquals(FlowStatus.SUBMITTED, status(executors.get(0), flowId));
+          assertEquals(
+              1,
+              count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id IS NULL"
+                  + " AND ownership_generation = 2", flowKey),
+              "released, its resource kept");
+          assertEquals(0, ClusterItFlow.A_RUNS.get(), "step a");
+
+          proxy.up();
+          proxy.releaseHolds();
+          assertThrows(ExecutionException.class, () -> lost.getFuture().get(30, TimeUnit.SECONDS));
+          awaitTrue(() -> status(executor, flowId) == FlowStatus.FINISHED, "finished by the rejoined executor");
+          assertFinishedOnce(executor, flowId);
+        });
   }
 
   @Test
   void anUnresumableFlowDoesntStarveTheOthers() throws Exception {
     // A Flow left by an executor that shut down, due after the corrupt one, which has no due time
     ClusterExecutor first = started("it-a");
-    String healthy = first.start(new ClusterItFlow(500)).getFlowId().toString();
+    String healthy = run(first, new ClusterItFlow(500)).getFlowId().toString();
     awaitTrue(() -> delayed(first, healthy), "saved with a due time");
     first.shutdown().get(60, TimeUnit.SECONDS);
     String corrupt = corruptFlow();
@@ -479,12 +753,14 @@ public class ClusterExecutorIT {
   @Test
   void aCrashedExecutorsFlowsAreResumedByTheSurvivors() throws Exception {
     EphemraConfig quorumOfTwo = FAST.toBuilder().minQuorum(2).build();
-    ClusterExecutor second = started("it-b", builder -> builder.ephemraConfig(quorumOfTwo));
-    ClusterExecutor third = started("it-c", builder -> builder.ephemraConfig(quorumOfTwo));
-
     int flowCount = 3;
-    CrashingExecutor.Started crashed = CrashingExecutor.launch(flowCount, 2_000);
+    // First, on its own, so that it's the one that acquires the Flows; due once the survivors are up
+    CrashingExecutor.Started crashed = CrashingExecutor.launch(flowCount, 10_000);
+    ClusterExecutor second;
+    ClusterExecutor third;
     try {
+      second = started("it-b", builder -> builder.ephemraConfig(quorumOfTwo));
+      third = started("it-c", builder -> builder.ephemraConfig(quorumOfTwo));
       assertEquals(flowCount, crashed.flowIds.size(), "reported FlowIds");
       assertEquals(flowCount, crashed.flowIds.stream().distinct().count(), "distinct FlowIds");
       for (String flowId : crashed.flowIds) {
@@ -583,8 +859,8 @@ public class ClusterExecutorIT {
 
   // ---------------- Unknown commit outcomes ----------------
 
-  /** The create's transaction: the first save's INSERT. */
-  private static final String CREATE = "INSERT INTO " + ClusterTables.quote(TABLES.flows().flow());
+  /** A first acquisition's transaction, of a submitted Flow: it creates the Flow's resource, locked. */
+  private static final String FIRST_ACQUISITION = TABLES.render("INSERT INTO {flocker_resource} ");
 
   /** The pick-up's transaction: its read of the Flow's row, {@code MySqlFlowStore.getForUpdate}. */
   private static final String PICK_UP = "WHERE flow_key = ? FOR UPDATE";
@@ -596,55 +872,23 @@ public class ClusterExecutorIT {
   private static final String FENCE = TABLES.render("UPDATE {flocker_resource} SET fence_count = fence_count + 1");
 
   /**
-   * A create whose commit happened, its acknowledgement lost: the Flow exists, owned by the tentative token, and the
-   * start fails. Recovery releases exactly that token when the execution ends, so the Flow is picked up and finished
-   * from its first checkpoint: before step a, so each step runs once. The sweep is off: only recovery releases it.
+   * A submitted Flow's first acquisition committed, its acknowledgement lost: its resource exists, owned by the
+   * tentative token. Nothing is started from it; recovery releases exactly that token, and the Flow, still SUBMITTED,
+   * is acquired again, with its resource there already, and runs once from the beginning.
    */
   @Test
-  void aCreateWhoseCommitReplyIsLostIsReleasedAndResumed() throws Exception {
-    withProxy(
-        FaultProxy.Fault.LOSE_COMMIT_REPLY,
-        CREATE,
-        (executor, fault, hold) -> {
-          FlowFuture<ClusterItFlow> running = executor.start(new ClusterItFlow(1));
-          ExecutionException e =
-              assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
-          assertTrue(hasCause(e, CommitOutcomeUnknownException.class), causes(e));
-          fault.get(30, TimeUnit.SECONDS);
-          String flowId = running.getFlowId().toString();
-
-          awaitTrue(() -> status(executor, flowId) == FlowStatus.FINISHED, "finished after recovery");
-          assertEquals("ab", finalState(Objects.requireNonNull(stored(executor, flowId))).trail);
-          assertEquals(1, ClusterItFlow.A_RUNS.get(), "step a");
-          assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b");
-          assertSettled(executor, flowId);
-        });
+  void aFirstAcquisitionWhoseCommitReplyIsLostIsReleasedAndRunOnce() throws Exception {
+    acquisitionWithUnknownOutcome(FaultProxy.Fault.LOSE_COMMIT_REPLY, true);
   }
 
   /**
-   * A create whose COMMIT never reached the server: rolled back, its outcome unknown to the executor. Recovery's
-   * release of the tentative token finds nothing to release. Nothing is left: no record, no resource held.
+   * A first acquisition whose COMMIT never reached the server: its resource is gone with it. The next one creates it
+   * again, with the tentative token's generation: only the reservation keeps it from starting before recovery's
+   * release of that token is through.
    */
   @Test
-  void aCreateWhoseCommitIsDroppedLeavesNothing() throws Exception {
-    withProxy(
-        FaultProxy.Fault.DROP_COMMIT,
-        CREATE,
-        (executor, fault, hold) -> {
-          FlowFuture<ClusterItFlow> running = executor.start(new ClusterItFlow(1));
-          ExecutionException e =
-              assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
-          assertTrue(hasCause(e, CommitOutcomeUnknownException.class), causes(e));
-          fault.get(30, TimeUnit.SECONDS);
-          String flowId = running.getFlowId().toString();
-
-          awaitTrue(() -> executor.reservedFlows() == 0, "reservation settled");
-          assertEquals(Optional.empty(), executor.store().get(flowId).get());
-          long lockId = Objects.requireNonNull(executor.currentNode()).lockId();
-          assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE lock_id = ?", lockId));
-          assertEquals(0, ClusterItFlow.A_RUNS.get(), "step a");
-          assertEquals(0, ClusterItFlow.B_RUNS.get(), "step b");
-        });
+  void aFirstAcquisitionWhoseCommitIsDroppedIsDoneAgain() throws Exception {
+    acquisitionWithUnknownOutcome(FaultProxy.Fault.DROP_COMMIT, true);
   }
 
   /**
@@ -654,7 +898,7 @@ public class ClusterExecutorIT {
    */
   @Test
   void aPickUpWhoseCommitReplyIsLostIsReleasedAndResumedOnce() throws Exception {
-    pickUpWithUnknownOutcome(FaultProxy.Fault.LOSE_COMMIT_REPLY);
+    acquisitionWithUnknownOutcome(FaultProxy.Fault.LOSE_COMMIT_REPLY, false);
   }
 
   /**
@@ -666,37 +910,39 @@ public class ClusterExecutorIT {
    */
   @Test
   void aPickUpWhoseCommitIsDroppedIsAcquiredAgainAndResumedOnce() throws Exception {
-    pickUpWithUnknownOutcome(FaultProxy.Fault.DROP_COMMIT);
+    acquisitionWithUnknownOutcome(FaultProxy.Fault.DROP_COMMIT, false);
   }
 
-  private void pickUpWithUnknownOutcome(FaultProxy.Fault fault) throws Exception {
-    String flowId = releasedFlow();
+  /** @param first whether the Flow was never acquired, only submitted; otherwise it ran step a, and was released */
+  private void acquisitionWithUnknownOutcome(FaultProxy.Fault fault, boolean first) throws Exception {
+    String flowId = first ? submitted(new ClusterItFlow(1)) : releasedFlow();
     long flowKey = flowKey(flowId);
+    // None if there's no resource
+    String generationOf =
+        "SELECT COALESCE(MAX(ownership_generation), 0) FROM {flocker_resource} WHERE resource_id = ?";
     RecordingClusterObserver observed = new RecordingClusterObserver();
     withProxy(
         fault,
-        PICK_UP,
+        first ? FIRST_ACQUISITION : PICK_UP,
         FENCE,
         observed::observing,
         (executor, applied, recovery) -> {
           applied.get(30, TimeUnit.SECONDS);
           // Recovery's release, held before its fence reaches the database
           Objects.requireNonNull(recovery).reached.get(30, TimeUnit.SECONDS);
-          long generation = count("SELECT ownership_generation FROM {flocker_resource} WHERE resource_id = ?", flowKey);
+          long generation = count(generationOf, flowKey);
           long rounds = executor.pickUpRounds();
           awaitTrue(() -> executor.pickUpRounds() >= rounds + 5, "pick-up rounds while recovery is held");
           // None acquired it: the uncertain acquisition's reservation still covers the Flow
-          assertEquals(
-              generation,
-              count("SELECT ownership_generation FROM {flocker_resource} WHERE resource_id = ?", flowKey),
-              "acquired while recovery was pending");
+          assertEquals(generation, count(generationOf, flowKey), "acquired while recovery was pending");
+          assertEquals(0, ClusterItFlow.A_RUNS.get(), "step a, while recovery was pending");
           assertEquals(0, ClusterItFlow.B_RUNS.get(), "step b, while recovery was pending");
           assertEquals(1, executor.reservedFlows());
 
           recovery.release();
           awaitTrue(() -> status(executor, flowId) == FlowStatus.FINISHED, "finished after recovery");
           assertEquals("ab", finalState(Objects.requireNonNull(stored(executor, flowId))).trail);
-          assertEquals(0, ClusterItFlow.A_RUNS.get(), "step a, run before the pick-up");
+          assertEquals(first ? 1 : 0, ClusterItFlow.A_RUNS.get(), "step a, run before the pick-up if released");
           assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b");
           assertSettled(executor, flowId);
 
@@ -777,7 +1023,7 @@ public class ClusterExecutorIT {
           ClusterItThreeStepFlow.reset();
           AtomicReference<CompletableFuture<Void>> applied = new AtomicReference<>();
           ClusterItThreeStepFlow.BEFORE_RETURNING.put(step, () -> applied.set(proxy.arm(fault, SAVE)));
-          FlowFuture<ClusterItThreeStepFlow> running = executor.start(new ClusterItThreeStepFlow());
+          Execution<ClusterItThreeStepFlow> running = run(executor, new ClusterItThreeStepFlow());
           String flowId = running.getFlowId().toString();
 
           ExecutionException e =
@@ -857,7 +1103,7 @@ public class ClusterExecutorIT {
           ClusterItBrokenCleanup.BROKEN.set(brokenCleanup);
           AtomicReference<CompletableFuture<Void>> applied = new AtomicReference<>();
           ClusterItThreeStepFlow.BEFORE_RETURNING.put("b", () -> applied.set(proxy.arm(fault, SAVE)));
-          FlowFuture<ClusterItThreeStepFlow> running = executor.start(new ClusterItThreeStepFlow());
+          Execution<ClusterItThreeStepFlow> running = run(executor, new ClusterItThreeStepFlow());
           String flowId = running.getFlowId().toString();
 
           ExecutionException e =
@@ -961,7 +1207,7 @@ public class ClusterExecutorIT {
         builder -> builder.drainTimeout(Duration.ofSeconds(60)),
         (executor, proxy) -> {
           ClusterExecutor.Node node = Objects.requireNonNull(executor.currentNode());
-          String flowId = executor.start(new ClusterItFlow(1_000)).getFlowId().toString();
+          String flowId = run(executor, new ClusterItFlow(1_000)).getFlowId().toString();
           awaitTrue(() -> delayed(executor, flowId), "saved with a due time");
           long flowKey = flowKey(flowId);
           long generation =
@@ -1074,7 +1320,7 @@ public class ClusterExecutorIT {
           AtomicReference<CompletableFuture<Void>> applied = new AtomicReference<>();
           ClusterItThreeStepFlow.BEFORE_RETURNING.put(
               "b", () -> applied.set(proxy.arm(FaultProxy.Fault.DROP_COMMIT, FENCE, 1 + releaseAttempts)));
-          FlowFuture<ClusterItThreeStepFlow> running = executor.start(new ClusterItThreeStepFlow());
+          Execution<ClusterItThreeStepFlow> running = run(executor, new ClusterItThreeStepFlow());
           String flowId = running.getFlowId().toString();
 
           ExecutionException e =
@@ -1123,15 +1369,8 @@ public class ClusterExecutorIT {
         });
   }
 
-  /** Whether {@code observed} reported {@code flowId} acquired: by its create, or by a pick-up. */
-  private static boolean acquired(RecordingClusterObserver observed, String flowId, boolean create) {
-    if (create) {
-      return observed.of(FlowWriteEvent.class).stream()
-          .anyMatch(
-              write -> write.flowId().equals(flowId)
-                  && write.kind() == HookedWrite.Kind.CREATE
-                  && write.outcome() == FlowWriteEvent.Outcome.COMMITTED);
-    }
+  /** Whether {@code observed} reported {@code flowId} acquired. */
+  private static boolean acquired(RecordingClusterObserver observed, String flowId) {
     return observed.of(ClusterObserver.Acquisition.class).stream()
         .anyMatch(
             acquisition -> acquisition.flowId().equals(flowId)
@@ -1158,7 +1397,6 @@ public class ClusterExecutorIT {
   @Test
   void anExecutorShutDownWithoutItsDatabaseIsCleanedUpByTheVoters() throws Exception {
     EphemraConfig quorumOfTwo = FAST.toBuilder().minQuorum(2).build();
-    ClusterExecutor second = started("it-b", builder -> builder.ephemraConfig(quorumOfTwo));
     RecordingClusterObserver observed = new RecordingClusterObserver();
     withProxiedExecutor(
         proxy -> {},
@@ -1166,8 +1404,11 @@ public class ClusterExecutorIT {
         builder -> observed.observing(builder).ephemraConfig(quorumOfTwo).drainTimeout(Duration.ofSeconds(2)),
         (executor, proxy) -> {
           ClusterExecutor.Node node = Objects.requireNonNull(executor.currentNode());
-          String flowId = executor.start(new ClusterItFlow(1_000)).getFlowId().toString();
+          // Due well after the executor is gone
+          String flowId = run(executor, new ClusterItFlow(10_000)).getFlowId().toString();
           awaitTrue(() -> delayed(executor, flowId), "saved with a due time");
+          // Only now, so that it isn't the one to acquire the Flow
+          ClusterExecutor second = started("it-b", builder -> builder.ephemraConfig(quorumOfTwo));
           long flowKey = flowKey(flowId);
           assertEquals(
               node.lockId(),
@@ -1237,14 +1478,14 @@ public class ClusterExecutorIT {
   // ---------------- Sustained contention ----------------
 
   /**
-   * Many Flows picked up by executors of limited capacity, with small pick-up pages, while executors come and go: a
-   * seeder runs step a of each, and is shut down, releasing them all at their checkpoints, due over a short window.
-   * Four executors pick them up; half go straight on from b to c, half hold their execution for a while. Halfway, one
+   * Many Flows picked up by executors of limited capacity, with small pick-up pages, while executors come and go.
+   * They're submitted before any is due, all over a short window. Four executors compete for them, first acquisitions
+   * all; half go straight on from b to c, half hold their execution for a while. Halfway, one
    * executor is shut down and another joins. On Galera, the executors alternate between two members.
    *
    * <p>Every Flow must finish once: FINISHED, with the trail "abc", and as many committed saves as a Flow run
    * without interruption, so no step's progress committed twice. A step runs again only for executions the shut down
-   * executor still held, at most one step each; step a, never. No executor holds more than its capacity, each one
+   * executor still held, at most one step each. No executor holds more than its capacity, each one
    * running takes part, and nothing is left held.
    */
   @Test
@@ -1264,12 +1505,14 @@ public class ClusterExecutorIT {
     List<ClusterExecutor> running = new ArrayList<>();
     try {
       ClusterItLoadFlow.RUNS.clear();
-      ClusterExecutor seeder = loadExecutor(pool, "it-seeder", builder -> {}, running);
+      ClusterExecutor alone = loadExecutor(pool, "it-alone", builder -> {}, running);
       // A Flow run without interruption: its version counts its committed saves
-      FlowFuture<ClusterItLoadFlow> reference = seeder.start(new ClusterItLoadFlow(-1, 0, 1));
+      Execution<ClusterItLoadFlow> reference = run(alone, new ClusterItLoadFlow(-1, 0, 1));
       assertEquals("abc", reference.getFuture().get(30, TimeUnit.SECONDS).trail);
       long savesPerFlow =
-          Objects.requireNonNull(stored(seeder, reference.getFlowId().toString())).version();
+          Objects.requireNonNull(stored(alone, reference.getFlowId().toString())).version();
+      alone.shutdown().get(60, TimeUnit.SECONDS);
+      running.remove(alone);
       ClusterItLoadFlow.RUNS.clear();
 
       List<ClusterExecutor> pickers = new ArrayList<>();
@@ -1283,24 +1526,19 @@ public class ClusterExecutorIT {
                 running));
       }
 
-      long dueAt = System.currentTimeMillis() + 20_000;
-      List<String> flowIds = new ArrayList<>();
-      // In batches, so seeding doesn't take every connection of the pool at once
-      for (int batch = 0; batch < flowCount; batch += SEED_BATCH) {
-        List<String> seeding = new ArrayList<>();
-        for (int id = batch; id < Math.min(flowCount, batch + SEED_BATCH); id++) {
-          long hold = id % 2 == 0 ? 1 : 200 + (id * 37L) % 600;
-          seeding.add(
-              seeder.start(new ClusterItLoadFlow(id, dueAt + (id % 20) * 100L, hold)).getFlowId().toString());
-        }
-        for (String flowId : seeding) {
-          awaitTrue(() -> delayed(seeder, flowId), "Flow " + flowId + " seeded");
-        }
-        flowIds.addAll(seeding);
+      long dueAt = System.currentTimeMillis() + 5_000;
+      ClusterFlowCreator creator = creator().build();
+      List<CompletableFuture<FlowId>> creating = new ArrayList<>();
+      for (int id = 0; id < flowCount; id++) {
+        long hold = id % 2 == 0 ? 1 : 200 + (id * 37L) % 600;
+        long due = dueAt + (id % 20) * 100L;
+        creating.add(creator.create(new ClusterItLoadFlow(id, due, hold), Instant.ofEpochMilli(due)));
       }
-      assertTrue(System.currentTimeMillis() < dueAt, "seeded before any is due");
-      seeder.shutdown().get(60, TimeUnit.SECONDS);
-      running.remove(seeder);
+      List<String> flowIds = new ArrayList<>();
+      for (CompletableFuture<FlowId> created : creating) {
+        flowIds.add(created.get(30, TimeUnit.SECONDS).toString());
+      }
+      assertTrue(System.currentTimeMillis() < dueAt, "submitted before any is due");
 
       ClusterExecutor stopped = null;
       long stoppedAcquisitions = 0;
@@ -1342,9 +1580,8 @@ public class ClusterExecutorIT {
         assertEquals(savesPerFlow, finished.version(), "committed saves of Flow " + flowId);
         assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey(flowId)));
         int[] runs = ClusterItLoadFlow.runs(id);
-        assertEquals(1, runs[0], "step a of Flow " + flowId);
-        assertTrue(runs[1] >= 1 && runs[2] >= 1, "steps b and c of Flow " + flowId);
-        replays += runs[1] - 1 + runs[2] - 1;
+        assertTrue(runs[0] >= 1 && runs[1] >= 1 && runs[2] >= 1, "steps of Flow " + flowId);
+        replays += runs[0] - 1 + runs[1] - 1 + runs[2] - 1;
       }
       assertTrue(replays <= capacity, replays + " steps run again: more than the stopped executor held");
       assertEquals(0, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", gone.nodeId()));
@@ -1366,9 +1603,6 @@ public class ClusterExecutorIT {
       }
     }
   }
-
-  /** How many Flows the contention test seeds at once. */
-  private static final int SEED_BATCH = 10;
 
   /** A started executor of {@link ClusterItLoadFlow}s on {@code pool}, added to {@code running}. */
   private static ClusterExecutor loadExecutor(
@@ -1413,7 +1647,7 @@ public class ClusterExecutorIT {
         (executor, proxy) -> {
           ClusterExecutor.Node old = Objects.requireNonNull(executor.currentNode());
           // Due well after the voters have deleted the node, and the executor has rejoined
-          FlowFuture<ClusterItFlow> stale = executor.start(new ClusterItFlow(10_000));
+          Execution<ClusterItFlow> stale = run(executor, new ClusterItFlow(10_000));
           String flowId = stale.getFlowId().toString();
           awaitTrue(() -> delayed(executor, flowId), "saved with a due time");
           long flowKey = flowKey(flowId);
@@ -1459,7 +1693,7 @@ public class ClusterExecutorIT {
               "reservations settled");
 
           // The rejoined executor runs new Flows, owned by its new lock
-          assertEquals("ab", executor.start(new ClusterItFlow(1)).getFuture().get(30, TimeUnit.SECONDS).trail);
+          assertEquals("ab", run(executor, new ClusterItFlow(1)).getFuture().get(30, TimeUnit.SECONDS).trail);
           assertEquals(rejoined, executor.currentNode(), "the same node since rejoining");
         });
   }
@@ -1469,13 +1703,24 @@ public class ClusterExecutorIT {
   /** Member 1 commits its acquisition first: member 2's, certified after it, is refused. */
   @Test
   void onGaleraAnAcquisitionCommittedFirstOnMember1Wins() throws Exception {
-    acquisitionRaceAcrossMembers(true);
+    acquisitionRaceAcrossMembers(false, true);
+  }
+
+  /** The same, of a submitted Flow's first acquisitions: each member inserts its resource. */
+  @Test
+  void onGaleraAFirstAcquisitionCommittedFirstOnMember1Wins() throws Exception {
+    acquisitionRaceAcrossMembers(true, true);
+  }
+
+  @Test
+  void onGaleraAFirstAcquisitionCommittedFirstOnMember2Wins() throws Exception {
+    acquisitionRaceAcrossMembers(true, false);
   }
 
   /** Member 2 commits its acquisition first: member 1's, certified after it, is refused. */
   @Test
   void onGaleraAnAcquisitionCommittedFirstOnMember2Wins() throws Exception {
-    acquisitionRaceAcrossMembers(false);
+    acquisitionRaceAcrossMembers(false, false);
   }
 
   /**
@@ -1487,28 +1732,31 @@ public class ClusterExecutorIT {
    *
    * <p>A longer expiry keeps the nodes alive while the COMMITs are held.
    *
+   * @param first whether the Flow was never acquired: both create its resource, the same key, rather than lock it
    * @param member1Wins whether member 1's COMMIT is released first
    */
-  private void acquisitionRaceAcrossMembers(boolean member1Wins) throws Exception {
+  private void acquisitionRaceAcrossMembers(boolean first, boolean member1Wins) throws Exception {
     MySQLConnectOptions member1 = Objects.requireNonNull(options);
     MySQLConnectOptions member2 = galeraMember2();
     EphemraConfig patient = FAST.toBuilder().expiryThreshold(Duration.ofSeconds(10)).build();
     AtomicReference<FaultProxy.Hold> commit1 = new AtomicReference<>();
     AtomicReference<FaultProxy.Hold> commit2 = new AtomicReference<>();
+    // Due once both are up: until then neither tries it
+    String flowId = first ? submitted(new ClusterItFlow(1), Duration.ofSeconds(5)) : releasedFlow(5_000);
+    long flowKey = flowKey(flowId);
+    String marker = first ? FIRST_ACQUISITION : PICK_UP;
     withProxiedExecutor(
         member1,
         "it-member-1",
-        proxy -> commit1.set(proxy.holdCommit(PICK_UP)),
+        proxy -> commit1.set(proxy.holdCommit(marker)),
         builder -> builder.ephemraConfig(patient),
         (onMember1, proxy1) ->
             withProxiedExecutor(
                 member2,
                 "it-member-2",
-                proxy -> commit2.set(proxy.holdCommit(PICK_UP)),
+                proxy -> commit2.set(proxy.holdCommit(marker)),
                 builder -> builder.ephemraConfig(patient),
                 (onMember2, proxy2) -> {
-                  String flowId = releasedFlow();
-                  long flowKey = flowKey(flowId);
                   FaultProxy.Hold held1 = Objects.requireNonNull(commit1.get());
                   FaultProxy.Hold held2 = Objects.requireNonNull(commit2.get());
                   held1.reached.get(30, TimeUnit.SECONDS);
@@ -1550,7 +1798,7 @@ public class ClusterExecutorIT {
                   long rounds = loser.pickUpRounds();
                   awaitTrue(() -> loser.pickUpRounds() >= rounds + 5, "pick-up rounds of the loser");
                   assertEquals("ab", finalState(Objects.requireNonNull(stored(winner, flowId))).trail);
-                  assertEquals(1, ClusterItFlow.A_RUNS.get(), "step a");
+                  assertEquals(first ? 1 : 0, ClusterItFlow.A_RUNS.get(), "step a: run before, if released");
                   assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b: by the winner only");
                   assertSettled(winner, flowId);
                   assertEquals(0, loser.reservedFlows());
@@ -1608,17 +1856,6 @@ public class ClusterExecutorIT {
       List<ClusterExecutor> voters = new ArrayList<>();
       try {
         FaultProxy.Hold deletion = votersProxy.holdCommit(deleteHook);
-        for (String voterId : List.of("it-voter-1", "it-voter-2")) {
-          ClusterExecutor voter =
-              configured(votersPool, voterId)
-                  .flowTypes(ClusterItThreeStepFlow.class)
-                  .ephemraConfig(quorumOfTwo)
-                  .build();
-          voter.engine().registerEventProfile(ClusterItBrokenCleanup.class);
-          voters.add(voter);
-          voter.start().get(30, TimeUnit.SECONDS);
-        }
-        ClusterExecutor voter = voters.get(0);
         withProxiedExecutor(
             Objects.requireNonNull(options),
             "it-saver",
@@ -1642,13 +1879,25 @@ public class ClusterExecutorIT {
                     ClusterItThreeStepFlow.BEFORE_RETURNING.put("b", () -> awaitQuietly(replay));
                   });
               try {
-                FlowFuture<ClusterItThreeStepFlow> running = saver.start(new ClusterItThreeStepFlow());
+                Execution<ClusterItThreeStepFlow> running = run(saver, new ClusterItThreeStepFlow());
                 String flowId = running.getFlowId().toString();
                 awaitTrue(() -> save.get() != null, "the save after b armed");
                 FaultProxy.Hold saving = Objects.requireNonNull(save.get());
                 saving.reached.get(30, TimeUnit.SECONDS);
-                // Only now: the Flow's first save, its INSERT, committed before step a ran
                 long flowKey = flowKey(flowId);
+
+                // Only now, so that the saver was the one to acquire the Flow
+                for (String voterId : List.of("it-voter-1", "it-voter-2")) {
+                  ClusterExecutor each =
+                      configured(votersPool, voterId)
+                          .flowTypes(ClusterItThreeStepFlow.class)
+                          .ephemraConfig(quorumOfTwo)
+                          .build();
+                  each.engine().registerEventProfile(ClusterItBrokenCleanup.class);
+                  voters.add(each);
+                  each.start().get(30, TimeUnit.SECONDS);
+                }
+                ClusterExecutor voter = voters.get(0);
 
                 proxy.down();
                 deletion.reached.get(30, TimeUnit.SECONDS);
@@ -1760,9 +2009,9 @@ public class ClusterExecutorIT {
 
   // ---------------- Acquisitions racing the node's cleanup ----------------
 
-  /** How a test acquires a Flow: creating it, or picking it up. */
+  /** Which acquisition of a Flow a test makes: a submitted one's first, or of one that ran and was released. */
   private enum Acquiring {
-    CREATE,
+    FIRST,
     PICK_UP
   }
 
@@ -1776,13 +2025,13 @@ public class ClusterExecutorIT {
   private static final String CLEANUP = TABLES.render("DELETE FROM {executor_node} WHERE ephemeral_node_id = ?");
 
   @Test
-  void onGaleraACleanupByTheVotersCommittedFirstRefusesTheCreate() throws Exception {
-    acquisitionRacingCleanup(Acquiring.CREATE, Cleanup.VOTERS, false);
+  void onGaleraACleanupByTheVotersCommittedFirstRefusesAFirstAcquisition() throws Exception {
+    acquisitionRacingCleanup(Acquiring.FIRST, Cleanup.VOTERS, false);
   }
 
   @Test
-  void onGaleraACreateCommittedFirstIsReleasedByTheVoters() throws Exception {
-    acquisitionRacingCleanup(Acquiring.CREATE, Cleanup.VOTERS, true);
+  void onGaleraAFirstAcquisitionCommittedFirstIsReleasedByTheVoters() throws Exception {
+    acquisitionRacingCleanup(Acquiring.FIRST, Cleanup.VOTERS, true);
   }
 
   @Test
@@ -1796,13 +2045,13 @@ public class ClusterExecutorIT {
   }
 
   @Test
-  void onGaleraALossHookCommittedFirstRefusesTheCreate() throws Exception {
-    acquisitionRacingCleanup(Acquiring.CREATE, Cleanup.LOSS_HOOK, false);
+  void onGaleraALossHookCommittedFirstRefusesAFirstAcquisition() throws Exception {
+    acquisitionRacingCleanup(Acquiring.FIRST, Cleanup.LOSS_HOOK, false);
   }
 
   @Test
-  void onGaleraACreateCommittedBeforeTheLossHookIsReleasedByTheVoters() throws Exception {
-    acquisitionRacingCleanup(Acquiring.CREATE, Cleanup.LOSS_HOOK, true);
+  void onGaleraAFirstAcquisitionCommittedBeforeTheLossHookIsReleasedByTheVoters() throws Exception {
+    acquisitionRacingCleanup(Acquiring.FIRST, Cleanup.LOSS_HOOK, true);
   }
 
   @Test
@@ -1823,11 +2072,13 @@ public class ClusterExecutorIT {
    * run as Ephemra runs it, with the executor's own hook.
    *
    * <ul>
-   *   <li>Cleanup first: the acquisition fails, and leaves nothing. A create's Flow row and resource roll back with
-   *       it, and the Flow never runs; a pick-up starts no work.
+   *   <li>Cleanup first: the acquisition fails, leaves nothing, and starts no work. A first one's resource rolls back
+   *       with it: the Flow is still only submitted.
    *   <li>Acquisition first: the cleanup fails (a loss hook isn't retried; then the voters delete the node), and the
    *       voters' deletion, retried, releases what was acquired. The execution's next write, after that, is refused
-   *       as a stale owner's: the Flow is resumed from before it, and finished once.
+   *       as a stale owner's: the Flow is resumed from before it, and finished once. A first acquisition's next write
+   *       is the BEFORE_FLOW save, held off by an Event Function before it: no step runs, and the Flow, still
+   *       SUBMITTED, is started again.
    * </ul>
    *
    * <p>Either way: no resource left referencing the node's lock, no new orphaned resource, no reservation left, on
@@ -1839,9 +2090,11 @@ public class ClusterExecutorIT {
       throws Exception {
     MySQLConnectOptions member2 = galeraMember2();
     EphemraConfig quorumOfTwo = FAST.toBuilder().minQuorum(2).build();
-    boolean create = acquiring == Acquiring.CREATE;
-    String marker = create ? CREATE : PICK_UP;
-    Class<?> flowType = create ? ClusterItThreeStepFlow.class : ClusterItFlow.class;
+    boolean first = acquiring == Acquiring.FIRST;
+    String marker = first ? FIRST_ACQUISITION : PICK_UP;
+    // Due once the subject is up, which must be the one to acquire it
+    String released = first ? null : releasedFlow(5_000);
+    Class<?> flowType = first ? ClusterItThreeStepFlow.class : ClusterItFlow.class;
     try (FaultProxy votersProxy = new FaultProxy(member2.getHost(), member2.getPort());
         FaultProxy lossProxy = new FaultProxy(member2.getHost(), member2.getPort())) {
       Pool votersPool = proxiedPool(member2, votersProxy);
@@ -1872,17 +2125,13 @@ public class ClusterExecutorIT {
               ClusterExecutor.Node node = Objects.requireNonNull(subject.currentNode());
               // The acquisition's work, if it starts, waits: what it may write is checked first
               CountDownLatch work = new CountDownLatch(1);
-              ClusterItThreeStepFlow.BEFORE_RETURNING.put("a", () -> awaitQuietly(work));
+              CompletableFuture<Void> firstSave = new CompletableFuture<>();
+              ClusterItBrokenCleanup.beforeFlowGate = firstSave;
               ClusterItFlow.bGate = work;
               try {
-                FlowFuture<ClusterItThreeStepFlow> created = null;
-                String flowId;
-                if (create) {
-                  created = subject.start(new ClusterItThreeStepFlow());
-                  flowId = created.getFlowId().toString();
-                } else {
-                  flowId = releasedFlow();
-                }
+                Execution<ClusterItThreeStepFlow> started =
+                    first ? run(subject, new ClusterItThreeStepFlow()) : null;
+                String flowId = started != null ? started.getFlowId().toString() : Objects.requireNonNull(released);
                 raced.set(flowId);
                 FaultProxy.Hold held = Objects.requireNonNull(acquisition.get());
                 held.reached.get(30, TimeUnit.SECONDS);
@@ -1924,25 +2173,20 @@ public class ClusterExecutorIT {
                   }
                   awaitTrue(() -> lockRows(pool, node) == 0, "the cleanup committed, and replicated to member 1");
                   held.release();
-                  if (created != null) {
-                    FlowFuture<ClusterItThreeStepFlow> refused = created;
-                    assertThrows(ExecutionException.class, () -> refused.getFuture().get(30, TimeUnit.SECONDS));
-                    assertEquals(0, ClusterItThreeStepFlow.A_RUNS.get(), "step a, of a create refused");
-                    for (Pool member : List.of(pool, votersPool)) {
-                      assertEquals(
-                          0, countOn(member, "SELECT COUNT(*) FROM {flow} WHERE flow_id = ?", flowId), "no Flow row");
-                    }
-                  } else {
-                    awaitTrue(() -> subject.reservedFlows() == 0, "the refused pick-up's reservation removed");
-                    assertEquals(0, ClusterItFlow.B_RUNS.get(), "step b, of a pick-up refused");
-                  }
+                  // Reported, rather than its reservation seen gone: rejoined, the subject may try it again
+                  awaitTrue(
+                      () -> observed.of(ClusterObserver.Acquisition.class).stream()
+                          .anyMatch(refused -> refused.flowId().equals(flowId)),
+                      "the acquisition ended");
+                  ClusterObserver.Acquisition refused = observed.of(ClusterObserver.Acquisition.class).get(0);
+                  assertEquals(ClusterObserver.Acquisition.Outcome.CONFLICT, refused.outcome(), refused.toString());
                 } else {
                   held.release();
                   // Its commit reported, rather than its lock seen on member 2: the cleanup, retried, may already
                   // have released it there
-                  awaitTrue(() -> acquired(observed, flowId, create), "the acquisition committed");
+                  awaitTrue(() -> acquired(observed, flowId), "the acquisition committed");
                   awaitTrue(
-                      () -> (create ? ClusterItThreeStepFlow.A_RUNS.get() : ClusterItFlow.B_RUNS.get()) == 1,
+                      () -> (first ? ClusterItBrokenCleanup.BEFORE_FLOW_RUNS.get() : ClusterItFlow.B_RUNS.get()) == 1,
                       "the acquisition's work started");
                   cleanupHold.release();
                   if (lossHook != null) {
@@ -1960,11 +2204,12 @@ public class ClusterExecutorIT {
                   // The execution writes on, past the cleanup: refused, as a stale owner's
                   proxy.up();
                   work.countDown();
-                  if (created != null) {
-                    FlowFuture<ClusterItThreeStepFlow> stale = created;
+                  firstSave.complete(null);
+                  if (started != null) {
                     ExecutionException e =
-                        assertThrows(ExecutionException.class, () -> stale.getFuture().get(30, TimeUnit.SECONDS));
+                        assertThrows(ExecutionException.class, () -> started.getFuture().get(30, TimeUnit.SECONDS));
                     assertTrue(hasCause(e, OwnershipLostException.class), causes(e));
+                    assertEquals(0, ClusterItThreeStepFlow.A_RUNS.get(), "step a, its BEFORE_FLOW save refused");
                   }
                 }
                 for (Pool member : List.of(pool, votersPool)) {
@@ -1973,35 +2218,37 @@ public class ClusterExecutorIT {
                 }
               } finally {
                 work.countDown();
+                firstSave.complete(null);
                 ClusterItFlow.bGate = null;
+                ClusterItBrokenCleanup.beforeFlowGate = null;
               }
             });
 
         String flowId = Objects.requireNonNull(raced.get());
-        boolean flowExists = countOn(pool, "SELECT COUNT(*) FROM {flow} WHERE flow_id = ?", flowId) == 1;
-        assertEquals(!(create && !acquisitionWins), flowExists, "the Flow, unless its create was refused");
-        if (flowExists) {
-          ClusterExecutor finisher = built("it-finisher", builder -> builder.flowTypes(flowType));
-          if (create) {
-            // ClusterItThreeStepFlow's
-            finisher.engine().registerEventProfile(ClusterItBrokenCleanup.class);
-          }
-          finisher.start().get(30, TimeUnit.SECONDS);
-          awaitTrue(() -> status(finisher, flowId) == FlowStatus.FINISHED, "finished");
-          StoredFlow finished = Objects.requireNonNull(stored(finisher, flowId));
-          if (create) {
-            assertEquals("abc", threeStepState(finished).trail);
-            // A stale owner's save after a refused: the Flow is resumed from its create, before a
-            assertEquals(2, ClusterItThreeStepFlow.A_RUNS.get(), "step a: the stale owner's, then the finisher's");
-          } else {
-            assertEquals("ab", finalState(finished).trail);
-            assertEquals(
-                acquisitionWins ? 2 : 1,
-                ClusterItFlow.B_RUNS.get(),
-                "step b: a stale owner's whose final save is refused, then the finisher's");
-          }
-          awaitTrue(() -> finisher.reservedFlows() == 0, "the finisher's reservations settled");
+        ClusterExecutor finisher = built("it-finisher", builder -> builder.flowTypes(flowType));
+        if (first) {
+          // ClusterItThreeStepFlow's
+          finisher.engine().registerEventProfile(ClusterItBrokenCleanup.class);
         }
+        finisher.start().get(30, TimeUnit.SECONDS);
+        awaitTrue(() -> status(finisher, flowId) == FlowStatus.FINISHED, "finished");
+        StoredFlow finished = Objects.requireNonNull(stored(finisher, flowId));
+        assertEquals(first ? "abc" : "ab", first ? threeStepState(finished).trail : finalState(finished).trail);
+        // What the acquisition's work starts with, BEFORE_FLOW or step b: a stale owner's, whose save is refused, then
+        // the finisher's
+        int runs = first ? ClusterItBrokenCleanup.BEFORE_FLOW_RUNS.get() : ClusterItFlow.B_RUNS.get();
+        if (first && (acquisitionWins || cleanup == Cleanup.VOTERS)) {
+          assertEquals(1, ClusterItThreeStepFlow.A_RUNS.get(), "step a: the finisher's run only");
+        }
+        if (acquisitionWins) {
+          assertEquals(2, runs, "the stale owner's run, then the finisher's");
+        } else if (cleanup == Cleanup.VOTERS) {
+          assertEquals(1, runs, "the finisher's run only: the refused acquisition started nothing");
+        } else {
+          // Its node lost only to the hook, the subject may have rejoined and acquired the Flow anew before its shutdown
+          assertTrue(runs == 1 || runs == 2, runs + " runs");
+        }
+        awaitTrue(() -> finisher.reservedFlows() == 0, "the finisher's reservations settled");
         for (Pool member : List.of(pool, votersPool)) {
           long before = member == pool ? orphans1 : orphans2;
           awaitTrue(() -> orphans(member) == before, "no new resource without its Flow");
@@ -2021,7 +2268,8 @@ public class ClusterExecutorIT {
 
   /**
    * The node's cleanup committed before the acquisition begins, unnoticed by the executor: its node is still
-   * current to it. A create fails, leaving no Flow row and no resource; a pick-up fails each round, starting no work.
+   * current to it. Its acquisitions fail each round, starting no work: a submitted Flow's first leaves no
+   * resource.
    * The cleanup runs as the node's loss hook, through Ephemra's store, with the executor's own hook.
    */
   @Test
@@ -2040,19 +2288,18 @@ public class ClusterExecutorIT {
     assertEquals(0, lockRows(pool, node), "the node's lock deleted");
     assertEquals(node, subject.currentNode(), "still current to the executor");
 
-    FlowFuture<ClusterItFlow> created = subject.start(new ClusterItFlow(1));
-    assertThrows(ExecutionException.class, () -> created.getFuture().get(30, TimeUnit.SECONDS));
-    assertEquals(0, ClusterItFlow.A_RUNS.get(), "step a, of a create refused");
-    assertEquals(0, count("SELECT COUNT(*) FROM {flow} WHERE flow_id = ?", created.getFlowId().toString()));
-    // Refused by the hook: F-Locker found its lock gone. Never owned, so no ownership was lost
-    FlowWriteEvent refusedCreate =
-        observed.of(FlowWriteEvent.class).stream()
-            .filter(write -> write.flowId().equals(created.getFlowId().toString()))
-            .findFirst()
-            .orElseThrow();
-    assertEquals(FlowWriteEvent.Outcome.REFUSED_BY_HOOK, refusedCreate.outcome());
-    assertInstanceOf(LockNotFoundException.class, refusedCreate.failure());
+    String neverRun = submitted(new ClusterItFlow(1));
+    awaitTrue(() -> !observed.of(ClusterObserver.Acquisition.class).isEmpty(), "a first acquisition tried");
+    ClusterObserver.Acquisition refusedFirst = observed.of(ClusterObserver.Acquisition.class).get(0);
+    assertEquals(neverRun, refusedFirst.flowId());
+    assertEquals(ClusterObserver.Acquisition.Outcome.LOCK_GONE, refusedFirst.outcome());
+    assertInstanceOf(LockNotFoundException.class, refusedFirst.failure());
+    assertEquals(0, ClusterItFlow.A_RUNS.get(), "step a, of a first acquisition refused");
+    assertEquals(FlowStatus.SUBMITTED, status(subject, neverRun));
+    assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey(neverRun)));
     assertEquals(List.of(), observed.of(ClusterObserver.OwnershipLost.class));
+    // Out of the way of the executors that follow
+    await(pool.preparedQuery(TABLES.render("DELETE FROM {flow} WHERE flow_id = ?")).execute(Tuple.of(neverRun)));
 
     String flowId = releasedFlow();
     ClusterItFlow.B_RUNS.set(0);
@@ -2080,7 +2327,7 @@ public class ClusterExecutorIT {
     assertEquals(orphans, orphans(pool), "no new resource without its Flow");
   }
 
-  /** F-Locker's check of the lock, its first statement in an acquisition's {@code lockResource}. */
+  /** F-Locker's check of the lock, the first statement of an acquisition. */
   private static final String LOCK_CHECK = TABLES.render("SELECT lock_id FROM {flocker_lock} WHERE lock_id = ?");
 
   /**
@@ -2094,12 +2341,12 @@ public class ClusterExecutorIT {
     ClusterExecutor second = started("it-b", builder -> builder.ephemraConfig(quorumOfTwo).flowTypes());
     ClusterExecutor third = started("it-c", builder -> builder.ephemraConfig(quorumOfTwo).flowTypes());
     AtomicReference<FaultProxy.Hold> queued = new AtomicReference<>();
+    String flowId = releasedFlow();
     withProxiedExecutor(
         proxy -> queued.set(proxy.hold(LOCK_CHECK)),
         builder -> builder.ephemraConfig(quorumOfTwo),
         (executor, proxy) -> {
           ClusterExecutor.Node old = Objects.requireNonNull(executor.currentNode());
-          String flowId = releasedFlow();
           long flowKey = flowKey(flowId);
           FaultProxy.Hold held = Objects.requireNonNull(queued.get());
           held.reached.get(30, TimeUnit.SECONDS);
@@ -2238,42 +2485,36 @@ public class ClusterExecutorIT {
   // ---------------- Shutdown racing an acquisition ----------------
 
   /**
-   * Shutdown while a create's COMMIT is pending: its acquisition done, its reservation PENDING. Shutdown waits for
-   * it, with its node open. Once the commit goes through, the Flow doesn't start here: no step runs, and its token
-   * is released. Shutdown then completes, and another executor finishes the Flow from its first checkpoint.
+   * Shutdown while a first acquisition's COMMIT is pending: its reservation PENDING. Shutdown waits for it, with its
+   * node open. Once the commit goes through, the Flow doesn't start here: no step runs, and its token is released.
+   * Shutdown then completes, and another executor runs the Flow, still only submitted, from the beginning.
    */
   @Test
-  void shutdownWaitsForAPendingCreateAndReleasesIt() throws Exception {
-    AtomicReference<String> createdFlowId = new AtomicReference<>();
+  void shutdownWaitsForAPendingFirstAcquisitionAndReleasesIt() throws Exception {
+    AtomicReference<String> acquiredFlowId = new AtomicReference<>();
     withProxiedExecutor(
         proxy -> {},
-        // The held commit keeps the node's row locked, from Ephemra's fence, and with it the node's heartbeats
-        builder ->
-            builder
-                .drainTimeout(Duration.ofSeconds(30))
-                .ephemraConfig(FAST.toBuilder().expiryThreshold(Duration.ofSeconds(10)).build()),
+        builder -> builder.drainTimeout(Duration.ofSeconds(30)),
         (executor, proxy) -> {
-          FaultProxy.Hold commit = proxy.holdCommit(CREATE);
+          FaultProxy.Hold commit = proxy.holdCommit(FIRST_ACQUISITION);
           ClusterExecutor.Node node = Objects.requireNonNull(executor.currentNode());
-          FlowFuture<ClusterItFlow> running = executor.start(new ClusterItFlow(1));
-          String flowId = running.getFlowId().toString();
-          createdFlowId.set(flowId);
+          String flowId = submitted(new ClusterItFlow(1));
+          executor.requestPickUp();
+          acquiredFlowId.set(flowId);
           commit.reached.get(30, TimeUnit.SECONDS);
 
           CompletableFuture<Void> shutdown = executor.shutdown();
           Thread.sleep(1_000);
-          assertFalse(shutdown.isDone(), "shutdown waits for the pending create");
+          assertFalse(shutdown.isDone(), "shutdown waits for the pending acquisition");
           assertEquals(1, executor.reservedFlows());
           assertEquals(1, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", node.nodeId()));
 
           commit.release();
           shutdown.get(60, TimeUnit.SECONDS);
-          // Only now: until the create commits, other connections can't see its row
           long flowKey = flowKey(flowId);
           // Committed, then released before shutdown completed; the Flow never ran here
-          assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
           StoredFlow stored = Objects.requireNonNull(stored(executor, flowId));
-          assertEquals(FlowStatus.RUNNING, stored.status());
+          assertEquals(FlowStatus.SUBMITTED, stored.status());
           assertEquals(1, stored.version());
           assertEquals(
               0,
@@ -2286,7 +2527,7 @@ public class ClusterExecutorIT {
           assertEquals(0, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", node.lockId()));
         });
 
-    String flowId = Objects.requireNonNull(createdFlowId.get());
+    String flowId = Objects.requireNonNull(acquiredFlowId.get());
     ClusterExecutor other = started("it-b");
     awaitTrue(() -> status(other, flowId) == FlowStatus.FINISHED, "finished by another executor");
     assertEquals("ab", finalState(Objects.requireNonNull(stored(other, flowId))).trail);
@@ -2439,10 +2680,18 @@ public class ClusterExecutorIT {
     }
   }
 
-  /** A Flow that ran step a, then was released by its executor's shutdown: RUNNING, unowned, soon due. */
+  /**
+   * A Flow that ran step a, then was released by its executor's shutdown: RUNNING, unowned, soon due. No other executor
+   * able to acquire its FlowType may be running: it could be the one to run step a.
+   */
   private String releasedFlow() throws Exception {
+    return releasedFlow(1_000);
+  }
+
+  /** {@link #releasedFlow()}, due {@code delayMillis} after step a. */
+  private String releasedFlow(long delayMillis) throws Exception {
     ClusterExecutor first = started("it-a");
-    String flowId = first.start(new ClusterItFlow(1_000)).getFlowId().toString();
+    String flowId = run(first, new ClusterItFlow(delayMillis)).getFlowId().toString();
     awaitTrue(() -> delayed(first, flowId), "saved with a due time");
     first.shutdown().get(60, TimeUnit.SECONDS);
     assertEquals(
@@ -2590,12 +2839,113 @@ public class ClusterExecutorIT {
         .setIdleTimeoutUnit(TimeUnit.SECONDS);
   }
 
+  /** A creator of these tests' Flows, on their own pool: never through an executor's proxy. */
+  private static ClusterFlowCreator.Builder creator() {
+    return creator(pool);
+  }
+
+  private static ClusterFlowCreator.Builder creator(Pool pool) {
+    return ClusterFlowCreator.builder(pool)
+        .tables(TABLES)
+        .flowTypes(ClusterItFlow.class, ClusterItThreeStepFlow.class, ClusterItLoadFlow.class);
+  }
+
+  /** Submits {@code flow}, for any executor to run at its next poll; its FlowId. */
+  private static String submitted(Object flow) {
+    return creator().build().create(flow).orTimeout(30, TimeUnit.SECONDS).join().toString();
+  }
+
+  /** Submits {@code flow}, due in {@code delay}; its FlowId. */
+  private static String submitted(Object flow, Duration delay) {
+    return creator().build().create(flow, Instant.now().plus(delay)).orTimeout(30, TimeUnit.SECONDS).join().toString();
+  }
+
+  /**
+   * A Flow submitted by {@link #run}: its id, and how its first execution in this JVM ends. An application can't know
+   * the latter: executors report it here, being {@link #configured} to.
+   */
+  static final class Execution<T> {
+    private static final Map<String, Execution<?>> BY_FLOW_ID = new ConcurrentHashMap<>();
+
+    private final FlowId flowId;
+    private final CompletableFuture<T> future = new CompletableFuture<>();
+    private final AtomicBoolean started = new AtomicBoolean();
+
+    private Execution(FlowId flowId) {
+      this.flowId = flowId;
+    }
+
+    FlowId getFlowId() {
+      return flowId;
+    }
+
+    /** Fails as the execution does; never completes if none starts. */
+    CompletableFuture<T> getFuture() {
+      return future;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void follow(FlowFuture<?> execution) {
+      if (started.compareAndSet(false, true)) {
+        CompletableFuture<?> unused =
+            execution
+                .getFuture()
+                .whenComplete(
+                    (result, error) -> {
+                      if (error == null) {
+                        future.complete((T) result);
+                      } else {
+                        future.completeExceptionally(error);
+                      }
+                    });
+      }
+    }
+
+    /** An executor of this JVM started or resumed a Flow. */
+    static void started(FlowFuture<?> execution) {
+      Execution<?> followed = BY_FLOW_ID.get(execution.getFlowId().toString());
+      if (followed != null) {
+        followed.follow(execution);
+      }
+    }
+  }
+
+  /**
+   * Submits {@code flow}, and has {@code executor} look for it. It must be the only one running that can acquire it,
+   * if the test needs it to be the one.
+   */
+  private static <T> Execution<T> run(ClusterExecutor executor, T flow) {
+    return run(pool, executor, flow);
+  }
+
+  /** {@link #run(ClusterExecutor, Object)}, submitting through {@code pool}: for {@link CrashingExecutor}. */
+  static <T> Execution<T> run(Pool pool, ClusterExecutor executor, T flow) {
+    FlowerId flowId = new FlowerId();
+    Execution<T> execution = new Execution<>(flowId);
+    // Before it's submitted, so its first execution finds it
+    Execution.BY_FLOW_ID.put(flowId.toString(), execution);
+    FlowId unused =
+        creator(pool)
+            .notifier(executor::requestPickUp)
+            .build()
+            .create(flowId, Objects.requireNonNull(flow), null)
+            .orTimeout(30, TimeUnit.SECONDS)
+            .join();
+    return execution;
+  }
+
+  private static void resetRuns() {
+    ClusterItFlow.A_RUNS.set(0);
+    ClusterItFlow.B_RUNS.set(0);
+  }
+
   /** An executor of these tests' tables and Flow, with fast timings; shared with {@link CrashingExecutor}. */
   static ClusterExecutor.Builder configured(Pool pool, String executorId) {
     return ClusterExecutor.builder(pool, executorId)
         .tables(TABLES)
         .flowTypes(ClusterItFlow.class)
         .ephemraConfig(FAST)
+        .onExecution(Execution::started)
         .pollInterval(Duration.ofMillis(100))
         .sweepInterval(Duration.ofSeconds(1))
         .drainTimeout(Duration.ofSeconds(10));
@@ -2778,6 +3128,8 @@ class ClusterItThreeStepFlow {
     BEFORE_RETURNING.clear();
     FAILING.clear();
     ClusterItBrokenCleanup.BROKEN.set(false);
+    ClusterItBrokenCleanup.BEFORE_FLOW_RUNS.set(0);
+    ClusterItBrokenCleanup.beforeFlowGate = null;
   }
 
   private static void ran(String step, AtomicInteger runs, InOutPrm<String> trail) {
@@ -2814,11 +3166,15 @@ class ClusterItThreeStepFlow {
 /**
  * A cleanup of {@link ClusterItThreeStepFlow}'s, whose FLOW_EXCEPTION finalizer fails while {@link #BROKEN}: that
  * skips PersistenceProfile's FLOW_EXCEPTION save, which runs last, so the Flow's failure is recorded after it ends,
- * with {@code FlowStore.fail}.
+ * with {@code FlowStore.fail}. It also counts the Flow's starts, and can hold one off before its BEFORE_FLOW save.
  */
 @EventProfileContainer(name = "ClusterIT_BrokenCleanup")
 class ClusterItBrokenCleanup {
   static final AtomicBoolean BROKEN = new AtomicBoolean();
+  /** How many executions reached BEFORE_FLOW. */
+  static final AtomicInteger BEFORE_FLOW_RUNS = new AtomicInteger();
+  /** If set, what executions wait for before their BEFORE_FLOW save, blocking no thread. */
+  @Nullable static volatile CompletableFuture<Void> beforeFlowGate;
 
   /** What the cleanup throws. */
   static final class CleanupFailure extends RuntimeException {
@@ -2830,6 +3186,13 @@ class ClusterItBrokenCleanup {
   }
 
   public ClusterItBrokenCleanup() {}
+
+  @EventFunction(types = EventType.BEFORE_FLOW, concurrency = Concurrency.SYNCHRONIZED)
+  static CompletableFuture<Void> beforeFlow() {
+    CompletableFuture<Void> gate = beforeFlowGate;
+    BEFORE_FLOW_RUNS.incrementAndGet();
+    return gate != null ? gate : CompletableFuture.completedFuture(null);
+  }
 
   @EventFunction(types = EventType.FLOW_EXCEPTION, concurrency = Concurrency.FINALIZER)
   static void cleanUp() {

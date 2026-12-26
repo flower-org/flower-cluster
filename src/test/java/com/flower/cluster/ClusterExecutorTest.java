@@ -55,20 +55,11 @@ public class ClusterExecutorTest {
   }
 
   @Test
-  void onlyTheExecutorsFlowTypesCanBeStarted() {
-    ClusterExecutor executor = ClusterExecutor.builder(pool, "unit").flowTypes(ClusterItFlow.class).build();
-    assertThrows(IllegalArgumentException.class, () -> executor.start(new NotPersistentFlow()));
-    // Of a FlowType of its own, it's refused only because it isn't started
-    assertThrows(IllegalStateException.class, () -> executor.start(new ClusterItFlow(1)));
-  }
-
-  @Test
   void aShutDownExecutorCantBeStarted() throws Exception {
     ClusterExecutor executor = ClusterExecutor.builder(pool, "unit").flowTypes(ClusterItFlow.class).build();
     // No node to close: nothing connects
     executor.shutdown().get(30, TimeUnit.SECONDS);
     assertThrows(IllegalStateException.class, executor::start);
-    assertThrows(IllegalStateException.class, () -> executor.start(new ClusterItFlow(1)));
     executor.shutdown().get(30, TimeUnit.SECONDS);
   }
 

@@ -153,6 +153,9 @@ final class BenchmarkObservers {
           if (event.candidatesRead() > 0 || event.reserved() > 0 || !event.capacityFull()) {
             w.record("round-duration", event.duration());
           }
+          if (event.requested()) {
+            w.count("round-requested");
+          }
           w.add("round-read", event.candidatesRead());
           w.add("round-reserved", event.reserved());
           w.add("round-acquired", event.acquired());

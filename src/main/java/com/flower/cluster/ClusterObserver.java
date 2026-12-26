@@ -46,7 +46,9 @@ public interface ClusterObserver {
    *
    * <ul>
    *   <li>{@code duration}: from the round's start until its acquisitions all ended
-   *   <li>{@code candidatesRead}: the candidates its pages read: due, RUNNING, of this executor's FlowTypes, unowned.
+   *   <li>{@code requested}: a {@link ClusterExecutor#requestPickUp} was waiting when it started, one or more; false if
+   *       it's only a poll's
+   *   <li>{@code candidatesRead}: the candidates its pages read: due, not final, of this executor's FlowTypes, unowned.
    *       One in several pages, read again, counts in each
    *   <li>{@code reserved}: the candidates it reserved, and tried to acquire
    *   <li>{@code acquired}: those it acquired
@@ -58,6 +60,7 @@ public interface ClusterObserver {
    */
   record PickUpRound(
       Duration duration,
+      boolean requested,
       int candidatesRead,
       int reserved,
       int acquired,
@@ -77,9 +80,8 @@ public interface ClusterObserver {
   record CandidatesRead(Duration latency, int candidates, @Nullable Throwable failure) {}
 
   /**
-   * One acquisition of a Flow by pick-up: one transaction, never retried, as a Flow not acquired is left to the next
-   * round. A Flow created here is owned by its first write instead: a {@code CREATE} write, which the store's
-   * {@code FlowStoreObserver} reports.
+   * One acquisition of a Flow by pick-up, its first or a later one: one transaction, never retried, as a Flow not
+   * acquired is left to the next round.
    *
    * <ul>
    *   <li>{@code flowId}: for logs only
@@ -89,14 +91,17 @@ public interface ClusterObserver {
    */
   record Acquisition(String flowId, Outcome outcome, Duration latency, @Nullable Throwable failure) {
     public enum Outcome {
-      /** Acquired, and resumed here, unless the executor started shutting down meanwhile: then released. */
+      /** Acquired, and run here, unless the executor started shutting down meanwhile: then released. */
       ACQUIRED,
       /**
        * Another executor acquired it since this round read it: it holds it, or finished it already. Which of the two
        * isn't read, to keep losing cheap.
        */
       TAKEN_BY_ANOTHER,
-      /** It was free, but its row is no longer RUNNING, or no longer exists: rare, as finishing deletes its resource. */
+      /**
+       * It was free, but it finished or failed since this round read it. Seen by a first acquisition: finishing deleted
+       * its resource, so its key was free again.
+       */
       NOT_RUNNING,
       /** This executor's lock is gone: its node was lost, and cleaned up. */
       LOCK_GONE,
@@ -146,13 +151,13 @@ public interface ClusterObserver {
     public enum Reason {
       /** Its execution ended without finishing it, e.g. its save failed. */
       EXECUTION_ENDED,
-      /** It was acquired, but resuming it here failed unexpectedly. */
+      /** It was acquired, but running it here failed unexpectedly. */
       RESUME_FAILED,
       /** The executor is shutting down: its executions don't go on. */
       SHUTDOWN,
       /** The sweep found it held by this executor's lock, without an execution. */
       SWEEP,
-      /** An acquisition's commit, a pick-up's or a create's, wasn't acknowledged: its tentative token is released. */
+      /** An acquisition's commit wasn't acknowledged: its tentative token is released. */
       UNKNOWN_OUTCOME_RECOVERY
     }
 

@@ -3,11 +3,16 @@ package com.flower.cluster;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.flocker.mysql.LockNotFoundException;
 import com.flower.mysql.transactions.RecordingObserver;
 import com.flower.mysql.transactions.TransactionEvent;
+import com.flower.persistence.Checkpoint;
+import com.flower.persistence.StoredFlow;
 import io.vertx.core.Future;
+import io.vertx.core.buffer.Buffer;
+import io.vertx.mysqlclient.MySQLException;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PreparedQuery;
 import io.vertx.sqlclient.Query;
@@ -25,6 +30,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -36,6 +42,7 @@ import org.junit.jupiter.api.Test;
 public class AcquisitionTest {
   private static final String LOCK_CHECK = "SELECT lock_id FROM `flocker_lock`";
   private static final String TRY_LOCK = "UPDATE `flocker_resource` SET lock_id = ?,";
+  private static final String CREATE_LOCKED = "INSERT INTO `flocker_resource` (resource_id, lock_id,";
   private static final String FLOW_ROW = "SELECT flow_id,";
 
   private final List<String> statements = new ArrayList<>();
@@ -43,6 +50,10 @@ public class AcquisitionTest {
   private final RecordingObserver transactions = new RecordingObserver();
   private boolean lockExists = true;
   private boolean free = true;
+  /** Whether the candidate has a resource: not if it was never acquired. */
+  private boolean hasResource = true;
+  /** The Flow's row, read once it's locked; null if it's gone. */
+  @Nullable private Row flowRow;
   private boolean inTransaction;
 
   private final ClusterExecutor executor =
@@ -99,6 +110,67 @@ public class AcquisitionTest {
     assertEquals(List.of(LOCK_CHECK, TRY_LOCK, FLOW_ROW), body());
     assertEquals(ClusterObserver.Acquisition.Outcome.NOT_RUNNING, refused.outcome());
     assertRolledBack();
+  }
+
+  /** A submitted Flow's first acquisition that finds its resource created: another executor was first. */
+  @Test
+  void aFirstAcquisitionTakenByAnotherCostsTwoStatementsAndARollback() {
+    hasResource = false;
+    free = false;
+    ClusterObserver.Acquisition lost = acquire();
+
+    assertEquals(List.of(LOCK_CHECK, CREATE_LOCKED), body());
+    assertEquals(ClusterObserver.Acquisition.Outcome.TAKEN_BY_ANOTHER, lost.outcome());
+    assertEquals(0, assertNotNullFailure(lost).getStackTrace().length);
+    assertRolledBack();
+  }
+
+  @Test
+  void aFirstAcquisitionWithItsLockGoneCreatesNothing() {
+    hasResource = false;
+    lockExists = false;
+    assertEquals(ClusterObserver.Acquisition.Outcome.LOCK_GONE, acquire().outcome());
+    assertEquals(List.of(LOCK_CHECK), body());
+    assertRolledBack();
+  }
+
+  /** Read as submitted, but it ran and finished since, which deleted its resource: the new one is rolled back. */
+  @Test
+  void aFirstAcquisitionOfAFinishedFlowIsRolledBack() {
+    hasResource = false;
+    flowRow = flowRow("FINISHED", "AFTER_FLOW");
+    assertEquals(ClusterObserver.Acquisition.Outcome.NOT_RUNNING, acquire().outcome());
+    assertEquals(List.of(LOCK_CHECK, CREATE_LOCKED, FLOW_ROW), body());
+    assertRolledBack();
+  }
+
+  /** It ran, so its resource should exist: a failure, told apart, and never a new resource. */
+  @Test
+  void aCheckpointedFlowsMissingResourceIsntCreated() {
+    hasResource = false;
+    flowRow = flowRow("RUNNING", "BEFORE_STEP");
+    ClusterObserver.Acquisition refused = acquire();
+    assertEquals(ClusterObserver.Acquisition.Outcome.FAILED, refused.outcome());
+    assertTrue(String.valueOf(refused.failure()).contains("resource is missing"), String.valueOf(refused.failure()));
+    assertEquals(List.of(LOCK_CHECK, CREATE_LOCKED, FLOW_ROW), body());
+    assertRolledBack();
+  }
+
+  /** What may be run once locked, by whether its resource was just created. */
+  @Test
+  void whichFlowsCanBeAcquired() {
+    StoredFlow submitted = StoredFlow.submitted("f", "T", 1, null, new byte[0]);
+    StoredFlow running = StoredFlow.saved("f", "T", 2, Checkpoint.BEFORE_FLOW, null, new byte[0]);
+    assertEquals(submitted, ClusterExecutor.acquirable(submitted, "f", true).result());
+    // Released before its first save: it has its resource, and never ran
+    assertEquals(submitted, ClusterExecutor.acquirable(submitted, "f", false).result());
+    assertEquals(running, ClusterExecutor.acquirable(running, "f", false).result());
+    assertTrue(ClusterExecutor.acquirable(running, "f", true).failed());
+    for (boolean first : new boolean[] {true, false}) {
+      assertTrue(ClusterExecutor.acquirable(StoredFlow.failed("f", "T", 2, "e"), "f", first).failed());
+      assertTrue(ClusterExecutor.acquirable(submitted, "g", first).failed());
+      assertTrue(ClusterExecutor.acquirable(null, "f", first).failed());
+    }
   }
 
   private ClusterObserver.Acquisition acquire() {
@@ -192,12 +264,19 @@ public class AcquisitionTest {
   }
 
   private Object prepared(String sql) {
-    for (String known : List.of(LOCK_CHECK, TRY_LOCK, FLOW_ROW)) {
+    for (String known : List.of(LOCK_CHECK, TRY_LOCK, CREATE_LOCKED, FLOW_ROW)) {
       if (sql.startsWith(known)) {
         statements.add(known);
+        if (known.equals(CREATE_LOCKED) && !free) {
+          MySQLException duplicate = new MySQLException("duplicate", 1062, "23000");
+          return fake(PreparedQuery.class, (proxy, method, args) -> Future.failedFuture(duplicate));
+        }
+        Row stored = flowRow;
         return reply(
             PreparedQuery.class,
-            known.equals(LOCK_CHECK) && lockExists ? List.of(candidate()) : List.of(),
+            known.equals(LOCK_CHECK) && lockExists
+                ? List.of(candidate())
+                : known.equals(FLOW_ROW) && stored != null ? List.of(stored) : List.of(),
             known.equals(TRY_LOCK) && free ? 1 : 0);
       }
     }
@@ -229,7 +308,33 @@ public class AcquisitionTest {
     return fake(query, (proxy, method, args) -> Future.succeededFuture(result));
   }
 
-  private static Row candidate() {
+  private static Row flowRow(String status, String at) {
+    return fake(
+        Row.class,
+        (proxy, method, args) -> {
+          switch ((String) args[0]) {
+            case "flow_id":
+              return "flow-1";
+            case "flow_type_name":
+              return "ClusterIT_TwoStep";
+            case "status":
+              return status;
+            case "version":
+              return 2L;
+            case "at":
+              return at;
+            case "execute_at":
+            case "failure":
+              return null;
+            case "checkpoint":
+              return Buffer.buffer();
+            default:
+              return unexpected(proxy, method, args);
+          }
+        });
+  }
+
+  private Row candidate() {
     return fake(
         Row.class,
         (proxy, method, args) -> {
@@ -240,6 +345,8 @@ public class AcquisitionTest {
               return 1L;
             case "flow_id":
               return "flow-1";
+            case "resource_id":
+              return hasResource ? 1L : null;
             default:
               return unexpected(proxy, method, args);
           }

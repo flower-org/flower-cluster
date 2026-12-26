@@ -20,37 +20,69 @@ ClusterTables tables = ClusterTables.DEFAULT;
 ClusterExecutor executor = ClusterExecutor.builder(pool, "orders-executor-1")
     .flowTypes(OrderFlow.class)
     .build();
-executor.start().join();                          // the process is established in the cluster
-FlowFuture<OrderFlow> order = executor.start(new OrderFlow(...));
+executor.start().join();                          // established in the cluster: it runs the Flows it acquires
 ...
 executor.shutdown().join();                       // then close the pool
+```
+
+Any process with a pool can create Flows. It needn't run an executor, and isn't part of the cluster:
+
+```java
+ClusterFlowCreator creator = ClusterFlowCreator.builder(pool)
+    .flowTypes(OrderFlow.class)
+    .notifier(executor::requestPickUp)            // optional: here, an executor of the same process
+    .build();
+FlowId order = creator.create(new OrderFlow(...)).join();                   // stored: some executor will run it
+creator.create(new OrderFlow(...), Instant.now().plus(Duration.ofHours(1)));  // not before then
 ```
 
 - **Ownership.** Each process is an Ephemra node with an F-Locker lock of its own. Each of its executions owns
   its Flow through a token: the Flow, the process's lock, and an ownership generation. Every write is fenced by
   that token. If a process dies, Ephemra's voters delete its node, and the delete hook releases all its Flows.
-- **Acquiring.** Creating a Flow and picking one up lock its F-Locker resource with the process's lock, without
+- **Creating.** `ClusterFlowCreator` stores a Flow with one autocommit `INSERT`: its FlowId, its initial `@Persist`
+  state, and when it's due. The Flow is SUBMITTED: nothing of it has run, and nobody owns it. The creator joins no
+  cluster, locks nothing, and runs no step or Event of the Flow. Its future completes with the FlowId once the row is
+  committed; it doesn't follow the Flow: look its record up by FlowId. It fails with a `FlowCreationException`, whose
+  `outcomeUnknown()` tells whether the Flow may be stored nonetheless, e.g. as the connection was lost: create it again
+  with the same FlowId (`create(flowId, flow, dueAt)`), which stores it once at most. The executor that acquires it
+  starts it normally: dependencies are injected there, EventProfiles created, and `BEFORE_FLOW` fires. State that isn't
+  `@Persist` isn't stored, so what the caller put in it is lost.
+- **Notifying.** Executors poll, so a submitted Flow is found without being told of. To find it sooner, give the
+  creator a `FlowSubmissionNotifier`: it's called after each successful submission, and is to get some executors'
+  `requestPickUp()` called, directly in one process, or through any messaging of yours. It's only a hint. One lost,
+  repeated or late changes nothing but how soon a Flow is found, and a notifier's failure never fails the submission. A
+  request runs an ordinary round of pick-up at once. Those made while a round runs share one more after it. One that
+  finds the executor full, shutting down or without a node is dropped: polling remains. Telling one executor is mostly
+  enough. Telling all makes them compete for the same Flows. Keep the poll interval short enough for a lost
+  notification, for delayed Flows, which nothing announces when they become due, and for Flows a full executor left.
+- **Acquiring.** Picking a Flow up locks its F-Locker resource with the process's lock, without
   fencing the Ephemra node: the lock stands for the node. Both cleanups of a node, the voters' delete hook and the
   process's own loss hook, release everything the lock holds, then delete the node's `cluster_executor_node` row
   and the lock, in one transaction. A resource's `lock_id` references the lock (a foreign key), so an acquisition
   either commits first, and the cleanup releases it, or fails: the lock is gone, or on Galera, one of the two
   fails certification (error 1213) or is rolled back unreported (`HiddenRollbackException`). Either way it
-  leaves nothing: the create's Flow row rolls back with it. This depends on:
+  leaves nothing.
+
+  A submitted Flow has no resource yet: the first process to acquire it creates its resource, already locked. If two
+  try, only one's insert commits, and the other lost the Flow, as any claim is lost. The resource then stays until the
+  Flow is finished, also if the Flow is released before it ran. A Flow that has a checkpoint but no resource is never
+  acquired: a new resource would start its ownership generations over. See
+  [First acquisition](../flower-persistence-mysql/docs/design.md#first-acquisition). This depends on:
   - the foreign key from `flocker_resource.lock_id` to `flocker_lock`, and F-Locker's check of the lock, a
     locking read, before it locks;
   - every cleanup releasing and deleting in one transaction, a failed one rolling back whole, including the voters'
     deletion of the node;
   - a Flow's resource having no children: pick-up locks it alone (`tryLockLeaf`), without looking for any;
+  - a Flow's resource being deleted only together with its final write;
   - each node's lock being its own, never reused: a rejoined process gets a new node and a new lock;
   - the transaction guard, so a rollback Galera doesn't report can't commit half an acquisition.
 
   The foreign key can't tell two ownership periods of one lock apart: saves, releases and final deletes still
-  check the token's generation. A Flow failing before its first save acquires no resource, so that write still
-  fences the node.
-- **Starting.** `executor.start(flow)` starts a Flow, and its first save creates it, owned by this process. A
-  clustered Flow started with the engine's own `runFlow` is refused (`UnmanagedStartException`).
-- **Pick-up.** Each process polls for due, RUNNING Flows of its FlowTypes that nobody owns. It acquires them and
-  resumes them from their last checkpoint. It reads them a page at a time in due order, and by default tries each
+  check the token's generation. A clustered Flow started with the engine's own `runFlow`, which nobody acquired, is
+  refused (`UnmanagedStartException`).
+- **Pick-up.** Each process polls for due Flows of its FlowTypes that nobody owns. It acquires them, and starts them
+  if they're SUBMITTED, or resumes them from their last checkpoint. A Flow whose process is lost before its first
+  checkpoint, `BEFORE_FLOW`, is still SUBMITTED, and started again. It reads them a page at a time in due order, and by default tries each
   page's in random order, so processes polling together don't all try the same Flows in turn. A Flow due later may
   then go before others of its page. `shufflePickUpPage(false)` tries them in due order instead. When 2,000 Flows
   were due at once, that meant fewer lost attempts and lock waits, and no clear difference in throughput (see
@@ -66,6 +98,9 @@ executor.shutdown().join();                       // then close the pool
   be closing, and still need the database: call `shutdown()` again to wait for it.
 
 The FlowTypes given to `flowTypes(...)` must be `@Persistent`.
+
+**Upgrading.** Executors of versions before `ClusterFlowCreator` ignore SUBMITTED Flows: they leave them to newer
+ones. The tables are the same. `executor.start(flow)` is gone: create the Flow, and `requestPickUp()`.
 
 The executor owns its Flower engine (`executor.engine()`): register global functions and EventProfiles on it
 before `start()`. Configure the pool's connections with an idle timeout; see flower-persistence-mysql's README.

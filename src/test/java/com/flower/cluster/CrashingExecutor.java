@@ -1,6 +1,5 @@
 package com.flower.cluster;
 
-import com.flower.conf.FlowFuture;
 import com.flower.ephemra.EphemraConfig;
 import com.flower.persistence.FlowStatus;
 import com.flower.persistence.StoredFlow;
@@ -26,7 +25,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 /**
- * An executor in a process of its own, for {@link ClusterExecutorIT} to kill, or to pause and resume: it starts
+ * An executor in a process of its own, for {@link ClusterExecutorIT} to kill, or to pause and resume: it submits and runs
  * Flows of {@link ClusterItFlow} that wait for their due time, reports its node, lock and Flows on stdout, then how
  * each of those executions ends, and runs until it's killed. Its executor votes with a quorum of two, like the
  * others in the tests.
@@ -40,7 +39,7 @@ final class CrashingExecutor {
 
   private CrashingExecutor() {}
 
-  /** Arguments: how many Flows to start, and their delay in milliseconds. Reads the database from the env. */
+  /** Arguments: how many Flows to submit, and their delay in milliseconds. Reads the database from the env. */
   public static void main(String[] args) throws Exception {
     int flows = Integer.parseInt(args[0]);
     long delayMillis = Long.parseLong(args[1]);
@@ -60,7 +59,8 @@ final class CrashingExecutor {
 
     List<String> flowIds = new ArrayList<>();
     for (int i = 0; i < flows; i++) {
-      FlowFuture<ClusterItFlow> running = executor.start(new ClusterItFlow(delayMillis));
+      ClusterExecutorIT.Execution<ClusterItFlow> running =
+          ClusterExecutorIT.run(pool, executor, new ClusterItFlow(delayMillis));
       String flowId = running.getFlowId().toString();
       flowIds.add(flowId);
       CompletableFuture<ClusterItFlow> unused =

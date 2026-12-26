@@ -2,7 +2,7 @@
 
 By default, one page read can lead to dozens of independent acquisition
 transactions, up to the executor's remaining capacity. Set
-`maxConcurrentAcquisitions(n)` to cap outstanding claims (operation 3) across
+`maxConcurrentAcquisitions(n)` to cap outstanding claims (operations 3a and 3b) across
 all pages on one executor. With `n = 1`, each claim finishes before the next
 starts. Acquired Flows can still run concurrently.
 
@@ -12,7 +12,7 @@ for another candidate in the same round. Optional `refreshCandidatesAfter(k)`
 then lets the executor reread a page after starting `k` attempts if candidates
 remain. Skipped rows do not count. A refresh repeats operation 2 from the
 same cursor and skips keys already tried this round. It can change how often
-operations 2 and 3 run without changing either transaction boundary.
+operations 2, 3a and 3b run without changing either transaction boundary.
 
 While claims are outstanding, other Flows can save checkpoints, Ephemra can
 heartbeat and a voter can clean up a failed peer. These operations share
@@ -42,17 +42,28 @@ savepoints, connection setup and transaction control are excluded from these cla
 
 | # | Operation | Class | Boundary | Work and trigger |
 |---|---|---|---|---|
-| 1 | Create a running Flow | RW | Guarded per first save | Insert the Flow, create its F-Locker resource and acquire it for the creator with `lockResource`. |
-| 2 | Discover candidates | R | Statement per page | Read due, RUNNING Flows of supported types joined to unowned resources. The read reserves nothing in SQL. |
-| 3 | Acquire a candidate | RW | Guarded per attempt | Check the executor lock, conditionally claim the resource with `tryLockLeaf`, then read the Flow `FOR UPDATE` and verify identity and status. |
-| 4 | Save an intermediate checkpoint | RW | Guarded per save | Read the Flow's key, type, version and status, fence ownership, then conditionally update the Flow state and version. |
+| 1 | Submit a Flow | W | Statement per submission | `ClusterFlowCreator` inserts the Flow as SUBMITTED with its initial state. No resource, lock or cluster membership is involved. |
+| 2 | Discover candidates | R | Statement per page | Read due, SUBMITTED or RUNNING Flows of supported types that nobody owns. Runs at each poll and requested pickup. The read reserves nothing in SQL. |
+| 3a | Acquire a submitted Flow for the first time | RW | Guarded per attempt | Check the executor lock, insert the resource already owned with `createLockedLeaf`, then read the Flow `FOR UPDATE` and verify identity and that it is still SUBMITTED. |
+| 3b | Reacquire a released Flow | RW | Guarded per attempt | Check the executor lock, conditionally claim the existing resource with `tryLockLeaf`, then read the Flow `FOR UPDATE` and verify identity and status. |
+| 4 | Save an intermediate checkpoint | RW | Guarded per save | The first is `BEFORE_FLOW`, which turns a SUBMITTED Flow RUNNING. Read the Flow's key, type, version and status, fence ownership, then conditionally update the Flow state and version. |
 | 5 | Finalize an existing Flow | RW | Guarded per final save | Check the stored Flow, delete its resource under the ownership token and persist FINISHED or FAILED. The final Flow row remains available. |
 | 6 | Release an unfinished Flow | RW | Guarded per release attempt | Fence the exact token and unlock the resource. Used after failed resume, interruption, shutdown or an uncertain commit. |
 
-**First-write failure is a special W path.** If execution fails before its first
-save, the store inserts a FAILED row and fences the Ephemra node with an update.
-It creates no resource. Normal creation already acquires ownership, so it does
-not also incur a pickup transaction. Finalization removes the resource, so it
+**When each acquisition applies.** A submitted Flow has no resource until an
+acquisition of it commits (3a). From then on the resource exists until the
+Flow is finalized, so every later acquisition is 3b. That includes a Flow
+released before its first checkpoint: it is still SUBMITTED but already has a
+resource. A RUNNING Flow without a resource is never a candidate, and 3a
+refuses one if it meets it.
+
+**Creating is not acquiring.** The submission commits alone and leaves the Flow
+to whichever executor claims it. A notification sends no SQL. It asks an
+executor to run operation 2 now instead of at its next poll.
+
+**Nothing else creates a clustered Flow.** The store can still create a Flow
+with its first save in a guarded transaction, as standalone persistence does.
+The cluster's hook refuses that write. Finalization removes the resource, so it
 does not require a separate release.
 
 ## Ephemra membership
@@ -78,7 +89,7 @@ one cleanup transaction, even when it affects many Flows.
 | 13 | Sweep for orphaned ownership | R | Statement per sweep | Read resources held by this executor with FlowIds and generations. Compare with local reservations after the read. |
 | 14 | Release an orphan | RW | Guarded per orphan attempt | Reuse operation 6 with the token observed by the sweep. A changed generation prevents a stale release. |
 | 15 | Retrieve a stored Flow | R | Statement per valid lookup | `FlowStore.get` reads by FlowId, including final records. |
-| 16 | List running Flows | R | Statement per request | `FlowStore.listRunning` reads running records. Pickup uses the narrower query in operation 2. |
+| 16 | List unfinished Flows | R | Statement per request | `FlowStore.listRunning` reads submitted and running records. Pickup uses the narrower query in operation 2. |
 
 The Ephemra voter sweep (9–11) detects lost **nodes**. The executor sweep
 (13–14) detects **ownership without a local reservation** on a live node.
@@ -91,8 +102,11 @@ Operations 15 and 16 are caller-driven and need not occur during execution.
   handling, acquisition, saves and releases still share the main pool. Even
   claims for unrelated Flows can delay a checkpoint by occupying connections.
 - **One Flow.** A discovery result can be stale immediately. Competing claims
-  target the same resource with `WHERE resource_id = ? AND lock_id IS NULL`.
-  Only a successful update proceeds to the locking Flow read. A Flow's own saves
+  target the same resource with `WHERE resource_id = ? AND lock_id IS NULL`, or
+  insert the same resource ID if it was never acquired. On one server the second
+  insert waits for the first transaction to end. On Galera both can reach
+  `COMMIT` and certification rejects one. Only a successful claim proceeds to the
+  locking Flow read. A Flow's own saves
   are sequential, while different Flows can save concurrently.
 - **One owner.** A checkpoint checks the lock ID and ownership generation by
   incrementing `fence_count` on the resource. It therefore writes both the
@@ -105,7 +119,11 @@ Operations 15 and 16 are caller-driven and need not occur during execution.
 Default pickup and orphan sweep intervals are **1 s** and **60 s**. The
 `ClusterBenchmarkIT` harness sets **100 ms** and **1 s** respectively. A pickup
 tick can skip a busy executor or fetch several pages, so the timer frequency
-alone does not tell us the SQL query rate.
+alone does not tell us the SQL query rate. Notifications add rounds. They are
+coalesced: requests made while a round runs lead to one more. Under a steady
+stream of submissions a notified executor with free capacity can therefore run
+rounds back to back. The number of extra rounds is bounded by how long a round
+takes, not by the number of submissions.
 
 ## What each transaction pays for
 
@@ -117,11 +135,11 @@ They exclude pool checkout, connection setup and network retransmissions.
 
 | Path | What the implementation does | Why |
 |---|---|---|
-| Standalone statements (2, 8–10, 13, 15, 16) | No explicit transaction or savepoint. The voter snapshot (9) uses a plain query. The other reads and writes use prepared statements. | Each statement can complete independently. |
+| Standalone statements (1, 2, 8–10, 13, 15, 16) | No explicit transaction or savepoint. The voter snapshot (9) uses a plain query. The other reads and writes use prepared statements. | Each statement can complete independently. The submission needs no guard: with a single statement there is no gap in which a rollback could go unreported. |
 | Every guarded attempt that reaches its body | Disable autocommit, begin through Vert.x and set `flower_tx_guard`. | A Galera rollback can surface on a statement close that has no reply. Autocommit off keeps subsequent writes from committing independently. The savepoint lets the caller detect the rollback. |
 | Guarded success | Release the guard, commit immediately and restore autocommit. | A missing savepoint aborts the attempt. Sending nothing between release and commit lets the commit report a conflict in that gap. |
-| Ordinary body failure, including a zero-row claim | Ask Vert.x to roll back, send a direct rollback and restore autocommit only after cleanup succeeds. | The driver rollback can fail. The direct command confirms the session is clean before restoring autocommit, which could otherwise commit outstanding work. |
-| Store writes reaching the hook (1, 4, 5) | Set `flower_store_hook` before the hook and release it if the hook succeeds. | Detect a rollback hidden inside the hook before the store continues. On an existing Flow this check precedes the Flow update. The outer guard also covers work after the hook. |
+| Ordinary body failure, including a lost claim | Ask Vert.x to roll back, send a direct rollback and restore autocommit only after cleanup succeeds. | The driver rollback can fail. The direct command confirms the session is clean before restoring autocommit, which could otherwise commit outstanding work. |
+| Store writes reaching the hook (4, 5) | Set `flower_store_hook` before the hook and release it if the hook succeeds. | Detect a rollback hidden inside the hook before the store continues. This check precedes the Flow update. The outer guard also covers work after the hook. |
 
 The two savepoints check transaction continuity at different points. Neither
 is a target for a partial rollback. Claims, releases and membership transactions
@@ -135,6 +153,47 @@ hidden rollbacks and safe connection reuse.
 
 ## From Flows per second to database transactions per second
 
+### The whole life of a submitted Flow
+
+The three-step Flow of `ClusterBenchmarkIT` is submitted, acquired once and runs
+to the end. It commits five checkpoints: `BEFORE_FLOW`, one after each of its
+three steps and the final one. Its Transitions are the three in between.
+
+| Operation | Attempts per Flow | Prepared statements | Guard commands | Hook commands | Estimated round trips | Outcome |
+|---|---:|---:|---:|---:|---:|---|
+| Submission (1) | 1 | 1 | 0 | 0 | 2 | Commit |
+| First acquisition won (3a) | 1 | 3 | 6 | 0 | 12 | Commit |
+| Intermediate save (4) | 4 | 3 | 6 | 2 | 14 | Commit |
+| Final save (5) | 1 | 7 | 6 | 2 | 22 | Commit |
+| First acquisition lost to a duplicate insert (3a) | L | 2 | 6 | 0 | 10 | Rollback |
+| First acquisition of a Flow already finished (3a) | Rare | 3 | 6 | 0 | 12 | Rollback |
+
+With **L** claims lost to a duplicate insert per win and no other retries or failures, that is
+**7 commits, L rollbacks, 23 + 2L prepared statements and 92 + 10L round
+trips** per Flow. In general, a Flow of **n** Transitions saves n + 1
+intermediate checkpoints and costs **n + 4 commits** and **50 + 14n + 10L
+round trips**. A MariaDB query log confirmed the counts of the submission, the
+won and lost first acquisition and both kinds of checkpoint.
+
+The last row is not part of L. An executor read the Flow as submitted, but by
+the time it inserts the resource, another has run and finished the Flow, and
+deleted its resource. The insert succeeds, the Flow read finds a final row
+(`NOT_RUNNING`), and the attempt rolls back after its third statement. A
+2,000-Flow run with 2,764 failed acquisitions had one of these.
+
+A first acquisition costs what a reacquisition does: the insert of the owned
+resource takes the place of the conditional update. Each release and
+reacquisition adds a release (8 prepared statements, 22 round trips) and a win.
+
+**Against creation by an executor.** Until December 2026 the first save created
+the Flow, created its resource and acquired it in one guarded transaction: 12
+prepared statements and 32 round trips. Submission, first acquisition and the
+`BEFORE_FLOW` save now take their place, with 7 prepared statements and 28 round
+trips, but 3 commits instead of 1. The submitter waits for 2 of the 28 round
+trips.
+
+### Released Flows, as in the raw benchmark
+
 For the [raw benchmark workload](benchmark-raw.md), creation and initial release
 happen before measurement. Each Flow is acquired once, saves two intermediate
 checkpoints, then finishes. Each row counts one attempt. The estimated round
@@ -144,10 +203,10 @@ hook is already included in the prepared statement count.
 
 | Operation | Attempts per Flow | Prepared statements | Guard commands | Hook commands | Estimated round trips | Outcome |
 |---|---:|---:|---:|---:|---:|---|
-| Winning claim (3) | 1 | 3 | 6 | 0 | 12 | Commit |
+| Winning claim (3b) | 1 | 3 | 6 | 0 | 12 | Commit |
 | Intermediate save (4) | 2 | 3 | 6 | 2 | 14 | Commit |
 | Final save (5) | 1 | 7 | 6 | 2 | 22 | Commit |
-| Zero-row claim (3) | L | 2 | 6 | 0 | 10 | Rollback |
+| Zero-row claim (3b) | L | 2 | 6 | 0 | 10 | Rollback |
 
 With no losses, **32 of 62** exchanges prepare and execute the 16 statements,
 **24** run the four outer guards and **6** check the three store hooks.
@@ -177,6 +236,10 @@ database transactions/s and 112.5 rolled-back attempts/s. That corresponds
 to 100 committed Flower Transitions/s. A Transition and a database
 transaction are different units.
 
+The cluster benchmark runs from here to the implementation references predate
+`ClusterFlowCreator`. Their Flows had run one step and been released, so they
+have the costs of this section.
+
 **Single shuffled run with refresh.** On MariaDB over private loopback, four
 executors each limited to 4 outstanding claims read pages of 100 and refreshed
 after 5 attempts. The run finished **202.5 Flows/s** with 286 lost claims and
@@ -198,13 +261,14 @@ see the [raw benchmark](benchmark-raw.md) and [acquisition comparisons](benchmar
 
 ## Appendix. SQL in execution order
 
-The SQL below corresponds to these revisions in the Poplavok checkout.
+The SQL below corresponds to these revisions in the Poplavok checkout, with the
+change that introduced `ClusterFlowCreator` applied on top of them.
 
 | Repository | Commit |
 |---|---|
-| flower-cluster | `a19231170759` |
+| flower-cluster | `c3e7b4ca2626` |
 | F-Locker | `476cbce82f19` |
-| flower-persistence-mysql | `eb7129d2ed9e` |
+| flower-persistence-mysql | `343b1fc5f849` |
 | Ephemra | `b0cfd9479419` |
 | flower-mysql-transactions | `5f02d2107d63` |
 
@@ -227,9 +291,13 @@ connection for winning and losing claims and both kinds of checkpoint.
 The measured workload produced 30 wins, 45 zero-row losses, 60 intermediate
 saves and 30 final saves. The log shows a prepare, execute and close for
 each prepared statement. The round-trip estimates above count replies, not
-TCP packets. The first-write failure, expiry vote, voter deletion and
-`listRunning` paths were checked against source only. Recheck the templates
-and call order when these implementations change.
+TCP packets. That log predates `ClusterFlowCreator`. A second one, of 30
+submitted Flows and their reference Flow, confirmed the submission, winning and
+losing first acquisitions (3a), both kinds of checkpoint, and the candidate
+query with its left join, for first and subsequent pages. The late
+`NOT_RUNNING` rollback, the expiry vote, voter deletion and `listRunning` were
+checked against source only. Recheck the templates and call order when these
+implementations change.
 
 ### Shared envelope for guarded transactions
 
@@ -259,7 +327,7 @@ COMMIT;
 SET autocommit = 1;
 ```
 
-On ordinary body failure, including a claim that updated zero rows, stop the
+On ordinary body failure, including a lost claim, stop the
 body immediately and use this sequence instead.
 
 ```sql
@@ -280,120 +348,37 @@ A lost commit acknowledgement can leave the outcome unknown. A later rollback
 cannot undo an already committed transaction. Store writes also have a nested
 `flower_store_hook` savepoint, shown in place below.
 
-### 1. Create a running Flow · guarded
+### 1. Submit a Flow · standalone
 
-The insert reply supplies `flow_key`, also used as `resource_id`. The initial
-resource has a null lock. The first three reads after its insert load the new
-resource. The remaining reads and update belong to `lockResource`.
-
-```sql
--- Store version 1 and obtain the generated Flow key for the resource.
-INSERT INTO `flower_flow` (flow_id, flow_type_name, `status`, `version`, `at`, execute_at,
-    `checkpoint`, failure, created_at, updated_at)
-VALUES (?, ?, ?, 1, ?, ?, ?, ?, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3));
-
--- Mark the start of the creation hook so a rollback inside it can be detected.
-SAVEPOINT flower_store_hook;
-
--- Create an unowned resource using the new Flow key as its ID.
-INSERT INTO `flocker_resource` (resource_id, lock_id) VALUES (?, ?);
-
--- Read back the initial owner and generation for createResource's result.
-SELECT resource_id, lock_id, ownership_generation
-FROM `flocker_resource`
-WHERE resource_id IN (?)
-ORDER BY resource_id
-LOCK IN SHARE MODE;
-
--- Load the new resource's child edges for the result. A Flow has none.
-SELECT parent_resource_id, child_resource_id
-FROM `flocker_parenthood`
-WHERE parent_resource_id IN (?)
-ORDER BY parent_resource_id, child_resource_id
-LOCK IN SHARE MODE;
-
--- Load its parent edges for the same result. The creator supplied no parents.
-SELECT parent_resource_id, child_resource_id
-FROM `flocker_parenthood`
-WHERE child_resource_id IN (?)
-ORDER BY child_resource_id, parent_resource_id
-LOCK IN SHARE MODE;
-
--- Verify the creator's lock exists and hold a shared lock against deletion.
-SELECT lock_id FROM `flocker_lock` WHERE lock_id = ? LOCK IN SHARE MODE;
-
--- Lock the resource and check that it is available to the creator.
-SELECT resource_id, lock_id, ownership_generation
-FROM `flocker_resource`
-WHERE resource_id IN (?)
-ORDER BY resource_id
-FOR UPDATE;
-
--- Find descendants that lockResource would also have to claim.
-SELECT parent_resource_id, child_resource_id
-FROM `flocker_parenthood`
-WHERE parent_resource_id IN (?)
-ORDER BY parent_resource_id, child_resource_id
-LOCK IN SHARE MODE;
-
--- Assign the creator's lock and advance the ownership generation.
-UPDATE `flocker_resource`
-SET lock_id = ?, ownership_generation = ownership_generation + 1
-WHERE resource_id IN (?);
-
--- Reload the new generation for the creator's ownership token.
-SELECT resource_id, lock_id, ownership_generation
-FROM `flocker_resource`
-WHERE resource_id IN (?)
-ORDER BY resource_id
-LOCK IN SHARE MODE;
-
--- Populate the locked resource's child list for the F-Locker result.
-SELECT parent_resource_id, child_resource_id
-FROM `flocker_parenthood`
-WHERE parent_resource_id IN (?)
-ORDER BY parent_resource_id, child_resource_id
-LOCK IN SHARE MODE;
-
--- Populate its parent list to complete the F-Locker result.
-SELECT parent_resource_id, child_resource_id
-FROM `flocker_parenthood`
-WHERE child_resource_id IN (?)
-ORDER BY child_resource_id, parent_resource_id
-LOCK IN SHARE MODE;
-
--- Verify that the transaction survived the creation hook.
-RELEASE SAVEPOINT flower_store_hook;
-```
-
-If the first write records failure, the store uses the same Flow insert with
-FAILED status, followed only by this hook. It skips all F-Locker SQL.
+Autocommit stays on, so the statement commits by itself. The checkpoint column
+holds the Flow's initial state. `at` keeps its default, NULL: no Event has fired.
+A duplicate FlowId fails with error 1062.
 
 ```sql
--- Mark the start of the hook for a failure before the first save.
-SAVEPOINT flower_store_hook;
-
--- Require the node row to still exist because this failure creates no resource to fence.
-UPDATE `ephemeral_node` SET fence_count = fence_count + 1 WHERE ephemeral_node_id = ?;
-
--- Verify that the transaction survived the node check.
-RELEASE SAVEPOINT flower_store_hook;
+-- Store a Flow that has not started, for any executor to acquire once it is due.
+INSERT INTO `flower_flow` (flow_id, flow_type_name, `status`, `version`, execute_at, `checkpoint`,
+    created_at, updated_at)
+VALUES (?, ?, 'SUBMITTED', 1, ?, ?, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3));
 ```
 
 ### 2. Discover candidates · standalone
+
+A null `resource_id` in the result means that the Flow was never acquired, and
+selects 3a rather than 3b.
 
 First page. The final parameter is the page size.
 
 ```sql
 -- Find the earliest due, supported, unowned Flows without reserving them.
 SELECT f.flow_key, f.flow_id, COALESCE(f.execute_at, CAST('1000-01-01 00:00:00.000' AS DATETIME(3)))
-    AS due
+    AS due, r.resource_id
 FROM `flower_flow` f
-JOIN `flocker_resource` r ON r.resource_id = f.flow_key
-WHERE f.`status` = 'RUNNING'
+LEFT JOIN `flocker_resource` r ON r.resource_id = f.flow_key
+WHERE f.`status` IN ('SUBMITTED', 'RUNNING')
 AND f.flow_type_name IN (?)
 AND (f.execute_at IS NULL OR f.execute_at <= UTC_TIMESTAMP(3))
 AND r.lock_id IS NULL
+AND (r.resource_id IS NOT NULL OR f.`status` = 'SUBMITTED')
 ORDER BY due, f.flow_key
 LIMIT ?;
 ```
@@ -404,13 +389,14 @@ then its last key and the page size. Shuffling happens in memory.
 ```sql
 -- Continue strictly after the last SQL-ordered (due, flow_key) pair.
 SELECT f.flow_key, f.flow_id, COALESCE(f.execute_at, CAST('1000-01-01 00:00:00.000' AS DATETIME(3)))
-    AS due
+    AS due, r.resource_id
 FROM `flower_flow` f
-JOIN `flocker_resource` r ON r.resource_id = f.flow_key
-WHERE f.`status` = 'RUNNING'
+LEFT JOIN `flocker_resource` r ON r.resource_id = f.flow_key
+WHERE f.`status` IN ('SUBMITTED', 'RUNNING')
 AND f.flow_type_name IN (?)
 AND (f.execute_at IS NULL OR f.execute_at <= UTC_TIMESTAMP(3))
 AND r.lock_id IS NULL
+AND (r.resource_id IS NOT NULL OR f.`status` = 'SUBMITTED')
 AND (COALESCE(f.execute_at, CAST('1000-01-01 00:00:00.000' AS DATETIME(3))) > ? OR
     (COALESCE(f.execute_at, CAST('1000-01-01 00:00:00.000' AS DATETIME(3))) = ?
 AND f.flow_key > ?))
@@ -418,7 +404,31 @@ ORDER BY due, f.flow_key
 LIMIT ?;
 ```
 
-### 3. Acquire one candidate · guarded
+### 3a. Acquire a submitted Flow for the first time · guarded
+
+Bind the candidate's Flow key as the resource ID and the executor's lock ID.
+
+```sql
+-- Verify the executor's lock exists and hold a shared lock against deletion.
+SELECT lock_id FROM `flocker_lock` WHERE lock_id = ? LOCK IN SHARE MODE;
+
+-- Create the Flow's resource already owned by this executor, at its first generation.
+INSERT INTO `flocker_resource` (resource_id, lock_id, ownership_generation) VALUES (?, ?, 1);
+
+-- Lock and load the Flow so the executor can verify the FlowId and that it is still SUBMITTED.
+SELECT flow_id, flow_type_name, `status`, `version`, `at`, execute_at, `checkpoint`, failure
+FROM `flower_flow`
+WHERE flow_key = ?
+FOR UPDATE;
+```
+
+A duplicate resource ID (error 1062) means that another executor acquired the
+Flow first: a lost claim, which ends the attempt with rollback after the insert.
+A Flow that is missing or final by now also causes rollback, which removes the
+new resource. So does a RUNNING one, reported as a failure: its resource is
+missing though it has checkpoints.
+
+### 3b. Reacquire a released Flow · guarded
 
 The first parameter is the executor's lock ID. If the read finds no lock,
 stop and roll back. Bind the same lock ID and the candidate's resource ID to the update.
@@ -440,14 +450,15 @@ carries the generation through `LAST_INSERT_ID(expr)`. There is no additional
 generation query. Continue in the same transaction with the Flow key.
 
 ```sql
--- Lock and load the checkpoint so the executor can verify the FlowId and RUNNING status.
+-- Lock and load the Flow so the executor can verify the FlowId and that it is not final.
 SELECT flow_id, flow_type_name, `status`, `version`, `at`, execute_at, `checkpoint`, failure
 FROM `flower_flow`
 WHERE flow_key = ?
 FOR UPDATE;
 ```
 
-A missing row, mismatched FlowId or non-RUNNING status also causes rollback.
+A missing row, mismatched FlowId or final status also causes rollback. The
+status is SUBMITTED if the Flow was released before its first checkpoint.
 Only a successful commit publishes ownership.
 
 ### 4. Save an intermediate checkpoint · guarded
@@ -474,13 +485,13 @@ AND ownership_generation = ?;
 -- Check that the transaction survived fencing before writing the checkpoint.
 RELEASE SAVEPOINT flower_store_hook;
 
--- Save the next checkpoint only if the same running version and type still match.
+-- Save the next checkpoint only if the version and type still match and the Flow is not final.
 UPDATE `flower_flow`
 SET `status` = ?, `version` = `version` + 1, `at` = ?, execute_at = ?, `checkpoint` = ?, failure =
     ?, updated_at = UTC_TIMESTAMP(3)
 WHERE flow_key = ?
 AND `version` = ?
-AND `status` = 'RUNNING'
+AND `status` IN ('SUBMITTED', 'RUNNING')
 AND flow_type_name = ?;
 ```
 
@@ -528,13 +539,13 @@ DELETE FROM `flocker_resource` WHERE resource_id = ?;
 -- Check that the deletion survived before recording the terminal state.
 RELEASE SAVEPOINT flower_store_hook;
 
--- Persist FINISHED or FAILED only if the running version and type still match.
+-- Persist FINISHED or FAILED only if the version and type still match and the Flow is not final.
 UPDATE `flower_flow`
 SET `status` = ?, `version` = `version` + 1, `at` = ?, execute_at = ?, `checkpoint` = ?, failure =
     ?, updated_at = UTC_TIMESTAMP(3)
 WHERE flow_key = ?
 AND `version` = ?
-AND `status` = 'RUNNING'
+AND `status` IN ('SUBMITTED', 'RUNNING')
 AND flow_type_name = ?;
 ```
 
@@ -762,11 +773,11 @@ FROM `flower_flow`
 WHERE flow_id = ?;
 ```
 
-### 16. List running Flows · standalone
+### 16. List unfinished Flows · standalone
 
 ```sql
--- Return all RUNNING records, including owned Flows and those not yet due.
+-- Return all SUBMITTED and RUNNING records, including owned Flows and those not yet due.
 SELECT flow_id, flow_type_name, `status`, `version`, `at`, execute_at, `checkpoint`, failure
 FROM `flower_flow`
-WHERE `status` = 'RUNNING';
+WHERE `status` IN ('SUBMITTED', 'RUNNING');
 ```
