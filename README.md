@@ -75,8 +75,8 @@ creator.create(new OrderFlow(...), Instant.now().plus(Duration.ofHours(1)));  //
   Flow is finished, also if the Flow is released before it ran. A Flow that has a checkpoint but no resource is never
   acquired: a new resource would start its ownership generations over. See
   [First acquisition](../flower-persistence-mysql/docs/design.md#first-acquisition). This depends on:
-  - the foreign key from `flocker_resource.lock_id` to `flocker_lock`, and F-Locker's check of the lock, a
-    locking read, before it locks;
+  - the foreign key from `flocker_resource.lock_id` to `flocker_lock`, with foreign key checks on: it refuses a
+    claim whose lock is gone, and keeps the lock from being deleted under one that isn't committed yet;
   - every cleanup releasing and deleting in one transaction, a failed one rolling back whole, including the voters'
     deletion of the node;
   - a Flow's resource having no parents and no children: pick-up locks it alone (`tryLockLeaf`), and the final write

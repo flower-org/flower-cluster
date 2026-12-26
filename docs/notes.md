@@ -10,8 +10,8 @@ describes what runs today. Operation numbers below refer to that inventory.
 2. Add a prepared statement cache switch to `ClusterBenchmarkIT` first.
    Only the raw benchmark currently probes caching. Compare cache settings
    on unchanged SQL, then keep caching off while measuring each SQL change.
-3. The initial Flow read (FIX-04), the hook savepoint (FIX-05) and the generic
-   resource delete (FIX-03) are gone. Next is the acquisition lock read.
+3. The initial Flow read (FIX-04), the hook savepoint (FIX-05), the generic
+   resource delete (FIX-03) and the acquisition lock read (FIX-06) are gone.
 4. Optimize individual release and node cleanup. Change discovery only if
    measurements support it. Review the outer transaction guard separately.
 
@@ -31,87 +31,24 @@ Each row incorporates the preceding changes. Backlog excludes submission.
 | Before FIX-04, uncached | 23 | 92 | 90 |
 | FIX-04: skip five initial Flow reads (4–5) | 18 | 82 | 80 |
 | FIX-05: skip five hook savepoint pairs (4–5) | 18 | 72 | 70 |
-| Current, FIX-03: conditional resource delete (5) | 14 | 64 | 62 |
-| Skip the acquisition lock read (3a) | 13 | 62 | 60 |
+| FIX-03: conditional resource delete (5) | 14 | 64 | 62 |
+| Current, FIX-06: skip the acquisition lock read (3a) | 13 | 62 | 60 |
 | Ideal warm statement cache on the remaining SQL | 13 | 49 | 48 |
 
-Caching alone could save at most 14 exchanges today. After the SQL changes
-only 13 prepares remain to avoid. In that ideal case, six outer guards still
+Caching alone could save at most 13 exchanges today. In that ideal case, six outer guards still
 account for 36 of 49 exchanges. These are protocol counts, not measured speedups.
 The [raw benchmark](benchmark-raw.md) uses a different checkpoint mix.
 
-## Can acquisition skip the executor lock read?
+## Acquisition without the executor lock read
 
-**Proposed experiment.** Both acquisition paths in the
-[transaction inventory](transactions.md) call F-Locker's `requireLock` before
-trying to claim a Flow.
+Done with FIX-06: see [operations 3a and 3b](transactions.md). The foreign key from
+`flocker_resource.lock_id` protects a successful claim against the lock's deletion,
+so F-Locker no longer reads the lock first.
 
-```sql
--- Check that the executor's lock exists and hold it against local deletion.
-SELECT lock_id FROM `flocker_lock` WHERE lock_id = ? LOCK IN SHARE MODE;
-```
-
-First acquisition (3a, `createLockedLeaf`) inserts a resource with the
-executor's lock ID. Reacquisition (3b, `tryLockLeaf`) sets that ID with a
-conditional update. Both writes are subject to the foreign key from
-`flocker_resource.lock_id` to `flocker_lock.lock_id`.
-
-Try omitting the read on both paths. The hypothesis is that foreign key
-enforcement already provides the protection a successful claim needs against
-concurrent lock deletion. Keep the conditional update, generation fencing,
-locking Flow read and transaction guard unchanged.
-
-### Expected savings
-
-With uncached prepared statements, skipping one prepare and execute saves two
-estimated round trips per attempt that currently reaches the resource write.
-
-| Acquisition outcome | Prepared statements today → proposed | Round trips today → proposed |
-|---|---:|---:|
-| Win (3a or 3b) | 3 → 2 | 12 → 10 |
-| Duplicate insert (3a) or zero-row update (3b) | 2 → 1 | 10 → 8 |
-| Late `NOT_RUNNING` after a successful resource write | 3 → 2 | 12 → 10 |
-
-For the three-Transition benchmark with one win and no losses, this would
-reduce the full lifecycle from 64 to 62 round trips. Each lost claim saves
-another two relative to today's cost. Throughput impact is unmeasured.
-
-### What the explicit read buys us today
-
-Both F-Locker methods promise `LockNotFoundException` for a missing executor
-lock, even when the resource is unavailable. Flower maps that exception to
-`LOCK_GONE`, which stops the bounded acquisition window from starting more
-claims. An update that matches no row never assigns a lock ID, so it can
-hide a missing lock. A duplicate insert may also mask the missing lock.
-This could make a stale executor keep trying candidates.
-
-**Proposed contract.** An empty result would mean the attempt lost, with no
-guarantee that the executor lock still exists. Require foreign key enforcement
-on every connection. Translate error 1452 for the lock foreign key into
-`LockNotFoundException` and propagate unrelated errors. Document the change
-for F-Locker callers. If callers require the existing guarantee, check the
-lock after a loss. That alternative saves two exchanges only on wins.
-
-If the explicit read is removed, update the lock order in
-`flower-persistence-mysql/docs/design.md` and the acquisition dependencies
-in the [Flower Cluster README](../README.md).
-
-### Checks before adoption
-
-1. Test a missing lock against both available and unavailable resources.
-   Check which error wins when a duplicate and a missing parent coincide.
-   Map a missing lock to `LOCK_GONE` without hiding unrelated SQL errors.
-   Verify that a lost node cannot acquire a resource and that the bounded
-   window stops starting attempts on `LOCK_GONE`.
-2. Race both claim paths against local cleanup (12) and voter deletion (11)
-   on MariaDB, MySQL, Percona and across Galera members. Exercise both commit
-   orders. Verify that cleanup leaves no dead owner, stale saves fail and a
-   live executor can acquire the unfinished Flow. Check for changes in
-   deadlocks and retries when the resource write comes first.
-3. Compare identical benchmark configurations with and without the read.
-   Verify the SQL counts in a query log. Measure committed Transitions/s,
-   claim latency, losses per win and lock waits. Exercise 3a with submitted
-   Flows and 3b with released Flows.
+**What changed for the executor.** `LOCK_GONE` is found only by claiming a free
+Flow. A lost claim (`TAKEN_BY_ANOTHER`) gives no guarantee that the lock exists.
+An executor whose lock is gone may therefore try more candidates before its round
+stops. It can't acquire any. Foreign key checks must be on for every connection.
 
 ## Refresh candidates while retaining a cursor for progress (2)
 

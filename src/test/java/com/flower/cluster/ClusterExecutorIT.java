@@ -2631,9 +2631,6 @@ public class ClusterExecutorIT {
     assertEquals(orphans, orphans(pool), "no new resource without its Flow");
   }
 
-  /** F-Locker's check of the lock, the first statement of an acquisition. */
-  private static final String LOCK_CHECK = TABLES.render("SELECT lock_id FROM {flocker_lock} WHERE lock_id = ?");
-
   /**
    * A pick-up by the old node, held before its first statement, while the executor is partitioned away, voted out,
    * and rejoins as a new node, with a new lock. Released, the old acquisition finds its lock gone, and starts no
@@ -2647,7 +2644,7 @@ public class ClusterExecutorIT {
     AtomicReference<FaultProxy.Hold> queued = new AtomicReference<>();
     String flowId = releasedFlow();
     withProxiedExecutor(
-        proxy -> queued.set(proxy.hold(LOCK_CHECK)),
+        proxy -> queued.set(proxy.hold(LOCK)),
         builder -> builder.ephemraConfig(quorumOfTwo),
         (executor, proxy) -> {
           ClusterExecutor.Node old = Objects.requireNonNull(executor.currentNode());

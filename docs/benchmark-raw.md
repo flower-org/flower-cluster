@@ -15,10 +15,11 @@ For each completed Flow, in the guarded transactions Flower uses:
 | Final save, deleting the Flow's resource | 7 | 20 |
 | Each acquisition that loses, rolled back | 2 | 10 |
 
-`MySqlFlowStore` and `MySqlFLockerEngine` build the statements. Two differences are kept, for comparison with earlier
+`MySqlFlowStore` and `MySqlFLockerEngine` build the statements. Three differences are kept, for comparison with earlier
 results. These saves read the Flow's row first, as Flower's did until FIX-04: its saves now send one prepared statement
 less, two round trips. And the final save deletes the resource with F-Locker's generic `deleteResource`, as Flower's did
-until FIX-03: it now takes one statement instead of five, eight round trips less. Tables, indexes and
+until FIX-03: it now takes one statement instead of five, eight round trips less. And an acquisition reads the lock's row
+first, as F-Locker did until FIX-06: two round trips. Tables, indexes and
 foreign keys come from the modules' own schemas, connection settings from `TestDatabases`, and checkpoints from one
 `BenchFlow` run in memory before anything is measured. Left out: the executor, polling, scheduling, serialization,
 heartbeats, and Flower's observers. A small observer of its own times each transaction.

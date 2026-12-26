@@ -50,8 +50,8 @@ savepoints, connection setup and transaction control are excluded from these cla
 |---|---|---|---|---|
 | 1 | Submit a Flow | W | Statement per submission | `ClusterFlowCreator` inserts the Flow as SUBMITTED with its initial state. No resource, lock or cluster membership is involved. |
 | 2 | Discover Flows eligible for acquisition | R | Statement per page | Read due, SUBMITTED or RUNNING Flows of supported types that nobody owns. A poll or pickup request can start a round if the executor has a node and spare capacity. The read reserves nothing in SQL. |
-| 3a | Acquire a submitted Flow for the first time | RW | Guarded per attempt | Check the executor lock, insert the resource already owned with `createLockedLeaf`, then read the Flow `FOR UPDATE` and verify identity and that it is still SUBMITTED. |
-| 3b | Reacquire a released Flow | RW | Guarded per attempt | Check the executor lock, conditionally claim the existing resource with `tryLockLeaf`, then read the Flow `FOR UPDATE` and verify identity and status. |
+| 3a | Acquire a submitted Flow for the first time | RW | Guarded per attempt | Insert the resource already owned with `createLockedLeaf`, then read the Flow `FOR UPDATE` and verify identity and that it is still SUBMITTED. |
+| 3b | Reacquire a released Flow | RW | Guarded per attempt | Conditionally claim the existing resource with `tryLockLeaf`, then read the Flow `FOR UPDATE` and verify identity and status. |
 | 4 | Save an intermediate checkpoint | RW | Guarded per save | The first is `BEFORE_FLOW`, which turns a SUBMITTED Flow RUNNING. Fence ownership with the token's Flow key, then conditionally update the Flow state and version. The Flow isn't read first. |
 | 5 | Finalize an existing Flow | RW | Guarded per final save | Delete the Flow's resource under the ownership token and persist FINISHED or FAILED. The final Flow row remains available. |
 | 6 | Release an unfinished Flow | RW | Guarded per release attempt | Fence the exact token and unlock the resource. Triggered by a failed resume, interruption, shutdown, an uncertain commit or a missing local reservation detected by operation 13. |
@@ -182,11 +182,11 @@ attempt count to get the total.
 | Operation | Attempts per Flow | Prepared statements | Guard commands | Estimated round trips | Outcome |
 |---|---:|---:|---:|---:|---|
 | Submission (1) | 1 | 1 | 0 | 2 | Commit |
-| First acquisition won (3a) | 1 | 3 | 6 | 12 | Commit |
+| First acquisition won (3a) | 1 | 2 | 6 | 10 | Commit |
 | Intermediate save (4) | 4 | 2 | 6 | 10 | Commit |
 | Final save (5) | 1 | 2 | 6 | 10 | Commit |
-| First acquisition lost to a duplicate insert (3a) | L | 2 | 6 | 10 | Rollback |
-| First acquisition of a Flow already finished (3a) | N | 3 | 6 | 12 | Rollback |
+| First acquisition lost to a duplicate insert (3a) | L | 1 | 6 | 8 | Rollback |
+| First acquisition of a Flow already finished (3a) | N | 2 | 6 | 10 | Rollback |
 
 Let **L** count duplicate resource inserts per win and **N** count late
 `NOT_RUNNING` losses per win. A late loser saw a submitted Flow, but another
@@ -215,21 +215,22 @@ autocommit transaction.
 | Per completed Flow | Committed DB transactions | Prepared executions | Estimated round trips |
 |---|---:|---:|---:|
 | Backlog submission, measured separately | 1 | 1 | 2 |
-| Backlog, from due time to completion | 6 | 13 + 2L + 3N | 62 + 10L + 12N |
-| Immediate, including submission | 7 | 14 + 2L + 3N | 64 + 10L + 12N |
+| Backlog, from due time to completion | 6 | 12 + L + 2N | 60 + 8L + 10N |
+| Immediate, including submission | 7 | 13 + L + 2N | 62 + 8L + 10N |
 
-With no losses, **28 of 64** exchanges prepare and execute SQL and **36** run
+With no losses, **26 of 62** exchanges prepare and execute SQL and **36** run
 six guards. Reusing every prepared
-statement on a warm connection could save at most 14 exchanges. For a Flow
+statement on a warm connection could save at most 13 exchanges. For a Flow
 with the same checkpoint pattern and *n* Transitions, the whole lifecycle
-costs *n* + 4 commits and 34 + 10*n* + 10L + 12N round trips.
+costs *n* + 4 commits and 32 + 10*n* + 8L + 10N round trips.
 
 **Until FIX-04, each save read the Flow first.** That was one prepared statement
 and two round trips more per save: 22 and 90 for a backlog Flow, 23 and 92
 including submission. **Until FIX-05, each save also had the hook savepoint**, two
 round trips more: 80 and 82 with FIX-04 alone. **Until FIX-03, the final save deleted
-the resource in five statements**, eight round trips more: 70 and 72. The runs below
-are from before all three.
+the resource in five statements**, eight round trips more: 70 and 72. **Until FIX-06, each
+claim read the executor's lock first**, two round trips more per attempt, won or
+lost: 62 and 64. The runs below are from before all four.
 
 **Worked example from MariaDB.** In one shuffled backlog run, four executors
 read pages of 20 with unrestricted claims and no refresh. The submission
@@ -512,9 +513,6 @@ statement out by default. See "Connections" in the README.
 Bind the candidate's Flow key as the resource ID and the executor's lock ID.
 
 ```sql
--- Verify the executor's lock exists and hold a shared lock against deletion.
-SELECT lock_id FROM `flocker_lock` WHERE lock_id = ? LOCK IN SHARE MODE;
-
 -- Create the Flow's resource already owned by this executor, at its first generation.
 INSERT INTO `flocker_resource` (resource_id, lock_id, ownership_generation) VALUES (?, ?, 1);
 
@@ -525,6 +523,10 @@ WHERE flow_key = ?
 FOR UPDATE;
 ```
 
+The foreign key from `flocker_resource.lock_id` checks that the executor's lock
+exists, and holds a shared lock on its row against deletion. A missing lock fails
+the insert with error 1452, reported as `LOCK_GONE`.
+
 A duplicate resource ID (error 1062) means that another executor acquired the
 Flow first: a lost claim, which ends the attempt with rollback after the insert.
 A Flow that is missing or final by now also causes rollback, which removes the
@@ -533,13 +535,9 @@ missing though it has checkpoints.
 
 ### 3b. Reacquire a released Flow · guarded
 
-The first parameter is the executor's lock ID. If the read finds no lock,
-stop and roll back. Bind the same lock ID and the candidate's resource ID to the update.
+Bind the executor's lock ID and the candidate's resource ID to the update.
 
 ```sql
--- Verify the executor's lock exists and hold a shared lock against deletion.
-SELECT lock_id FROM `flocker_lock` WHERE lock_id = ? LOCK IN SHARE MODE;
-
 -- Claim only an unowned resource and return its new generation in the update reply.
 UPDATE `flocker_resource`
 SET lock_id = ?, ownership_generation = LAST_INSERT_ID(ownership_generation + 1)
@@ -548,7 +546,9 @@ AND lock_id IS NULL;
 ```
 
 Zero affected rows means the resource was already owned or no longer exists.
-Either case ends the attempt with rollback. Otherwise the update reply
+Either case ends the attempt with rollback. The foreign key is then not checked,
+so a claim lost by an executor whose lock is gone says only that it lost. On a free
+resource, a missing lock fails the update with error 1452, as in 3a. Otherwise the update reply
 carries the generation through `LAST_INSERT_ID(expr)`. There is no additional
 generation query. Continue in the same transaction with the Flow key.
 

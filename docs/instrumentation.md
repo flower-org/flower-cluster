@@ -430,8 +430,8 @@ As implemented, differing from the first sketch:
   gone, as another executor finished the Flow already. Which of the two isn't read. For a submitted Flow's first
   acquisition it's an empty `createLockedLeaf`: another executor created the resource. `LOCK_GONE` is its
   `LockNotFoundException`, and `NOT_RUNNING` a free Flow whose row is final, or gone. F-Locker's
-  two "not found" exceptions are new in F-Locker, subclasses of the `NoSuchElementException` it threw before: the
-  lock is checked first, so a gone lock is never mistaken for a finished Flow.
+  two "not found" exceptions are new in F-Locker, subclasses of the `NoSuchElementException` it threw before. Since
+  FIX-06 the lock isn't read first, so a claim both lost and without its lock is `TAKEN_BY_ANOTHER`.
 - **Releases never fail.** They're retried on any failure, so their retries count a fifth reason, `FAILED` (e.g. no
   connection), and `OUTCOME_UNKNOWN`; one whose attempts run out, or that can't be retried once the executor's timer
   stops, is `GAVE_UP`, left to the sweep. A release of an uncertain token, of an acquisition whose commit

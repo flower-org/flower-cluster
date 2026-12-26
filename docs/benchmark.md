@@ -114,6 +114,25 @@ JVM per run. MariaDB 11.4.5 ran in memory (tmpfs) with a 128 MiB buffer pool, so
 figures leave out the cost of a disk. A run lasts about a minute. Don't compare them
 with those of 2,000 Flows, where the JVM's warm-up takes much of the time.
 
+## Fewer statements per Flow
+
+FIX-03 finishes a Flow with two prepared statements instead of six, and FIX-06 claims
+one with two instead of three, or loses it with one instead of two. Medians of three
+alternating pairs, with the workload and settings of the previous section:
+
+| Measure | Before | FIX-03 and FIX-06 | Change |
+|---|---:|---:|---:|
+| Finished Flows/s | 414.9 | 461.0 | +11.1% |
+| Committed Transitions/s | 1,245 | 1,383 | +11.1% |
+| MariaDB CPU per Flow, ms | 8.921 | 8.039 | −9.9% |
+| Executor CPU per Flow, ms | 6.990 | 6.294 | −10.0% |
+| Acquisitions lost to another executor | 22,986 | 21,375 | −7.0% |
+
+The pairs gained 11.1%, 0.7% and 10.9%. Other programs used more CPU during the second
+pair's FIX-06 run than during the other five, and no run was left out. Three pairs give
+limited precision, but CPU per Flow fell as well. Every Flow finished, and no step ran
+twice.
+
 ## Observer trials on the SSD, December 2026
 
 These are preliminary results. The full observer comparison was paused after the Galera cluster

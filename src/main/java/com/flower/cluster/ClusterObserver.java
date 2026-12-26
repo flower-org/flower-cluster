@@ -103,7 +103,10 @@ public interface ClusterObserver {
        * its resource, so its key was free again.
        */
       NOT_RUNNING,
-      /** This executor's lock is gone: its node was lost, and cleaned up. */
+      /**
+       * This executor's lock is gone: its node was lost, and cleaned up. Found by claiming a Flow that's free; a claim
+       * lost as well is {@link #TAKEN_BY_ANOTHER}.
+       */
       LOCK_GONE,
       /** Rolled back by a conflict: a deadlock or Galera certification conflict, or a rollback unreported. */
       CONFLICT,

@@ -166,6 +166,9 @@ final class RawWorkload {
     finals = new MySqlFlowStore(pool, TABLES.flows(), hook, RetryPolicy.DEFAULT, observer(Op.FINAL));
   }
 
+  private static final String LOCK_CHECK =
+      TABLES.render("SELECT lock_id FROM {flocker_lock} WHERE lock_id = ? LOCK IN SHARE MODE");
+
   /** The ownership a Flow's saves check, in place of the executor's reservation. */
   private static final class Owner extends ExecutionContext {
     final long lockId;
@@ -499,15 +502,17 @@ final class RawWorkload {
                       : lose(times - 1));
     }
 
-    /** {@code ClusterExecutor.acquire}'s transaction: whether this got the Flow. */
+    /** {@code ClusterExecutor.acquire}'s transaction, and a read of the lock before it: whether this got the Flow. */
     private Future<Boolean> acquire(long flowKey, int attempt) {
       return GuardedTransactions.run(
               pool,
               ClusterExecutor.OP_ACQUIRE,
               acquisitions,
               tx ->
-                  flocker
-                      .tryLockLeaf(tx, flowKey, lockId)
+                  // Read first, as F-Locker did until FIX-06: kept, so that results compare with earlier ones
+                  tx.preparedQuery(LOCK_CHECK)
+                      .execute(Tuple.of(lockId))
+                      .compose(ignored -> flocker.tryLockLeaf(tx, flowKey, lockId))
                       .compose(
                           generation -> {
                             if (generation.isEmpty()) {
