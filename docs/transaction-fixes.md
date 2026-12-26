@@ -1,6 +1,6 @@
 # Transaction overhead reduction — proposed fix backlog
 
-**Status — backlog approved in review. FIX-01, FIX-02, FIX-13 and FIX-04 are done.**
+**Status — backlog approved in review. FIX-01, FIX-02, FIX-13, FIX-04 and FIX-05 are done.**
 See the [engineering notes](notes.md) for trade-offs and the
 [transaction inventory](transactions.md) for current SQL and operation numbers.
 
@@ -16,7 +16,7 @@ Savings are estimated uncached round trips unless stated otherwise.
 | FIX-10a | P0 | Measure candidate refresh against a matched control and inspect discovery query plans (2). No code changes. | To measure |
 | FIX-03 | P1 | Replace generic resource deletion with a conditional DELETE during finalization (5). | 8 per completed Flow |
 | FIX-04 | P1 | **Done.** Eliminate the initial Flow SELECT before intermediate and final saves (4–5). | 10 per Flow |
-| FIX-05 | P1 | Remove the hook savepoint pair only if rollback detection and retry behavior are preserved (4–5). | 10 per Flow |
+| FIX-05 | P1 | **Done.** Remove the hook savepoint pair only if rollback detection and retry behavior are preserved (4–5). | 10 per Flow |
 | FIX-06 | P1 | Eliminate the executor lock SELECT during acquisition (3a–3b). | 2 per attempt reaching the resource write |
 | FIX-12 | P1 | Review whether a checkpoint commit can be removed safely. Design only. | 1 commit per omitted save |
 | FIX-07 | P2 | Replace generic release with a conditional UPDATE, guarded or autocommit (6). | 14 or 20 per successful release |
@@ -75,13 +75,19 @@ statement can run on a guarded connection or through an autocommit pool.
   the hook triggers `notCommitted` on the final failed attempt. A final save
   whose resource is gone fails with `OwnershipLostException`, caused by F-Locker's
   `ResourceNotFoundException`. On MariaDB 11.4.5, saves sent no version reads:
-  five prepared executions fewer per Flow, as predicted. FIX-04 was faster in
-  eight of ten benchmark pairs, but other workloads shared the machine, so the
-  size of the gain is still to be measured on a quiet one.
-- **FIX-05.** Depends on FIX-04's tested rollback check. Remove only the hook
-  savepoint pair. Exercise hidden rollbacks before, during and after the hook,
-  including a subsequent zero-row update. Preserve retries, observer outcomes
-  and safe connection reuse. Keep the inner check if these guarantees fail.
+  five prepared executions fewer per Flow, as predicted. Five benchmark pairs per
+  cache setting raised median throughput from 231.4 to 250.8 Flows/s (+8.4%) with
+  the cache on and from 189.5 to 208.9 (+10.2%) with it off. MariaDB and the
+  executors together used 7.4% and 9.0% less CPU per Flow.
+- **FIX-05. Done.** The store no longer sets a savepoint around its hook. The
+  guard's own finds the same rollbacks: at commit if the Flow update matched its
+  row, or through `failAfterCheck` if it didn't. Tests roll the transaction back
+  unseen before the hook, after its statement and after the update, each with a
+  current and a stale version. Throughput has not been measured yet.
+  **One accepted difference:** if the Flow update after a hidden rollback waits
+  for a lock until it times out, the save fails with error 1205 and isn't
+  retried, as for any lock timeout. The inner savepoint found the rollback before
+  the update and retried. Nothing is committed either way.
 - **FIX-06.** Adopt the [proposed F-Locker contract](notes.md#what-the-explicit-read-buys-us-today).
   Empty means the claim lost and gives no guarantee that the lock exists.
   Require foreign key checks. Map error 1452 from the executor lock foreign
@@ -93,10 +99,9 @@ statement can run on a guarded connection or through an autocommit pool.
 
 **Design FIX-04 and FIX-05 together, then implement in separate commits.**
 The failure-only check is `GuardedTransactions.failAfterCheck`, done with
-**FIX-04**. It runs before any diagnostic read after a zero-row Flow update. Even
-with the inner savepoint in place, a hidden rollback can occur between its
-release and the Flow update. A diagnostic read could then run in a new
-transaction. Test that exact sequence before starting FIX-05.
+**FIX-04**. It runs before any diagnostic read after a zero-row Flow update. A
+hidden rollback can occur before the Flow update, and a diagnostic read would
+then run in a new transaction.
 
 Rolling back to the outer savepoint undoes the hook's writes, so use this
 check only when the attempt must already fail.
@@ -129,7 +134,7 @@ Evaluate these options independently.
    `AFTER_FLOW` functions and their failures, which can extend the replay window.
 
 Each omitted intermediate save would remove one of seven lifecycle commits
-and 12 uncached round trips today, or 10 after FIX-05. Measure
+and 10 uncached round trips today. Measure
 durable storage and Galera separately if the user approves an implementation.
 The cost model below retains all five saves.
 
@@ -158,8 +163,9 @@ These estimates include submission and assume no losses, retries or releases.
 | Stage | Round trips per Flow |
 |---|---:|
 | Before FIX-04 | 92 |
-| Current | 82 |
-| After FIX-03, FIX-05 and FIX-06 as well | 62 |
+| After FIX-04 | 82 |
+| Current, after FIX-05 | 72 |
+| After FIX-03 and FIX-06 as well | 62 |
 | With ideal warm caching on the remaining statements | 49 |
 
 Caching overlaps with SQL removal. Only 13 prepares remain after all four

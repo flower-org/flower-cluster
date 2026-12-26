@@ -37,9 +37,9 @@ final class RawMix {
       return 3 * won + 2 * lost + 3 * updates + 7 * finals;
     }
 
-    /** {@code SAVEPOINT}s: the guard's in each transaction, and the store hook's in each save. */
+    /** {@code SAVEPOINT}s: the guard's, in each transaction. */
     long savepoints() {
-      return attempted() + updates + finals;
+      return attempted();
     }
 
     /** {@code ROLLBACK}s: the guard sends a second, confirming the first. */
@@ -50,10 +50,10 @@ final class RawMix {
     /**
      * Replies waited for one after the other. Without a statement cache a prepared statement takes two, its prepare's
      * and its execution's; its close has no reply. Each transaction also sets autocommit twice, begins, and sets the
-     * guard's savepoint, then releases it and commits, or rolls back twice; a save has the hook's savepoint too.
+     * guard's savepoint, then releases it and commits, or rolls back twice.
      */
     long roundTrips() {
-      return 2 * prepared() + 6 * attempted() + 2 * (updates + finals);
+      return 2 * prepared() + 6 * attempted();
     }
   }
 

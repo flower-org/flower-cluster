@@ -55,19 +55,16 @@ final class BenchmarkDatabaseActivity {
   BenchmarkDatabaseActivity(ClusterTables tables, String tablePrefix) {
     this.tablePrefix = tablePrefix;
     List<Kind> all = new ArrayList<>();
-    // Plain queries: the transactions' own, and the savepoints of the guard and of the store's hook
+    // Plain queries: the transactions' own, and the guard's savepoint
     all.add(plain("guard: SET autocommit", "SET autocommit"));
     all.add(plain("transactions: BEGIN", "BEGIN"));
     all.add(plain("transactions: BEGIN", "START TRANSACTION"));
     all.add(plain("transactions: COMMIT", "COMMIT"));
-    all.add(plain("store hook: ROLLBACK TO SAVEPOINT", "ROLLBACK TO SAVEPOINT flower_store_hook"));
     all.add(plain("guard: ROLLBACK TO SAVEPOINT", "ROLLBACK TO SAVEPOINT flower_tx_guard"));
     all.add(plain("transactions: ROLLBACK TO SAVEPOINT, other", "ROLLBACK TO"));
     all.add(plain("transactions: ROLLBACK", "ROLLBACK"));
     all.add(plain("guard: SAVEPOINT", "SAVEPOINT flower_tx_guard"));
     all.add(plain("guard: RELEASE SAVEPOINT", "RELEASE SAVEPOINT flower_tx_guard"));
-    all.add(plain("store hook: SAVEPOINT", "SAVEPOINT flower_store_hook"));
-    all.add(plain("store hook: RELEASE SAVEPOINT", "RELEASE SAVEPOINT flower_store_hook"));
     all.add(plain("transactions: SAVEPOINT, other", "SAVEPOINT"));
     all.add(plain("transactions: RELEASE SAVEPOINT, other", "RELEASE SAVEPOINT"));
     // Ephemra

@@ -155,13 +155,14 @@ They exclude pool checkout, connection setup and network retransmissions.
 | Every guarded attempt that reaches its body | Disable autocommit, begin through Vert.x and set `flower_tx_guard`. | A Galera rollback can surface on a statement close that has no reply. Autocommit off keeps subsequent writes from committing independently. The savepoint lets the caller detect the rollback. |
 | Guarded success | Release the guard, commit immediately and restore autocommit. | A missing savepoint aborts the attempt. Sending nothing between release and commit lets the commit report a conflict in that gap. |
 | Ordinary body failure, including a lost claim | Ask Vert.x to roll back, send a direct rollback and restore autocommit only after cleanup succeeds. | The driver rollback can fail. The direct command confirms the session is clean before restoring autocommit, which could otherwise commit outstanding work. |
-| Store writes reaching the hook (4, 5) | Set `flower_store_hook` before the hook and release it if the hook succeeds. | Detect a rollback hidden inside the hook before the store continues. This check precedes the Flow update. The outer guard also covers work after the hook. |
 
-The two savepoints check transaction continuity at different points. Neither
-is a target for a partial rollback. Claims, releases and membership transactions
-do not set the store savepoint. A stale save is found by the Flow
-update, after the hook. One zero-row update costs three more round trips: the guard's
-check, which also undoes the hook's writes, and a read of the reason. A failing hook skips its release and fails the transaction.
+The guard's savepoint covers a save's ownership check and Flow update together.
+If the transaction is rolled back unseen during either, autocommit off keeps
+later statements from committing, and the guard finds its savepoint gone. Until
+FIX-05 the store set a second savepoint, `flower_store_hook`, around the ownership
+check. A stale save is found by the Flow update. One zero-row update costs three
+more round trips: the guard's check, which also undoes the ownership check's
+writes, and a read of the reason.
 
 The guard currently runs on standalone MySQL and MariaDB servers as well as
 Galera. There is no server-specific shortcut. The table describes what runs
@@ -178,14 +179,14 @@ three steps and the final one. That gives three committed Flower
 Transitions. The table shows costs **per attempt**. Multiply each row by its
 attempt count to get the total.
 
-| Operation | Attempts per Flow | Prepared statements | Guard commands | Hook commands | Estimated round trips | Outcome |
-|---|---:|---:|---:|---:|---:|---|
-| Submission (1) | 1 | 1 | 0 | 0 | 2 | Commit |
-| First acquisition won (3a) | 1 | 3 | 6 | 0 | 12 | Commit |
-| Intermediate save (4) | 4 | 2 | 6 | 2 | 12 | Commit |
-| Final save (5) | 1 | 6 | 6 | 2 | 20 | Commit |
-| First acquisition lost to a duplicate insert (3a) | L | 2 | 6 | 0 | 10 | Rollback |
-| First acquisition of a Flow already finished (3a) | N | 3 | 6 | 0 | 12 | Rollback |
+| Operation | Attempts per Flow | Prepared statements | Guard commands | Estimated round trips | Outcome |
+|---|---:|---:|---:|---:|---|
+| Submission (1) | 1 | 1 | 0 | 2 | Commit |
+| First acquisition won (3a) | 1 | 3 | 6 | 12 | Commit |
+| Intermediate save (4) | 4 | 2 | 6 | 10 | Commit |
+| Final save (5) | 1 | 6 | 6 | 18 | Commit |
+| First acquisition lost to a duplicate insert (3a) | L | 2 | 6 | 10 | Rollback |
+| First acquisition of a Flow already finished (3a) | N | 3 | 6 | 12 | Rollback |
 
 Let **L** count duplicate resource inserts per win and **N** count late
 `NOT_RUNNING` losses per win. A late loser saw a submitted Flow, but another
@@ -201,8 +202,8 @@ reacquisition adds a release (8 prepared statements, 22 round trips) and a win.
 **Against creation by an executor.** Until December 2026 the first save created
 the Flow, created its resource and acquired it in one guarded transaction: 12
 prepared statements and 32 round trips. Submission, first acquisition and the
-`BEFORE_FLOW` save now take their place, with 6 prepared statements and 26 round
-trips, but 3 commits instead of 1. The submitter waits for 2 of the 26 round
+`BEFORE_FLOW` save now take their place, with 6 prepared statements and 24 round
+trips, but 3 commits instead of 1. The submitter waits for 2 of the 24 round
 trips.
 
 ### Which transactions the benchmark measures
@@ -214,19 +215,19 @@ autocommit transaction.
 | Per completed Flow | Committed DB transactions | Prepared executions | Estimated round trips |
 |---|---:|---:|---:|
 | Backlog submission, measured separately | 1 | 1 | 2 |
-| Backlog, from due time to completion | 6 | 17 + 2L + 3N | 80 + 10L + 12N |
-| Immediate, including submission | 7 | 18 + 2L + 3N | 82 + 10L + 12N |
+| Backlog, from due time to completion | 6 | 17 + 2L + 3N | 70 + 10L + 12N |
+| Immediate, including submission | 7 | 18 + 2L + 3N | 72 + 10L + 12N |
 
-With no losses, **36 of 82** exchanges prepare and execute SQL, **36** run
-six outer guards and **10** check five store hooks. Reusing every prepared
+With no losses, **36 of 72** exchanges prepare and execute SQL and **36** run
+six guards. Reusing every prepared
 statement on a warm connection could save at most 18 exchanges. For a Flow
 with the same checkpoint pattern and *n* Transitions, the whole lifecycle
-costs *n* + 4 commits and 46 + 12*n* + 10L + 12N round trips.
+costs *n* + 4 commits and 42 + 10*n* + 10L + 12N round trips.
 
 **Until FIX-04, each save read the Flow first.** That was one prepared statement
 and two round trips more per save: 22 and 90 for a backlog Flow, 23 and 92
-including submission. The runs below, and every benchmark result before FIX-04,
-are from then.
+including submission. **Until FIX-05, each save also had the hook savepoint**, two
+round trips more: 80 and 82 with FIX-04 alone. The runs below are from before both.
 
 **Worked example from MariaDB.** In one shuffled backlog run, four executors
 read pages of 20 with unrestricted claims and no refresh. The submission
@@ -256,8 +257,9 @@ from a changed ownership token.
 For the [raw benchmark workload](benchmark-raw.md), creation and initial release
 happen before measurement. Each Flow is acquired once, saves two intermediate
 checkpoints, then finishes. Each row counts one attempt. The counts
-are for saves that read the Flow first: Flower's until FIX-04, and still the raw
-benchmark's. The estimated round
+are for saves as they were until FIX-04, which read the Flow first, with the hook
+savepoint. The raw benchmark still reads the Flow first, but since FIX-05 has no
+hook commands: 56 round trips instead of 62. The estimated round
 trips equal twice the prepared statement count plus the guard and hook commands.
 The hook column counts only savepoint commands. SQL executed inside the
 hook is already included in the prepared statement count.
@@ -410,8 +412,7 @@ The first rollback asks the driver to end the transaction. The second confirms
 cleanup on the connection. If cleanup cannot be confirmed, the guard attempts
 to discard the connection and does not return it to the pool.
 A lost commit acknowledgement can leave the outcome unknown. A later rollback
-cannot undo an already committed transaction. Store writes also have a nested
-`flower_store_hook` savepoint, shown in place below.
+cannot undo an already committed transaction.
 
 ### 1. Submit a Flow · standalone
 
@@ -553,18 +554,12 @@ updates. Galera can then detect the conflict at certification and prevent
 both concurrent transactions from committing.
 
 ```sql
--- Mark the start of the checkpoint hook to detect a rollback during fencing.
-SAVEPOINT flower_store_hook;
-
 -- Require the exact owner and generation. The increment makes the check a write.
 UPDATE `flocker_resource`
 SET fence_count = fence_count + 1
 WHERE resource_id = ?
 AND lock_id = ?
 AND ownership_generation = ?;
-
--- Check that the transaction survived fencing before writing the checkpoint.
-RELEASE SAVEPOINT flower_store_hook;
 
 -- Save the next checkpoint only if the version and type still match and the Flow is not final.
 UPDATE `flower_flow`
@@ -599,9 +594,6 @@ The client verifies the lock ID and generation from the resource read before
 deleting the resource. The final update binds FINISHED or FAILED as the status.
 
 ```sql
--- Mark the start of the finalization hook to detect a rollback during deletion.
-SAVEPOINT flower_store_hook;
-
 -- Find parents that F-Locker must lock before deleting a child. A Flow has none.
 SELECT parent_resource_id, child_resource_id
 FROM `flocker_parenthood`
@@ -628,9 +620,6 @@ DELETE FROM `flocker_parenthood` WHERE child_resource_id = ?;
 
 -- Remove the verified resource so the finished Flow can no longer be acquired.
 DELETE FROM `flocker_resource` WHERE resource_id = ?;
-
--- Check that the deletion survived before recording the terminal state.
-RELEASE SAVEPOINT flower_store_hook;
 
 -- Persist FINISHED or FAILED only if the version and type still match and the Flow is not final.
 UPDATE `flower_flow`

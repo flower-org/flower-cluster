@@ -73,9 +73,9 @@ class RawDatabaseBenchmarkTest {
     RawMix.Transactions flow = RawMix.of(1, 0);
     assertEquals(16, flow.prepared());
     assertEquals(4, flow.committed());
-    assertEquals(7, flow.savepoints());
+    assertEquals(4, flow.savepoints());
     assertEquals(0, flow.rollbacks());
-    assertEquals(62, flow.roundTrips());
+    assertEquals(56, flow.roundTrips());
     RawMix.Transactions lost = new RawMix.Transactions(0, 1, 0, 0);
     assertEquals(2, lost.prepared());
     assertEquals(2, lost.rollbacks());

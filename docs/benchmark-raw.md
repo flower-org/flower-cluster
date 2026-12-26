@@ -11,8 +11,8 @@ For each completed Flow, in the guarded transactions Flower uses:
 | Transaction | Prepared statements | Round trips |
 |---|---:|---:|
 | Acquisition that wins | 3 | 12 |
-| Two intermediate saves | 3 each | 14 each |
-| Final save, deleting the Flow's resource | 7 | 22 |
+| Two intermediate saves | 3 each | 12 each |
+| Final save, deleting the Flow's resource | 7 | 20 |
 | Each acquisition that loses, rolled back | 2 | 10 |
 
 `MySqlFlowStore` and `MySqlFLockerEngine` build the statements, so they can't drift from Flower's. One difference is

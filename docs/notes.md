@@ -10,8 +10,8 @@ describes what runs today. Operation numbers below refer to that inventory.
 2. Add a prepared statement cache switch to `ClusterBenchmarkIT` first.
    Only the raw benchmark currently probes caching. Compare cache settings
    on unchanged SQL, then keep caching off while measuring each SQL change.
-3. Start with finalization. The initial Flow read is gone (FIX-04). Then test
-   removing the hook savepoint, followed by the acquisition lock read.
+3. The initial Flow read (FIX-04) and the hook savepoint (FIX-05) are gone. Next
+   is finalization, followed by the acquisition lock read.
 4. Optimize individual release and node cleanup. Change discovery only if
    measurements support it. Review the outer transaction guard separately.
 
@@ -29,9 +29,9 @@ Each row incorporates the preceding changes. Backlog excludes submission.
 | Stage | Prepared executions including submission | Full lifecycle | Backlog |
 |---|---:|---:|---:|
 | Before FIX-04, uncached | 23 | 92 | 90 |
-| Current: skip five initial Flow reads (4–5) | 18 | 82 | 80 |
-| Conditional resource delete (5) | 14 | 74 | 72 |
-| Skip five hook savepoint pairs (4–5) | 14 | 64 | 62 |
+| FIX-04: skip five initial Flow reads (4–5) | 18 | 82 | 80 |
+| Current, FIX-05: skip five hook savepoint pairs (4–5) | 18 | 72 | 70 |
+| Conditional resource delete (5) | 14 | 64 | 62 |
 | Skip the acquisition lock read (3a) | 13 | 62 | 60 |
 | Ideal warm statement cache on the remaining SQL | 13 | 49 | 48 |
 
@@ -73,7 +73,7 @@ estimated round trips per attempt that currently reaches the resource write.
 | Late `NOT_RUNNING` after a successful resource write | 3 → 2 | 12 → 10 |
 
 For the three-Transition benchmark with one win and no losses, this would
-reduce the full lifecycle from 82 to 80 round trips. Each lost claim saves
+reduce the full lifecycle from 72 to 70 round trips. Each lost claim saves
 another two relative to today's cost. Throughput impact is unmeasured.
 
 ### What the explicit read buys us today
@@ -200,7 +200,10 @@ states and stale tokens. Verify observer outcomes and hook callbacks when
 ownership refusal occurs before a version conflict. A failed final update
 must roll back the resource deletion.
 
-### Experiment 2. Remove only the hook savepoint
+### Experiment 2. Remove only the hook savepoint (done)
+
+**Implemented as FIX-05.** The guard's check on failure, added with FIX-04, keeps a
+hidden rollback from surfacing as a version conflict. The reasoning before it follows.
 
 The outer guard disables autocommit and checks its own savepoint before
 commit. A hidden rollback also removes that savepoint. Removing the inner
@@ -272,11 +275,11 @@ that outcome.
 
 | Operation | Prepared statements today → proposed | Uncached round trips today → proposed |
 |---|---:|---:|
-| Finalization, including the Flow read and update | 6 → 2 | 20 → 12 |
+| Finalization, including the Flow read and update | 6 → 2 | 18 → 10 |
 | Guarded release | 8 → 1 | 22 → 8 |
 | Autocommit release | 8 → 1 | 22 → 2 |
 
-Finalization alone would reduce the three-Transition lifecycle from 82 to 74
+Finalization alone would reduce the three-Transition lifecycle from 72 to 64
 round trips without losses. The 14 or 20 exchanges saved on release apply only
 when an unfinished Flow is actually released. Normal completion skips operation 6.
 
