@@ -13,6 +13,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import com.flocker.mysql.MySqlFLockerEngine;
 import com.flocker.mysql.LockNotFoundException;
 import com.flocker.mysql.OwnershipLostException;
+import com.flocker.mysql.ResourceNotFoundException;
 import com.flower.anno.event.Concurrency;
 import com.flower.anno.event.EventFunction;
 import com.flower.anno.event.EventProfileContainer;
@@ -399,6 +400,109 @@ public class ClusterExecutorIT {
             .anyMatch(
                 acquired -> acquired.flowId().equals(flowId)
                     && acquired.outcome() == ClusterObserver.Acquisition.Outcome.ACQUIRED));
+  }
+
+  // ---------------- Saves by the token's key ----------------
+
+  /**
+   * Two Flows running, and saves mixing them up: an execution writing the other's Flow, and one holding the other's
+   * token, valid but not its Flow's. Neither Flow's record nor its ownership changes, so both then finish.
+   */
+  @Test
+  void aSaveNeverFencesOneFlowAndWritesAnother() throws Exception {
+    ClusterExecutor executor = started("it-a");
+    Execution<ClusterItFlow> one = run(executor, new ClusterItFlow(5_000));
+    Execution<ClusterItFlow> two = run(executor, new ClusterItFlow(5_000));
+    String oneId = one.getFlowId().toString();
+    String twoId = two.getFlowId().toString();
+    awaitTrue(() -> delayed(executor, oneId) && delayed(executor, twoId), "both saved with a due time");
+    List<Object> before = List.of(recordAndOwnership(executor, oneId), recordAndOwnership(executor, twoId));
+    Reservations reservations = executor.reservations();
+    Reservations.Reservation reservation = reservationOf(executor, oneId);
+    OwnershipToken own = Objects.requireNonNull(reservations.token(reservation));
+    OwnershipToken others = Objects.requireNonNull(reservations.token(reservationOf(executor, twoId)));
+    ClusterExecutionContext execution = new ClusterExecutionContext(executor, reservation);
+    for (Checkpoint at : List.of(Checkpoint.BEFORE_STEP, Checkpoint.AFTER_FLOW)) {
+      assertInstanceOf(OwnershipRefusedException.class, saveFailure(executor, twoId, 0, at, execution));
+      reservations.publish(reservation, others);
+      try {
+        // The other Flow's token passes its fence or delete, and the update then finds the key isn't this Flow's
+        assertInstanceOf(IllegalStateException.class, saveFailure(executor, oneId, 0, at, execution));
+      } finally {
+        reservations.publish(reservation, own);
+      }
+    }
+    assertEquals(before, List.of(recordAndOwnership(executor, oneId), recordAndOwnership(executor, twoId)));
+    assertEquals("ab", one.getFuture().get(30, TimeUnit.SECONDS).trail);
+    assertEquals("ab", two.getFuture().get(30, TimeUnit.SECONDS).trail);
+  }
+
+  /** The owner's stale saves: a conflict, not a loss of ownership; what the hook fenced or deleted is as before. */
+  @Test
+  void aStaleSaveByTheOwnerLeavesItsOwnershipAsItWas() throws Exception {
+    RecordingClusterObserver observed = new RecordingClusterObserver();
+    ClusterExecutor executor = started("it-a", observed::observing);
+    Execution<ClusterItFlow> running = run(executor, new ClusterItFlow(5_000));
+    String flowId = running.getFlowId().toString();
+    awaitTrue(() -> delayed(executor, flowId), "saved with a due time");
+    List<Object> before = recordAndOwnership(executor, flowId);
+    ClusterExecutionContext execution = new ClusterExecutionContext(executor, reservationOf(executor, flowId));
+    for (Checkpoint at : List.of(Checkpoint.BEFORE_STEP, Checkpoint.AFTER_FLOW)) {
+      assertInstanceOf(FlowWriteConflictException.class, saveFailure(executor, flowId, 7, at, execution));
+    }
+    assertEquals(before, recordAndOwnership(executor, flowId));
+    assertEquals(List.of(), observed.of(ClusterObserver.OwnershipLost.class));
+    assertEquals("ab", running.getFuture().get(30, TimeUnit.SECONDS).trail);
+  }
+
+  /** Late saves of a finished Flow, whose resource is gone: refused as ownership lost, intermediate or final. */
+  @Test
+  void aSaveOfAFinishedFlowLostItsOwnership() throws Exception {
+    RecordingClusterObserver observed = new RecordingClusterObserver();
+    ClusterExecutor executor = started("it-a", observed::observing);
+    Execution<ClusterItFlow> running = run(executor, new ClusterItFlow(2_000));
+    String flowId = running.getFlowId().toString();
+    awaitTrue(() -> delayed(executor, flowId), "saved with a due time");
+    ClusterExecutionContext execution = new ClusterExecutionContext(executor, reservationOf(executor, flowId));
+    running.getFuture().get(30, TimeUnit.SECONDS);
+    StoredFlow finished = stored(executor, flowId);
+    assertInstanceOf(
+        OwnershipLostException.class, saveFailure(executor, flowId, 0, Checkpoint.BEFORE_STEP, execution));
+    Throwable lost = saveFailure(executor, flowId, 0, Checkpoint.AFTER_FLOW, execution);
+    assertInstanceOf(OwnershipLostException.class, lost);
+    assertInstanceOf(ResourceNotFoundException.class, lost.getCause());
+    assertEquals(finished, stored(executor, flowId));
+    assertEquals(
+        List.of(HookedWrite.Kind.UPDATE, HookedWrite.Kind.FINAL),
+        observed.of(ClusterObserver.OwnershipLost.class).stream().map(ClusterObserver.OwnershipLost::kind).toList());
+  }
+
+  private static Reservations.Reservation reservationOf(ClusterExecutor executor, String flowId) {
+    return executor.reservations().snapshot().stream()
+        .filter(reservation -> reservation.flowId.equals(flowId))
+        .findFirst()
+        .orElseThrow();
+  }
+
+  /** What a save at {@code ahead} versions past the stored one fails with. */
+  private static Throwable saveFailure(
+      ClusterExecutor executor, String flowId, long ahead, Checkpoint at, ClusterExecutionContext execution) {
+    StoredFlow stored = Objects.requireNonNull(stored(executor, flowId));
+    FlowSave save =
+        new FlowSave(
+            flowId, stored.flowTypeName(), stored.version() + ahead, at, null, new byte[] {1}, execution);
+    return assertThrows(
+            ExecutionException.class, () -> executor.store().save(save).get(30, TimeUnit.SECONDS))
+        .getCause();
+  }
+
+  private static List<Object> recordAndOwnership(ClusterExecutor executor, String flowId) throws Exception {
+    long flowKey = flowKey(flowId);
+    List<Object> all = new ArrayList<>(List.of(Objects.requireNonNull(stored(executor, flowId))));
+    for (String column : List.of("lock_id", "ownership_generation", "fence_count")) {
+      all.add(count("SELECT " + column + " FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+    }
+    return all;
   }
 
   // ---------------- Submitting ----------------
@@ -1639,7 +1743,7 @@ public class ClusterExecutorIT {
   @Test
   void anExecutorReconnectedAfterAPartitionRejoinsAsANewNode() throws Exception {
     EphemraConfig quorumOfTwo = FAST.toBuilder().minQuorum(2).build();
-    // Voters only: a Flow finished by one of them first would fail the stale save on its version, not the fence
+    // Voters only: the Flow stays released until the executor itself, rejoined, picks it up
     ClusterExecutor second = started("it-b", builder -> builder.ephemraConfig(quorumOfTwo).flowTypes());
     ClusterExecutor third = started("it-c", builder -> builder.ephemraConfig(quorumOfTwo).flowTypes());
     withProxiedExecutor(

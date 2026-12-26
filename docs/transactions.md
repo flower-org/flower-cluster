@@ -52,8 +52,8 @@ savepoints, connection setup and transaction control are excluded from these cla
 | 2 | Discover Flows eligible for acquisition | R | Statement per page | Read due, SUBMITTED or RUNNING Flows of supported types that nobody owns. A poll or pickup request can start a round if the executor has a node and spare capacity. The read reserves nothing in SQL. |
 | 3a | Acquire a submitted Flow for the first time | RW | Guarded per attempt | Check the executor lock, insert the resource already owned with `createLockedLeaf`, then read the Flow `FOR UPDATE` and verify identity and that it is still SUBMITTED. |
 | 3b | Reacquire a released Flow | RW | Guarded per attempt | Check the executor lock, conditionally claim the existing resource with `tryLockLeaf`, then read the Flow `FOR UPDATE` and verify identity and status. |
-| 4 | Save an intermediate checkpoint | RW | Guarded per save | The first is `BEFORE_FLOW`, which turns a SUBMITTED Flow RUNNING. Read the Flow's key, type, version and status, fence ownership, then conditionally update the Flow state and version. |
-| 5 | Finalize an existing Flow | RW | Guarded per final save | Check the stored Flow, delete its resource under the ownership token and persist FINISHED or FAILED. The final Flow row remains available. |
+| 4 | Save an intermediate checkpoint | RW | Guarded per save | The first is `BEFORE_FLOW`, which turns a SUBMITTED Flow RUNNING. Fence ownership with the token's Flow key, then conditionally update the Flow state and version. The Flow isn't read first. |
+| 5 | Finalize an existing Flow | RW | Guarded per final save | Delete the Flow's resource under the ownership token and persist FINISHED or FAILED. The final Flow row remains available. |
 | 6 | Release an unfinished Flow | RW | Guarded per release attempt | Fence the exact token and unlock the resource. Triggered by a failed resume, interruption, shutdown, an uncertain commit or a missing local reservation detected by operation 13. |
 
 **When each acquisition applies.** A submitted Flow has no resource until an
@@ -159,8 +159,9 @@ They exclude pool checkout, connection setup and network retransmissions.
 
 The two savepoints check transaction continuity at different points. Neither
 is a target for a partial rollback. Claims, releases and membership transactions
-do not set the store savepoint. A save rejected by the initial version check
-never enters the hook. A failing hook skips its release and fails the transaction.
+do not set the store savepoint. A stale save is found by the Flow
+update, after the hook. One zero-row update costs three more round trips: the guard's
+check, which also undoes the hook's writes, and a read of the reason. A failing hook skips its release and fails the transaction.
 
 The guard currently runs on standalone MySQL and MariaDB servers as well as
 Galera. There is no server-specific shortcut. The table describes what runs
@@ -181,8 +182,8 @@ attempt count to get the total.
 |---|---:|---:|---:|---:|---:|---|
 | Submission (1) | 1 | 1 | 0 | 0 | 2 | Commit |
 | First acquisition won (3a) | 1 | 3 | 6 | 0 | 12 | Commit |
-| Intermediate save (4) | 4 | 3 | 6 | 2 | 14 | Commit |
-| Final save (5) | 1 | 7 | 6 | 2 | 22 | Commit |
+| Intermediate save (4) | 4 | 2 | 6 | 2 | 12 | Commit |
+| Final save (5) | 1 | 6 | 6 | 2 | 20 | Commit |
 | First acquisition lost to a duplicate insert (3a) | L | 2 | 6 | 0 | 10 | Rollback |
 | First acquisition of a Flow already finished (3a) | N | 3 | 6 | 0 | 12 | Rollback |
 
@@ -200,8 +201,8 @@ reacquisition adds a release (8 prepared statements, 22 round trips) and a win.
 **Against creation by an executor.** Until December 2026 the first save created
 the Flow, created its resource and acquired it in one guarded transaction: 12
 prepared statements and 32 round trips. Submission, first acquisition and the
-`BEFORE_FLOW` save now take their place, with 7 prepared statements and 28 round
-trips, but 3 commits instead of 1. The submitter waits for 2 of the 28 round
+`BEFORE_FLOW` save now take their place, with 6 prepared statements and 26 round
+trips, but 3 commits instead of 1. The submitter waits for 2 of the 26 round
 trips.
 
 ### Which transactions the benchmark measures
@@ -213,14 +214,19 @@ autocommit transaction.
 | Per completed Flow | Committed DB transactions | Prepared executions | Estimated round trips |
 |---|---:|---:|---:|
 | Backlog submission, measured separately | 1 | 1 | 2 |
-| Backlog, from due time to completion | 6 | 22 + 2L + 3N | 90 + 10L + 12N |
-| Immediate, including submission | 7 | 23 + 2L + 3N | 92 + 10L + 12N |
+| Backlog, from due time to completion | 6 | 17 + 2L + 3N | 80 + 10L + 12N |
+| Immediate, including submission | 7 | 18 + 2L + 3N | 82 + 10L + 12N |
 
-With no losses, **46 of 92** exchanges prepare and execute SQL, **36** run
+With no losses, **36 of 82** exchanges prepare and execute SQL, **36** run
 six outer guards and **10** check five store hooks. Reusing every prepared
-statement on a warm connection could save at most 23 exchanges. For a Flow
+statement on a warm connection could save at most 18 exchanges. For a Flow
 with the same checkpoint pattern and *n* Transitions, the whole lifecycle
-costs *n* + 4 commits and 50 + 14*n* + 10L + 12N round trips.
+costs *n* + 4 commits and 46 + 12*n* + 10L + 12N round trips.
+
+**Until FIX-04, each save read the Flow first.** That was one prepared statement
+and two round trips more per save: 22 and 90 for a backlog Flow, 23 and 92
+including submission. The runs below, and every benchmark result before FIX-04,
+are from then.
 
 **Worked example from MariaDB.** In one shuffled backlog run, four executors
 read pages of 20 with unrestricted claims and no refresh. The submission
@@ -249,7 +255,9 @@ from a changed ownership token.
 
 For the [raw benchmark workload](benchmark-raw.md), creation and initial release
 happen before measurement. Each Flow is acquired once, saves two intermediate
-checkpoints, then finishes. Each row counts one attempt. The estimated round
+checkpoints, then finishes. Each row counts one attempt. The counts
+are for saves that read the Flow first: Flower's until FIX-04, and still the raw
+benchmark's. The estimated round
 trips equal twice the prepared statement count plus the guard and hook commands.
 The hook column counts only savepoint commands. SQL executed inside the
 hook is already included in the prepared statement count.
@@ -545,11 +553,6 @@ updates. Galera can then detect the conflict at certification and prevent
 both concurrent transactions from committing.
 
 ```sql
--- Resolve the Flow key and check the stored type, status and version before the hook.
-SELECT flow_key, flow_type_name, `status`, `version`
-FROM `flower_flow`
-WHERE flow_id = ?;
-
 -- Mark the start of the checkpoint hook to detect a rollback during fencing.
 SAVEPOINT flower_store_hook;
 
@@ -568,9 +571,26 @@ UPDATE `flower_flow`
 SET `status` = ?, `version` = `version` + 1, `at` = ?, execute_at = ?, `checkpoint` = ?, failure =
     ?, updated_at = UTC_TIMESTAMP(3)
 WHERE flow_key = ?
+AND flow_id = ?
 AND `version` = ?
 AND `status` IN ('SUBMITTED', 'RUNNING')
 AND flow_type_name = ?;
+```
+
+**Where the key comes from.** The resource's ID is the Flow's key, so the ownership
+token has it. The hook refuses a token of another Flow, and the update checks both
+the key and the FlowId, so a save cannot fence one Flow and write another.
+
+**If the Flow update matches no row,** the attempt has failed. The store finds out why:
+
+```sql
+-- Check that the transaction survived, and undo the fence. Error 1305 means a hidden rollback: retried.
+ROLLBACK TO SAVEPOINT flower_tx_guard;
+
+-- Read why the update matched nothing, for the error. The transaction then rolls back whatever this finds.
+SELECT flow_key, flow_type_name, `status`, `version`
+FROM `flower_flow`
+WHERE flow_id = ?;
 ```
 
 ### 5. Finalize an existing Flow · guarded
@@ -579,11 +599,6 @@ The client verifies the lock ID and generation from the resource read before
 deleting the resource. The final update binds FINISHED or FAILED as the status.
 
 ```sql
--- Resolve the key and reject a stale or mismatched final write before deleting ownership.
-SELECT flow_key, flow_type_name, `status`, `version`
-FROM `flower_flow`
-WHERE flow_id = ?;
-
 -- Mark the start of the finalization hook to detect a rollback during deletion.
 SAVEPOINT flower_store_hook;
 
@@ -622,6 +637,7 @@ UPDATE `flower_flow`
 SET `status` = ?, `version` = `version` + 1, `at` = ?, execute_at = ?, `checkpoint` = ?, failure =
     ?, updated_at = UTC_TIMESTAMP(3)
 WHERE flow_key = ?
+AND flow_id = ?
 AND `version` = ?
 AND `status` IN ('SUBMITTED', 'RUNNING')
 AND flow_type_name = ?;

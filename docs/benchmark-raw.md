@@ -15,7 +15,9 @@ For each completed Flow, in the guarded transactions Flower uses:
 | Final save, deleting the Flow's resource | 7 | 22 |
 | Each acquisition that loses, rolled back | 2 | 10 |
 
-`MySqlFlowStore` and `MySqlFLockerEngine` build the statements, so they can't drift from Flower's. Tables, indexes and
+`MySqlFlowStore` and `MySqlFLockerEngine` build the statements, so they can't drift from Flower's. One difference is
+kept, for comparison with earlier results: these saves read the Flow's row first, as Flower's did until FIX-04. Its saves
+now send one prepared statement less, two round trips. Tables, indexes and
 foreign keys come from the modules' own schemas, connection settings from `TestDatabases`, and checkpoints from one
 `BenchFlow` run in memory before anything is measured. Left out: the executor, polling, scheduling, serialization,
 heartbeats, and Flower's observers. A small observer of its own times each transaction.

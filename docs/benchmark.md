@@ -14,7 +14,7 @@ before the measurement. The new workload does more per Flow, so **its Flows/s do
 | Committed checkpoints | 3 | 5 |
 | Committed Transitions | 2 | 3 |
 | Commits, submission excluded | 4 | 6 |
-| Estimated round trips, no lost claims, submission excluded | 62 | 90 |
+| Estimated round trips, no lost claims, submission excluded | 62 | 90, or 80 since FIX-04 |
 
 **The orphan sweep interval changed as well,** from one second to the executor's 60-second default. The report
 gives it. Runs whose report doesn't swept every second, including the first ones of the new workload.

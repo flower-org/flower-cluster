@@ -439,7 +439,7 @@ As implemented, differing from the first sketch:
   whose resume failed unexpectedly.
 - **Ownership refusals.** The store hook's refusals are an `OwnershipRefusedException` of its own (the reservation
   released, the node not established or gone, the Flow reserved already), F-Locker's `OwnershipLostException` from a
-  fence or delete, or its `LockNotFoundException`. `FlowStoreHook.refused` recognizes exactly those, so the store
+  fence or delete (also of a resource that's gone), or its `LockNotFoundException`. `FlowStoreHook.refused` recognizes exactly those, so the store
   reports them `REFUSED_BY_HOOK`. `onOwnershipLost` is the subset that refused a Flow an execution here held: an
   `UPDATE` or a `FINAL` write.
 - **Shutdown phases.** Each is reported once it ends, from the first `shutdown()`; one interrupted reports nothing.

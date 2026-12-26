@@ -1,6 +1,6 @@
 # Transaction overhead reduction — proposed fix backlog
 
-**Status — backlog approved in review. FIX-01, FIX-02 and FIX-13 are done.**
+**Status — backlog approved in review. FIX-01, FIX-02, FIX-13 and FIX-04 are done.**
 See the [engineering notes](notes.md) for trade-offs and the
 [transaction inventory](transactions.md) for current SQL and operation numbers.
 
@@ -11,11 +11,11 @@ Savings are estimated uncached round trips unless stated otherwise.
 | ID | Priority | Task | Potential savings |
 |---|---|---|---|
 | FIX-01 | P0 | **Done.** Restore the production orphan sweep interval in the benchmark and establish a new baseline. | Minimal |
-| FIX-02 | P0 | **Done.** Add a benchmark switch for prepared statement caching and compare both settings on unchanged SQL. | Up to 23 per Flow today |
+| FIX-02 | P0 | **Done.** Add a benchmark switch for prepared statement caching and compare both settings on unchanged SQL. | Up to 23 per Flow then, 18 since FIX-04 |
 | FIX-13 | P0 | **Done.** Recommend prepared statement caching for every production pool, and run the integration tests with it. | [18.8% more Flows/s on Vert.x 5.2.5](benchmark.md#prepared-statement-cache) |
 | FIX-10a | P0 | Measure candidate refresh against a matched control and inspect discovery query plans (2). No code changes. | To measure |
 | FIX-03 | P1 | Replace generic resource deletion with a conditional DELETE during finalization (5). | 8 per completed Flow |
-| FIX-04 | P1 | Eliminate the initial Flow SELECT before intermediate and final saves (4–5). | 10 per Flow |
+| FIX-04 | P1 | **Done.** Eliminate the initial Flow SELECT before intermediate and final saves (4–5). | 10 per Flow |
 | FIX-05 | P1 | Remove the hook savepoint pair only if rollback detection and retry behavior are preserved (4–5). | 10 per Flow |
 | FIX-06 | P1 | Eliminate the executor lock SELECT during acquisition (3a–3b). | 2 per attempt reaching the resource write |
 | FIX-12 | P1 | Review whether a checkpoint commit can be removed safely. Design only. | 1 commit per omitted save |
@@ -67,11 +67,17 @@ statement can run on a guarded connection or through an autocommit pool.
 - **FIX-03.** Check resource ID, owner and generation in the DELETE. Verify
   stale owners cannot finalize and a failed Flow update restores the resource
   on rollback. Test unexpected edges in both directions.
-- **FIX-04.** Prefer updating by FlowId. Verify that the token and FlowId
-  identify the same Flow. Address compatibility for hooks using
-  `HookedWrite.flowKey`. Update the `FlowStoreHook.notCommitted` Javadoc and
-  tests. A stale version detected after the hook runs now triggers that
-  callback on the final failed attempt. Retried attempts still skip it.
+- **FIX-04. Done.** `FlowStoreHook.flowKey` lets a hook give the Flow's key,
+  and `ClusterStoreHook` takes it from the ownership token. The store then skips
+  the read and updates by key and FlowId. Hooks that don't know the key keep the
+  read. The hook refuses a token of another Flow. A save both stale and without
+  ownership is now reported as ownership lost, and a stale version found after
+  the hook triggers `notCommitted` on the final failed attempt. A final save
+  whose resource is gone fails with `OwnershipLostException`, caused by F-Locker's
+  `ResourceNotFoundException`. On MariaDB 11.4.5, saves sent no version reads:
+  five prepared executions fewer per Flow, as predicted. FIX-04 was faster in
+  eight of ten benchmark pairs, but other workloads shared the machine, so the
+  size of the gain is still to be measured on a quiet one.
 - **FIX-05.** Depends on FIX-04's tested rollback check. Remove only the hook
   savepoint pair. Exercise hidden rollbacks before, during and after the hook,
   including a subsequent zero-row update. Preserve retries, observer outcomes
@@ -86,8 +92,8 @@ statement can run on a guarded connection or through an autocommit pool.
   dependencies in the [cluster README](../README.md).
 
 **Design FIX-04 and FIX-05 together, then implement in separate commits.**
-Implement and test the failure-only check in `GuardedTransactions` with
-**FIX-04**, before any diagnostic read after a zero-row Flow update. Even
+The failure-only check is `GuardedTransactions.failAfterCheck`, done with
+**FIX-04**. It runs before any diagnostic read after a zero-row Flow update. Even
 with the inner savepoint in place, a hidden rollback can occur between its
 release and the Flow update. A diagnostic read could then run in a new
 transaction. Test that exact sequence before starting FIX-05.
@@ -123,7 +129,7 @@ Evaluate these options independently.
    `AFTER_FLOW` functions and their failures, which can extend the replay window.
 
 Each omitted intermediate save would remove one of seven lifecycle commits
-and 14 uncached round trips today, or 10 after FIX-04 and FIX-05. Measure
+and 12 uncached round trips today, or 10 after FIX-05. Measure
 durable storage and Galera separately if the user approves an implementation.
 The cost model below retains all five saves.
 
@@ -151,11 +157,12 @@ These estimates include submission and assume no losses, retries or releases.
 
 | Stage | Round trips per Flow |
 |---|---:|
-| Current | 92 |
-| After FIX-03 through FIX-06 | 62 |
+| Before FIX-04 | 92 |
+| Current | 82 |
+| After FIX-03, FIX-05 and FIX-06 as well | 62 |
 | With ideal warm caching on the remaining statements | 49 |
 
-Caching overlaps with SQL removal. Only 13 prepares remain after the four
+Caching overlaps with SQL removal. Only 13 prepares remain after all four
 changes. Measure throughput independently of these protocol estimates.
 
 ## Review and execution

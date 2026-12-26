@@ -10,8 +10,8 @@ describes what runs today. Operation numbers below refer to that inventory.
 2. Add a prepared statement cache switch to `ClusterBenchmarkIT` first.
    Only the raw benchmark currently probes caching. Compare cache settings
    on unchanged SQL, then keep caching off while measuring each SQL change.
-3. Start with finalization. Then test removing the initial Flow read and
-   the hook savepoint independently, followed by the acquisition lock read.
+3. Start with finalization. The initial Flow read is gone (FIX-04). Then test
+   removing the hook savepoint, followed by the acquisition lock read.
 4. Optimize individual release and node cleanup. Change discovery only if
    measurements support it. Review the outer transaction guard separately.
 
@@ -28,14 +28,14 @@ Each row incorporates the preceding changes. Backlog excludes submission.
 
 | Stage | Prepared executions including submission | Full lifecycle | Backlog |
 |---|---:|---:|---:|
-| Current, uncached | 23 | 92 | 90 |
-| Conditional resource delete (5) | 19 | 84 | 82 |
-| Skip five initial Flow reads (4–5) | 14 | 74 | 72 |
+| Before FIX-04, uncached | 23 | 92 | 90 |
+| Current: skip five initial Flow reads (4–5) | 18 | 82 | 80 |
+| Conditional resource delete (5) | 14 | 74 | 72 |
 | Skip five hook savepoint pairs (4–5) | 14 | 64 | 62 |
 | Skip the acquisition lock read (3a) | 13 | 62 | 60 |
 | Ideal warm statement cache on the remaining SQL | 13 | 49 | 48 |
 
-Caching alone could save at most 23 exchanges today. After the SQL changes
+Caching alone could save at most 18 exchanges today. After the SQL changes
 only 13 prepares remain to avoid. In that ideal case, six outer guards still
 account for 36 of 49 exchanges. These are protocol counts, not measured speedups.
 The [raw benchmark](benchmark-raw.md) uses a different checkpoint mix.
@@ -73,7 +73,7 @@ estimated round trips per attempt that currently reaches the resource write.
 | Late `NOT_RUNNING` after a successful resource write | 3 → 2 | 12 → 10 |
 
 For the three-Transition benchmark with one win and no losses, this would
-reduce the full lifecycle from 92 to 90 round trips. Each lost claim saves
+reduce the full lifecycle from 82 to 80 round trips. Each lost claim saves
 another two relative to today's cost. Throughput impact is unmeasured.
 
 ### What the explicit read buys us today
@@ -171,7 +171,11 @@ Galera to detect a concurrent cleanup on another member. A joined update
 would couple Flower Persistence to F-Locker's schema. Changing the Flow
 version only on acquisition would leave a gap before reacquisition.
 
-### Experiment 1. Skip the initial Flow read
+### Experiment 1. Skip the initial Flow read (done)
+
+**Implemented as FIX-04** with the key from the ownership token, through
+`FlowStoreHook.flowKey`: see [saves in the inventory](transactions.md#4-save-an-intermediate-checkpoint--guarded).
+The reasoning before it follows.
 
 The final Flow update already checks version, type and nonterminal status.
 The initial read also resolves `flow_id` to `flow_key` for `HookedWrite`.
@@ -268,11 +272,11 @@ that outcome.
 
 | Operation | Prepared statements today → proposed | Uncached round trips today → proposed |
 |---|---:|---:|
-| Finalization, including the Flow read and update | 7 → 3 | 22 → 14 |
+| Finalization, including the Flow read and update | 6 → 2 | 20 → 12 |
 | Guarded release | 8 → 1 | 22 → 8 |
 | Autocommit release | 8 → 1 | 22 → 2 |
 
-Finalization alone would reduce the three-Transition lifecycle from 92 to 84
+Finalization alone would reduce the three-Transition lifecycle from 82 to 74
 round trips without losses. The 14 or 20 exchanges saved on release apply only
 when an unfinished Flow is actually released. Normal completion skips operation 6.
 
