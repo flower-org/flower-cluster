@@ -9,14 +9,18 @@ import com.flower.persistence.mysql.FlowStoreObserver;
 import com.flower.persistence.mysql.FlowWriteEvent;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.LongAccumulator;
 import java.util.concurrent.atomic.LongAdder;
+import javax.annotation.Nullable;
 
 /**
  * The benchmark's observers of one executor: every module's, counting what they're told into a window. Cheap, as an
@@ -31,7 +35,20 @@ import java.util.concurrent.atomic.LongAdder;
  * values, their sum, minimum, maximum, and a histogram: a duration's in nanoseconds, others as counted.
  */
 final class BenchmarkObservers {
+  /** The most timeline rows a window keeps; more are counted as {@code timeline-dropped}. */
+  static final int TIMELINE_LIMIT = 200_000;
+
+  /** The executor observed, for the timeline's rows. */
+  private final String executor;
   private volatile Window window = new Window();
+
+  BenchmarkObservers() {
+    this("");
+  }
+
+  BenchmarkObservers(String executor) {
+    this.executor = executor;
+  }
 
   final TransactionObserver transactions =
       new TransactionObserver() {
@@ -59,19 +76,34 @@ final class BenchmarkObservers {
       new EphemraObserver() {
         @Override
         public void onEstablishAttempt(EstablishAttempt event) {
-          window.count("establish|" + event.outcome());
+          long at = System.nanoTime();
+          Window w = window;
+          w.count("establish|" + event.outcome());
+          w.add(
+              new TimelineRow(executor, at, TimelineRow.Kind.ESTABLISH, event.nodeId(), event.outcome().toString(),
+                  NA, NA, NA, event.latency().toNanos(), NA, NA, NA, failure(event.failure())));
         }
 
         @Override
         public void onLost(Lost event) {
+          long at = System.nanoTime();
           Window w = window;
           w.count("lost|" + event.reason());
           w.record("lost-since-last-heartbeat", event.sinceLastSuccessfulHeartbeat());
+          w.add(
+              new TimelineRow(executor, at, TimelineRow.Kind.LOST, event.nodeId(), event.reason().toString(),
+                  NA, NA, NA, NA, NA, NA, event.sinceLastSuccessfulHeartbeat().toNanos(), null));
         }
 
         @Override
         public void onHeartbeat(Heartbeat event) {
+          long at = System.nanoTime();
           Window w = window;
+          w.add(
+              new TimelineRow(executor, at, TimelineRow.Kind.HEARTBEAT, event.nodeId(), event.decision().toString(),
+                  event.schedulingDelay().toNanos(), event.validityAtSend().toNanos(),
+                  event.validityAtDecision().toNanos(), event.latency().toNanos(), NA, NA, NA,
+                  failure(event.failure())));
           w.count("heartbeat|" + event.decision());
           w.record("heartbeat-scheduling-delay", event.schedulingDelay());
           w.record("heartbeat-latency", event.latency());
@@ -84,7 +116,13 @@ final class BenchmarkObservers {
 
         @Override
         public void onAbandonedHeartbeatCompleted(AbandonedHeartbeatCompleted event) {
-          window.count(
+          long at = System.nanoTime();
+          Window w = window;
+          w.add(
+              new TimelineRow(executor, at, TimelineRow.Kind.ABANDONED_COMPLETED, event.nodeId(),
+                  (event.succeeded() ? "SUCCEEDED" : "FAILED") + (event.completedAfterDeadline() ? "|AFTER_DEADLINE" : ""),
+                  NA, NA, NA, NA, NA, NA, event.sinceSent().toNanos(), failure(event.failure())));
+          w.count(
               "abandoned-heartbeat-completed|" + (event.succeeded() ? "SUCCEEDED" : "FAILED")
                   + (event.completedAfterDeadline() ? "|AFTER_DEADLINE" : ""));
         }
@@ -119,7 +157,12 @@ final class BenchmarkObservers {
       new EphemraStoreObserver() {
         @Override
         public void onStatement(StoreStatement event) {
+          long at = System.nanoTime();
           Window w = window;
+          w.add(
+              new TimelineRow(executor, at, TimelineRow.Kind.STATEMENT, null,
+                  event.operation() + "|" + event.pool() + (event.succeeded() ? "" : "|FAILED"),
+                  NA, NA, NA, NA, event.checkout().toNanos(), event.query().toNanos(), NA, failure(event.failure())));
           String key = event.operation() + "|" + event.pool();
           w.record("statement-checkout|" + key, event.checkout());
           w.record("statement-query|" + key, event.query());
@@ -223,9 +266,96 @@ final class BenchmarkObservers {
     return window;
   }
 
+  /** Not applicable: a timeline row's field its kind doesn't have. */
+  static final long NA = Long.MIN_VALUE;
+
+  private static @Nullable String failure(@Nullable Throwable failure) {
+    return failure == null ? null : failure.getClass().getSimpleName();
+  }
+
+  /**
+   * One event of the heartbeat path, as it was told, for the timeline: when the callback ran, on the monotonic clock,
+   * which is when the event happened, Ephemra and the store calling observers synchronously; and the event's own
+   * durations, in nanoseconds, {@link #NA} where its kind has none.
+   *
+   * <ul>
+   *   <li>{@code HEARTBEAT}: a heartbeat attempt's decision; {@code outcome} the decision
+   *   <li>{@code ABANDONED_COMPLETED}: an abandoned attempt's operation ending; {@code since} from its send
+   *   <li>{@code STATEMENT}: one of the Ephemra store's statements, of any attempt, the abandoned ones' included
+   *   <li>{@code LOST}: the node's instance lost; {@code since} from the last successful send
+   *   <li>{@code ESTABLISH}: an attempt to establish an instance; {@code latency} its insert's
+   * </ul>
+   */
+  record TimelineRow(
+      String executor,
+      long atNanos,
+      Kind kind,
+      @Nullable String nodeId,
+      String outcome,
+      long schedulingDelay,
+      long validityAtSend,
+      long validityAtDecision,
+      long latency,
+      long checkout,
+      long query,
+      long since,
+      @Nullable String failure) {
+    enum Kind {
+      HEARTBEAT,
+      ABANDONED_COMPLETED,
+      STATEMENT,
+      LOST,
+      ESTABLISH
+    }
+
+    /**
+     * When it started, derived: a heartbeat's send, from the decision less the validity it used; a statement's
+     * request, less its checkout and query; an abandoned operation's send; a loss's last successful send; an insert's
+     * send, approximately, as the decision may follow its completion. {@link #NA} for none.
+     */
+    long startNanos() {
+      return switch (kind) {
+        case HEARTBEAT -> atNanos - (validityAtSend - validityAtDecision);
+        case STATEMENT -> atNanos - checkout - query;
+        case ABANDONED_COMPLETED, LOST -> atNanos - since;
+        case ESTABLISH -> latency == NA ? NA : atNanos - latency;
+      };
+    }
+
+    /**
+     * A heartbeat's time from completing to being decided: callbacks and the Flow's scheduling. Only for one that
+     * completed before its decision; {@link #NA} otherwise.
+     */
+    long decisionLag() {
+      if (kind != Kind.HEARTBEAT || outcome.equals("ABANDONED") || outcome.equals("CLOSED")) {
+        return NA;
+      }
+      return validityAtSend - validityAtDecision - latency;
+    }
+  }
+
   /** One window's statistics, by key. */
   static final class Window {
     private final Map<String, Stat> stats = new ConcurrentHashMap<>();
+    /** The heartbeat path's events, unordered; appended without blocking. */
+    private final ConcurrentLinkedQueue<TimelineRow> timeline = new ConcurrentLinkedQueue<>();
+    private final AtomicInteger timelineRows = new AtomicInteger();
+
+    /** Keeps {@code row}, unless the window has {@link #TIMELINE_LIMIT} already. */
+    void add(TimelineRow row) {
+      if (timelineRows.incrementAndGet() <= TIMELINE_LIMIT) {
+        timeline.add(row);
+      } else {
+        count("timeline-dropped");
+      }
+    }
+
+    /** The timeline's rows, by time. */
+    List<TimelineRow> timeline() {
+      List<TimelineRow> rows = new ArrayList<>(timeline);
+      rows.sort(Comparator.comparingLong(TimelineRow::atNanos));
+      return rows;
+    }
 
     private Stat stat(String key) {
       Stat stat = stats.get(key);
@@ -274,6 +404,7 @@ final class BenchmarkObservers {
         for (Map.Entry<String, Stat> entry : window.stats.entrySet()) {
           merged.stat(entry.getKey()).merge(entry.getValue());
         }
+        merged.timeline.addAll(window.timeline);
       }
       return merged;
     }
@@ -438,6 +569,72 @@ final class BenchmarkObservers {
               stat.max.get()));
     }
     return csv.toString();
+  }
+
+  /**
+   * Where the timeline's monotonic clock is on the wall clock: read together, once, at the window's start. External
+   * samples, e.g. a member's {@code wsrep_*} counters, are on the wall clock.
+   */
+  record TimeAnchor(long nanos, long epochMillis) {
+    static TimeAnchor now() {
+      long before = System.nanoTime();
+      long epochMillis = System.currentTimeMillis();
+      long after = System.nanoTime();
+      return new TimeAnchor(before + (after - before) / 2, epochMillis);
+    }
+
+    /** {@code nanos}, on the monotonic clock, as epoch milliseconds: to the wall clock's millisecond. */
+    double epochMillisOf(long monotonicNanos) {
+      return epochMillis + (monotonicNanos - nanos) / 1_000_000.0;
+    }
+  }
+
+  /**
+   * The timeline as CSV, one row per event by time: {@code at_ms} in milliseconds since {@code anchor}, on the
+   * monotonic clock, and {@code at_epoch_ms} the same on the wall clock, to line up with external samples. An event's
+   * time is when its callback ran: Ephemra and the store call observers synchronously, on the thread that decided or
+   * completed it. {@code start_ms} is when its operation started, derived (see {@link TimelineRow#startNanos}).
+   *
+   * <p>Matching a statement to its heartbeat attempt by {@code start_ms} is approximate: within one executor, take the
+   * attempt sent closest before the statement's start, not the next by order, as an abandoned attempt's statement can
+   * end after the next attempt's. The two starts differ by the hand-off from the Flow to the pool, and by callback
+   * overhead: a few milliseconds, more on a busy host. Empty where the kind has no such field.
+   */
+  static String timelineCsv(Window window, TimeAnchor anchor) {
+    StringBuilder csv =
+        new StringBuilder(
+            "executor,event,node,outcome,at_ms,at_epoch_ms,start_ms,scheduling_delay_ms,validity_at_send_ms,"
+                + "validity_at_decision_ms,latency_ms,decision_lag_ms,checkout_ms,query_ms,since_ms,failure\n");
+    long originNanos = anchor.nanos();
+    for (TimelineRow row : window.timeline()) {
+      csv.append(row.executor())
+          .append(',').append(row.kind())
+          .append(',').append(row.nodeId() == null ? "" : row.nodeId())
+          .append(',').append(row.outcome())
+          .append(',').append(at(row.atNanos(), originNanos))
+          .append(',').append(String.format(Locale.ROOT, "%.3f", anchor.epochMillisOf(row.atNanos())))
+          .append(',').append(at(row.startNanos(), originNanos))
+          .append(',').append(ms(row.schedulingDelay()))
+          .append(',').append(ms(row.validityAtSend()))
+          .append(',').append(ms(row.validityAtDecision()))
+          .append(',').append(ms(row.latency()))
+          .append(',').append(ms(row.decisionLag()))
+          .append(',').append(ms(row.checkout()))
+          .append(',').append(ms(row.query()))
+          .append(',').append(ms(row.since()))
+          .append(',').append(row.failure() == null ? "" : row.failure())
+          .append('\n');
+    }
+    return csv.toString();
+  }
+
+  private static String at(long nanos, long originNanos) {
+    return nanos == NA ? "" : ms(nanos - originNanos);
+  }
+
+  /** Milliseconds, to the microsecond; empty for {@link #NA}. */
+  private static String ms(long nanos) {
+    return nanos == NA ? "" : String.format(Locale.ROOT, "%.3f", nanos / 1_000_000.0);
   }
 
   private static String millis(long nanos) {

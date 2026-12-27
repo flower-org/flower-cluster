@@ -128,7 +128,10 @@ import org.junit.jupiter.api.Timeout;
  * {@code health()} at the window's end. The observers' window closes once their counts
  * caught up with the database's, or after a few seconds: an event follows its commit's reply.
  *
- * <p>To standard output, and to {@code build/benchmark/}, with the observers' counts as CSV. Uses its own tables,
+ * <p>To standard output, and to {@code build/benchmark/}, with the observers' counts as CSV, and their heartbeat
+ * timeline: each executor's heartbeat attempts, the abandoned ones' completions, the Ephemra store's statements,
+ * attempts to establish a node and losses, one row each, in milliseconds since the window's start (see {@link
+ * BenchmarkObservers#timelineCsv}). An abandoned operation ending after the window isn't in it. Uses its own tables,
  * prefixed {@code cluster_bench_}.
  *
  * <p>Until December 2026 Flows were seeded by executors, which ran step a and released them: the window then had
@@ -314,7 +317,7 @@ public class ClusterBenchmarkIT {
       for (int i = 0; i < executorCount; i++) {
         MySQLConnectOptions member =
             new MySQLConnectOptions(members.get(i % members.size())).setCachePreparedStatements(cacheStatements);
-        BenchmarkObservers observed = OBSERVING ? new BenchmarkObservers() : null;
+        BenchmarkObservers observed = OBSERVING ? new BenchmarkObservers("bench-" + i) : null;
         if (observed != null) {
           observers.add(observed);
         }
@@ -360,6 +363,8 @@ public class ClusterBenchmarkIT {
       for (BenchmarkObservers observed : observers) {
         observed.startWindow();
       }
+      // The heartbeat timeline's origin: its rows' monotonic clock, and where that is on the wall clock
+      BenchmarkObservers.TimeAnchor timelineStart = BenchmarkObservers.TimeAnchor.now();
       assertTrue(
           immediate || System.currentTimeMillis() < dueAt,
           "the window's start snapshotted after the Flows were due: raise FLOWER_BENCHMARK_LEAD_SECONDS");
@@ -597,6 +602,10 @@ public class ClusterBenchmarkIT {
         line(report, "observed, by the competing executors together, over the window:");
         line(
             report,
+            "  heartbeat timeline: its 0 ms, the window's start, is %d ms since the epoch on this host's clock",
+            timelineStart.epochMillis());
+        line(
+            report,
             "  cross-check: committed checkpoints %d by the database, %d observed committed UPDATE and FINAL"
                 + " writes%s",
             checkpoints,
@@ -642,6 +651,10 @@ public class ClusterBenchmarkIT {
         Files.writeString(
             dir.resolve("cluster-benchmark-" + stamp + "-observers.csv"),
             BenchmarkObservers.csv(together),
+            StandardCharsets.UTF_8);
+        Files.writeString(
+            dir.resolve("cluster-benchmark-" + stamp + "-heartbeats.csv"),
+            BenchmarkObservers.timelineCsv(together, timelineStart),
             StandardCharsets.UTF_8);
       }
       // After the report, which says more

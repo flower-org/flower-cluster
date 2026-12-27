@@ -161,8 +161,14 @@ executors, 3,000 Flows a run. A won all six pairs:
 
 Database CPU fell in every pair. The estimated 10 uncached round trips saved weren't measured. One
 merged Galera run lost a member once, a heartbeat finishing after its deadline: fencing refused 19
-writes, 19 steps ran again, and every Flow finished. The other five Galera runs had none, and
-nothing ties it to A; it's to be looked into separately. The host was shared. The cost model
+writes, 19 steps ran again, and every Flow finished. The other five Galera runs had none. The
+mechanism is confirmed in Ephemra's code: the next heartbeat was sent `H` after the previous one
+completed, so each had 4 s less the previous one's latency before the 7 s deadline. The sequence
+is inferred from the aggregates: one heartbeat decided after at least 1.86 s, then one abandoned
+with at most 2.14 s left, neither near `H`. Ephemra now counts `H` from the previous send, and the
+benchmark writes a per-attempt heartbeat timeline. Whether A's change in load narrowed the margins
+(they were lower in all three merged Galera runs) is still open, for the matched runs with that
+timeline. The host was shared. The cost model
 below has A off.
 
 ### Rare paths and follow-up work

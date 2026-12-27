@@ -171,6 +171,18 @@ Both pool size and heartbeat isolation changed in this comparison.
   upper bounds. In this harness negative heartbeat validity is clipped to zero. The transaction
   commit histogram includes zeros for attempts that ended before the commit phase. Neither series
   can establish the size of a missed deadline or the latency of successful commits alone.
+- Since December 2026 each run also writes `cluster-benchmark-<stamp>-heartbeats.csv`: every executor's
+  heartbeat attempts, the abandoned ones' completions, the Ephemra store's statements, attempts to
+  establish a node and losses, one row each, in milliseconds since the window's start on the monotonic
+  clock, and as `at_epoch_ms` on the wall clock, to line up with external samples such as `wsrep_*`
+  counters; the report gives the window's start in epoch milliseconds. The aggregates above are
+  unchanged. A row's time is when its observer callback ran. A heartbeat's `start_ms` is its send,
+  derived as its decision less the validity it used; `decision_lag_ms` is the time from its completion
+  to its decision. Matching a statement to its attempt by `start_ms` is approximate: within one
+  executor, take the attempt sent closest before the statement's start, not the next by order, as an
+  abandoned attempt keeps running and its statement can end after the next attempt's. The two starts
+  differ by the hand-off to the pool and callback overhead. Rows are kept in memory and written after
+  the run; an abandoned operation that ends after the window isn't there.
 
 ## Capacity 200 with production and stress timings
 

@@ -154,6 +154,124 @@ public class BenchmarkObserversTest {
         null);
   }
 
+  /**
+   * The inferred sequence of the FIX-12 Galera loss, on the old schedule. The last success before it was sent at 0 s,
+   * so the deadline stood at 7 s. A heartbeat sent at 3 s with 4 s left completes at 4.85 s, is decided at 4.86 s, and
+   * moves the deadline to 10 s. The next is sent H after that decision, at 7.86 s, with 2.14 s left, and is abandoned
+   * at 10 s; the loss follows, 7.001 s after the last successful send. The abandoned attempt's statement ends at
+   * 10.5 s. Start times and the decision lag come from each row's own durations.
+   */
+  @Test
+  void theTimelineHasEachEventWithItsDerivedStart() {
+    long s = 1_000_000_000L;
+    long ms = 1_000_000L;
+    BenchmarkObservers.Window window = new BenchmarkObservers.Window();
+    long na = BenchmarkObservers.NA;
+    // Added out of order: the timeline sorts by time
+    window.add(row(10_001 * ms, BenchmarkObservers.TimelineRow.Kind.LOST, "ABANDON", na, na, na, na, na, 7_001 * ms));
+    window.add(
+        row(4_860 * ms, BenchmarkObservers.TimelineRow.Kind.HEARTBEAT, "SUCCEEDED", 4 * s, 2_140 * ms,
+            1_850 * ms, na, na, na));
+    window.add(
+        row(10 * s, BenchmarkObservers.TimelineRow.Kind.HEARTBEAT, "ABANDONED", 2_140 * ms, 0, 2_140 * ms, na, na,
+            na));
+    window.add(
+        row(10_500 * ms, BenchmarkObservers.TimelineRow.Kind.STATEMENT, "HEARTBEAT|HEARTBEAT", na, na, na,
+            900 * ms, 1_740 * ms, na));
+    window.add(
+        row(10_510 * ms, BenchmarkObservers.TimelineRow.Kind.ABANDONED_COMPLETED, "SUCCEEDED|AFTER_DEADLINE", na,
+            na, na, na, na, 2_650 * ms));
+
+    BenchmarkObservers.TimeAnchor anchor = new BenchmarkObservers.TimeAnchor(2 * s, 1_000_000L);
+    List<String> lines = BenchmarkObservers.timelineCsv(window, anchor).lines().toList();
+    assertEquals(
+        List.of(
+            "executor,event,node,outcome,at_ms,at_epoch_ms,start_ms,scheduling_delay_ms,validity_at_send_ms,"
+                + "validity_at_decision_ms,latency_ms,decision_lag_ms,checkout_ms,query_ms,since_ms,failure",
+            // Sent at 3 s: its decision less the 4 s - 2.14 s of validity used; completed 10 ms before the decision
+            "bench-0,HEARTBEAT,n,SUCCEEDED,2860.000,1002860.000,1000.000,0.000,4000.000,2140.000,1850.000,10.000,,,,",
+            "bench-0,HEARTBEAT,n,ABANDONED,8000.000,1008000.000,5860.000,0.000,2140.000,0.000,2140.000,,,,,",
+            // Its last successful send: the heartbeat at 3 s
+            "bench-0,LOST,n,ABANDON,8001.000,1008001.000,1000.000,,,,,,,,7001.000,",
+            // The abandoned attempt's statement and operation: their starts match its send
+            "bench-0,STATEMENT,n,HEARTBEAT|HEARTBEAT,8500.000,1008500.000,5860.000,,,,,,900.000,1740.000,,",
+            "bench-0,ABANDONED_COMPLETED,n,SUCCEEDED|AFTER_DEADLINE,8510.000,1008510.000,5860.000,,,,,,,,2650.000,"),
+        lines);
+  }
+
+  private static BenchmarkObservers.TimelineRow row(
+      long at,
+      BenchmarkObservers.TimelineRow.Kind kind,
+      String outcome,
+      long validityAtSend,
+      long validityAtDecision,
+      long latency,
+      long checkout,
+      long query,
+      long since) {
+    long na = BenchmarkObservers.NA;
+    return new BenchmarkObservers.TimelineRow(
+        "bench-0", at, kind, "n", outcome, kind == BenchmarkObservers.TimelineRow.Kind.HEARTBEAT ? 0 : na,
+        validityAtSend, validityAtDecision, latency, checkout, query, since, null);
+  }
+
+  /** The observers add a row per event, alongside the counts, which don't change; merged windows keep both. */
+  @Test
+  void eachHeartbeatPathEventIsATimelineRowToo() {
+    BenchmarkObservers observers = new BenchmarkObservers("bench-1");
+    observers.ephemra.onHeartbeat(heartbeat(Duration.ofSeconds(3)));
+    observers.ephemra.onAbandonedHeartbeatCompleted(
+        new EphemraObserver.AbandonedHeartbeatCompleted("node", true, true, Duration.ofSeconds(4), null));
+    observers.ephemra.onLost(
+        new EphemraObserver.Lost("node", com.flower.ephemra.LossReason.ABANDON, Duration.ofSeconds(7)));
+    observers.ephemra.onEstablishAttempt(
+        new EphemraObserver.EstablishAttempt(
+            "node2", EphemraObserver.EstablishAttempt.Outcome.ESTABLISHED, Duration.ofMillis(80), null));
+    observers.ephemraStore.onStatement(
+        new com.flower.ephemra.mysql.EphemraStoreObserver.StoreStatement(
+            com.flower.ephemra.mysql.EphemraStoreObserver.StoreStatement.Operation.HEARTBEAT,
+            com.flower.ephemra.mysql.EphemraStoreObserver.StoreStatement.PoolRole.HEARTBEAT,
+            Duration.ofMillis(900), Duration.ofMillis(1_800), false, new IllegalStateException("x")));
+    BenchmarkObservers.Window window = observers.current();
+
+    List<BenchmarkObservers.TimelineRow> rows = window.timeline();
+    assertEquals(
+        List.of(
+            BenchmarkObservers.TimelineRow.Kind.HEARTBEAT,
+            BenchmarkObservers.TimelineRow.Kind.ABANDONED_COMPLETED,
+            BenchmarkObservers.TimelineRow.Kind.LOST,
+            BenchmarkObservers.TimelineRow.Kind.ESTABLISH,
+            BenchmarkObservers.TimelineRow.Kind.STATEMENT),
+        rows.stream().map(BenchmarkObservers.TimelineRow::kind).toList());
+    rows.forEach(row -> assertEquals("bench-1", row.executor()));
+    BenchmarkObservers.TimelineRow statement = rows.get(4);
+    assertEquals("HEARTBEAT|HEARTBEAT|FAILED", statement.outcome());
+    assertEquals("IllegalStateException", statement.failure());
+    assertEquals(statement.atNanos() - 2_700_000_000L, statement.startNanos());
+    assertEquals("SUCCEEDED|AFTER_DEADLINE", rows.get(1).outcome());
+    assertEquals(4_000_000_000L, rows.get(1).since());
+    // The counts, as before
+    assertEquals(1, window.sum("heartbeat|SUCCEEDED"));
+    assertEquals(1, window.sum("abandoned-heartbeat-completed|SUCCEEDED|AFTER_DEADLINE"));
+    assertEquals(1, window.sum("lost|ABANDON"));
+    assertEquals(1, window.sum("statement-failed|HEARTBEAT|HEARTBEAT"));
+    assertEquals(10, BenchmarkObservers.Window.merged(List.of(window, window)).timeline().size());
+    // A new window starts its timeline empty
+    observers.startWindow();
+    assertEquals(List.of(), observers.current().timeline());
+  }
+
+  @Test
+  void aTimelineKeepsAtMostItsLimitAndCountsTheRest() {
+    BenchmarkObservers.Window window = new BenchmarkObservers.Window();
+    long na = BenchmarkObservers.NA;
+    for (int i = 0; i < BenchmarkObservers.TIMELINE_LIMIT + 3; i++) {
+      window.add(row(i, BenchmarkObservers.TimelineRow.Kind.LOST, "LOST", na, na, na, na, na, 0));
+    }
+    assertEquals(BenchmarkObservers.TIMELINE_LIMIT, window.timeline().size());
+    assertEquals(3, window.sum("timeline-dropped"));
+  }
+
   private static EphemraObserver.Heartbeat heartbeat(Duration validityAtDecision) {
     return new EphemraObserver.Heartbeat(
         "node",

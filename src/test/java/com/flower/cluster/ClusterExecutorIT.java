@@ -254,23 +254,29 @@ public class ClusterExecutorIT {
     RecordingObserver secondObserved = new RecordingObserver();
     ClusterExecutor second = started("it-b", builder -> builder.transactionObserver(secondObserved));
     awaitTrue(() -> status(second, flowId) == FlowStatus.FINISHED, "finished by the second executor");
-    assertCommitted(
-        secondObserved, MySqlEphemraStore.OP_INSERT_NODE, ClusterExecutor.OP_ACQUIRE, MySqlFlowStore.OP_SAVE);
+    // A transaction is reported after its connection is given back, so after the database has its commit
+    String[] secondsOperations = {MySqlEphemraStore.OP_INSERT_NODE, ClusterExecutor.OP_ACQUIRE, MySqlFlowStore.OP_SAVE};
+    awaitTrue(() -> committedEach(secondObserved.events(), secondsOperations), "the second's commits reported");
+    assertCommitted(secondObserved, secondsOperations);
   }
 
   /** Each of {@code operations} committed at least once, and every event's connection given back. */
   private static void assertCommitted(RecordingObserver observer, String... operations) {
     List<TransactionEvent> events = observer.events();
-    for (String operation : operations) {
-      assertTrue(
-          events.stream()
-              .anyMatch(
-                  e -> e.operation().equals(operation) && e.outcome() == TransactionEvent.Outcome.COMMITTED),
-          operation + " committed: " + events);
-    }
+    assertTrue(committedEach(events, operations), "each of " + List.of(operations) + " committed: " + events);
     for (TransactionEvent event : events) {
       assertEquals(TransactionEvent.ConnectionDisposition.RETURNED, event.connection(), event.toString());
     }
+  }
+
+  private static boolean committedEach(List<TransactionEvent> events, String... operations) {
+    for (String operation : operations) {
+      if (events.stream()
+          .noneMatch(e -> e.operation().equals(operation) && e.outcome() == TransactionEvent.Outcome.COMMITTED)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /**
