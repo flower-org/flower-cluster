@@ -121,9 +121,14 @@ final class BenchmarkObservers {
           w.add(
               new TimelineRow(executor, at, TimelineRow.Kind.ABANDONED_COMPLETED, event.nodeId(),
                   (event.succeeded() ? "SUCCEEDED" : "FAILED") + (event.completedAfterDeadline() ? "|AFTER_DEADLINE" : ""),
-                  NA, NA, NA, NA, NA, NA, event.sinceSent().toNanos(), failure(event.failure())));
+                  NA, NA, NA, NA, NA, NA, event.sinceSent().toNanos(), failure(event.failure()),
+                  event.matched().toString()));
           w.count(
               "abandoned-heartbeat-completed|" + (event.succeeded() ? "SUCCEEDED" : "FAILED")
+                  + (event.completedAfterDeadline() ? "|AFTER_DEADLINE" : ""));
+          // Whether it updated the node's row: one that ran may have matched none
+          w.count(
+              "abandoned-heartbeat-matched|" + event.matched()
                   + (event.completedAfterDeadline() ? "|AFTER_DEADLINE" : ""));
         }
 
@@ -221,6 +226,10 @@ final class BenchmarkObservers {
           Window w = window;
           w.count("acquisition|" + event.outcome());
           w.record("acquisition-latency|" + event.outcome(), event.latency());
+          if (event.firstCheckpoint()) {
+            // A checkpoint, written by the acquisition: FIX-12C
+            w.count("acquisition-first-checkpoint|" + event.outcome());
+          }
         }
 
         @Override
@@ -299,7 +308,27 @@ final class BenchmarkObservers {
       long checkout,
       long query,
       long since,
-      @Nullable String failure) {
+      @Nullable String failure,
+      @Nullable String matched) {
+    /** Without {@code matched}: for every kind but an abandoned operation's completion. */
+    TimelineRow(
+        String executor,
+        long atNanos,
+        Kind kind,
+        @Nullable String nodeId,
+        String outcome,
+        long schedulingDelay,
+        long validityAtSend,
+        long validityAtDecision,
+        long latency,
+        long checkout,
+        long query,
+        long since,
+        @Nullable String failure) {
+      this(executor, atNanos, kind, nodeId, outcome, schedulingDelay, validityAtSend, validityAtDecision, latency,
+          checkout, query, since, failure, null);
+    }
+
     enum Kind {
       HEARTBEAT,
       ABANDONED_COMPLETED,
@@ -604,7 +633,7 @@ final class BenchmarkObservers {
     StringBuilder csv =
         new StringBuilder(
             "executor,event,node,outcome,at_ms,at_epoch_ms,start_ms,scheduling_delay_ms,validity_at_send_ms,"
-                + "validity_at_decision_ms,latency_ms,decision_lag_ms,checkout_ms,query_ms,since_ms,failure\n");
+                + "validity_at_decision_ms,latency_ms,decision_lag_ms,checkout_ms,query_ms,since_ms,failure,matched\n");
     long originNanos = anchor.nanos();
     for (TimelineRow row : window.timeline()) {
       csv.append(row.executor())
@@ -623,6 +652,7 @@ final class BenchmarkObservers {
           .append(',').append(ms(row.query()))
           .append(',').append(ms(row.since()))
           .append(',').append(row.failure() == null ? "" : row.failure())
+          .append(',').append(row.matched() == null ? "" : row.matched())
           .append('\n');
     }
     return csv.toString();

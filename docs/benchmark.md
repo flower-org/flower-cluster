@@ -182,7 +182,13 @@ Both pool size and heartbeat isolation changed in this comparison.
   executor, take the attempt sent closest before the statement's start, not the next by order, as an
   abandoned attempt keeps running and its statement can end after the next attempt's. The two starts
   differ by the hand-off to the pool and callback overhead. Rows are kept in memory and written after
-  the run; an abandoned operation that ends after the window isn't there.
+  the run; an abandoned operation that ends after the window isn't there. An abandoned operation's
+  completion has `matched`: `MATCHED` if it updated the node's row, `UNMATCHED` if it ran but matched
+  none, `UNAVAILABLE` if it failed; its `outcome`, `SUCCEEDED` or `FAILED`, says only whether it ran.
+  The counts add `abandoned-heartbeat-matched|<matched>[|AFTER_DEADLINE]`. Runs before this have no
+  `matched` column, and can't tell whether an abandoned heartbeat that succeeded updated its node's
+  row. `MATCHED` is the database's side only: the runtime ignores abandoned completions, so the node's
+  local membership can still expire after one.
 
 ## Capacity 200 with production and stress timings
 
@@ -514,6 +520,13 @@ included, and `candidate-query-returned` the rows returned: compare their cost w
 its last step's (`mergeLastStepSave`, FIX-12); `0` makes both. Each report says which. A merged Flow commits four
 checkpoints rather than five, and still three Transitions: compare Transitions/s or Flows/s, not checkpoints/s. The
 report cross-checks the Transitions derived from the checkpoints with those the writes report.
+
+`FLOWER_BENCHMARK_FIRST_CHECKPOINT=1`, the default as in `ClusterExecutor`, has each acquisition of a submitted Flow
+write its `BEFORE_FLOW` checkpoint (`firstCheckpointInAcquisition`, FIX-12C); `0` leaves it to the Flow's own save.
+Each report says which, and how many acquisitions wrote one. That checkpoint is still committed and counted, one
+transaction less: the checkpoint cross-check adds the acquisitions that wrote one (`acquisition-first-checkpoint`) to
+the committed UPDATE and FINAL writes, both when the observers' window waits to catch up and in the report. Compare
+Transitions/s or Flows/s, and commits per Flow.
 
 Set `FLOWER_BENCHMARK_CACHE_STATEMENTS=1` for each connection of the competing executors to keep its prepared
 statements and reuse them, or `0`, the default, to prepare each anew for every execution, as every earlier run did.

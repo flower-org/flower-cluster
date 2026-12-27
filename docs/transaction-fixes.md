@@ -20,6 +20,7 @@ Savings are estimated uncached round trips unless stated otherwise.
 | FIX-05 | P1 | **Done.** Remove the hook savepoint pair only if rollback detection and retry behavior are preserved (4–5). | 10 per Flow |
 | FIX-06 | P1 | **Done.** Eliminate the executor lock SELECT during acquisition (3a–3b). | 2 per attempt reaching the resource write |
 | FIX-12 | P1 | **Done: `mergeLastStepSave`, on by default in `ClusterExecutor`.** Make the final save in place of the last step's. | 1 commit per Flow, measured; round trips not measured |
+| FIX-12C | P1 | **Done: `firstCheckpointInAcquisition`, on by default in `ClusterExecutor`.** Write the `BEFORE_FLOW` checkpoint in the acquisition (3a–3b). [Design and benchmark](fix-12c-design.md). | 1 transaction per Flow, measured: Transitions/s +15.6% MariaDB, +13.7% Galera |
 | FIX-07 | P2 | Replace generic release with a conditional UPDATE, guarded or autocommit (6). | 14 or 20 per successful release |
 | FIX-08 | P2 | Release all holdings with one UPDATE during node cleanup (11–12). | 8 per cleanup with holdings |
 | FIX-09 | P2 | Bound memory used to track attempted Flow keys during candidate refresh (2). | Memory stability |
@@ -146,7 +147,7 @@ commit were considered:
 - **B. Omit the `BEFORE_FLOW` save. Rejected.** After a crash in the first step its rerun would be a
   fresh start: `wasResumed()` would be false though the step may have run, `BEFORE_FLOW`
   functions would run again, and their unsaved state would be lost.
-- **C. Do the `BEFORE_FLOW` save inside the claim. Not done yet**; worth investigating next.
+- **C. Do the `BEFORE_FLOW` save inside the claim. Done, on by default**: [fix-12c-design.md](fix-12c-design.md).
 
 A removes one of seven lifecycle commits: measured, five committed checkpoint saves per Flow
 became four, with the same Transitions. Three matched off/on pairs each on MariaDB 11.4.5 and a

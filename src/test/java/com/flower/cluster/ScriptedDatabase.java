@@ -21,8 +21,9 @@ import java.util.Map;
 import java.util.function.Function;
 
 /**
- * A pool of one connection to no database: it records what's sent, and answers each statement as told, so a test can
- * check exactly which statements a write costs, and what it makes of the answers.
+ * A pool of connections to no database: it records what's sent, and answers each statement as told, so a test can
+ * check exactly which statements a write costs, and what it makes of the answers. Statements the pool runs itself, e.g.
+ * pick-up's candidates, are answered too. An update's {@code LAST_INSERT_ID()} is 1: e.g. F-Locker's generation.
  */
 final class ScriptedDatabase {
   /** An answer to a statement: its rows, each by column, and its update count; or its failure. */
@@ -63,10 +64,16 @@ final class ScriptedDatabase {
   Pool pool() {
     return fake(
         Pool.class,
-        (proxy, method, args) ->
-            method.getName().equals("getConnection")
-                ? Future.succeededFuture(connection())
-                : unexpected(method));
+        (proxy, method, args) -> {
+          switch (method.getName()) {
+            case "getConnection":
+              return Future.succeededFuture(connection());
+            case "preparedQuery":
+              return query(PreparedQuery.class, (String) args[0]);
+            default:
+              return unexpected(method);
+          }
+        });
   }
 
   private SqlConnection connection() {
@@ -127,6 +134,8 @@ final class ScriptedDatabase {
               return answer.rows().size();
             case "rowCount":
               return answer.updated();
+            case "property":
+              return 1L;
             case "iterator":
               Iterator<Map<String, Object>> rows = answer.rows().iterator();
               return fake(

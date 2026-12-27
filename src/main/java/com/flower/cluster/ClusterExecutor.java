@@ -27,6 +27,7 @@ import com.flower.persistence.FlowResumeException;
 import com.flower.persistence.FlowStatus;
 import com.flower.persistence.FlowerPersistence;
 import com.flower.persistence.PersistentStateMapping;
+import com.flower.persistence.PreparedStart;
 import com.flower.persistence.StoredFlow;
 import com.flower.persistence.mysql.FlowStoreObserver;
 import com.flower.persistence.mysql.HookedWrite;
@@ -159,6 +160,8 @@ public final class ClusterExecutor {
   private final MySqlEphemraStore ephemraStore;
   private final MySqlFlowStore store;
   private final FlowerPersistence persistence;
+  /** Whether an acquisition writes a SUBMITTED Flow's BEFORE_FLOW checkpoint when it can: FIX-12C. */
+  private final boolean firstCheckpointInAcquisition;
   private final Ephemra.NodeBuilder<SqlConnection> nodeBuilder;
   private final List<String> flowTypeNames;
   private final int pickUpPageSize;
@@ -266,6 +269,7 @@ public final class ClusterExecutor {
               throw new UnmanagedStartException(flowId, flowTypeName);
             },
             builder.mergeLastStepSave);
+    firstCheckpointInAcquisition = builder.firstCheckpointInAcquisition;
     List<String> names = new ArrayList<>();
     for (Class<?> flowType : builder.flowTypes) {
       requirePersistent(flowType);
@@ -1184,6 +1188,8 @@ public final class ClusterExecutor {
     boolean first = !CandidateQuery.hasResource(candidate);
     long started = observer.nanoTime();
     AtomicReference<OwnershipToken> tentative = new AtomicReference<>();
+    // The Flow's start, if the transaction writes its BEFORE_FLOW checkpoint too
+    AtomicReference<EarlyStart> early = new AtomicReference<>();
     int outstanding = acquiring.incrementAndGet();
     peakAcquiring.accumulateAndGet(outstanding, Math::max);
     if (round != null) {
@@ -1205,7 +1211,8 @@ public final class ClusterExecutor {
                           tentative.set(new OwnershipToken(flowKey, current.lockId(), generation.getAsLong()));
                           return store.getForUpdate(tx, flowKey);
                         })
-                    .compose(stored -> acquirable(stored.orElse(null), reservation.flowId, first)))
+                    .compose(stored -> acquirable(stored.orElse(null), reservation.flowId, first))
+                    .compose(stored -> withFirstCheckpoint(tx, flowKey, stored, early)))
         .transform(
             acquired -> {
               acquiring.decrementAndGet();
@@ -1213,6 +1220,8 @@ public final class ClusterExecutor {
               boolean committed = acquired.succeeded() && token != null;
               ClusterObserver.Acquisition.Outcome outcome =
                   committed ? ClusterObserver.Acquisition.Outcome.ACQUIRED : acquisitionOutcome(acquired.cause());
+              // Only a committed acquisition's start uses it; one not committed is dropped
+              EarlyStart start = committed ? early.get() : null;
               if (round != null && committed) {
                 round.acquired.incrementAndGet();
               }
@@ -1222,12 +1231,14 @@ public final class ClusterExecutor {
                         reservation.flowId,
                         outcome,
                         Duration.ofNanos(Math.max(0, System.nanoTime() - started)),
-                        committed ? null : Transactions.unwrap(acquired.cause()));
+                        committed ? null : Transactions.unwrap(acquired.cause()),
+                        early.get() != null
+                            && (committed || outcome == ClusterObserver.Acquisition.Outcome.OUTCOME_UNKNOWN));
                 observer.call("onAcquisition", o -> o.onAcquisition(event));
               }
               if (committed && token != null) {
                 acquisitions.incrementAndGet();
-                resume(reservation, token, acquired.result());
+                resume(reservation, token, acquired.result(), start);
               } else if (acquired.cause() instanceof CommitOutcomeUnknownException && token != null) {
                 // Maybe acquired: release exactly the tentative token, then the reservation
                 reservations.uncertain(reservation, token);
@@ -1238,6 +1249,40 @@ public final class ClusterExecutor {
               return Future.succeededFuture(outcome);
             });
   }
+
+  /**
+   * {@code stored}, after writing its BEFORE_FLOW checkpoint in the acquisition's transaction {@code tx}, if it can
+   * be: the executor writes them, the Flow is SUBMITTED, and {@link FlowerPersistence#prepareStart} prepares its start,
+   * whose checkpoint the store accepts. Its start goes to {@code early}. Otherwise nothing is written, and the Flow is
+   * started as usual once acquired: a Flow that can't be reconstructed is then refused by its resume, as without this.
+   * A database error of the write fails the transaction.
+   */
+  private Future<StoredFlow> withFirstCheckpoint(
+      SqlConnection tx, long flowKey, StoredFlow stored, AtomicReference<EarlyStart> early) {
+    early.set(null);
+    if (!firstCheckpointInAcquisition || stored.status() != FlowStatus.SUBMITTED) {
+      return Future.succeededFuture(stored);
+    }
+    PreparedStart start;
+    try {
+      start = persistence.prepareStart(stored).orElse(null);
+    } catch (RuntimeException e) {
+      // E.g. it can't be reconstructed: its resume refuses it, as it would without this
+      return Future.succeededFuture(stored);
+    }
+    if (start == null || !MySqlFlowStore.acceptsFirstCheckpoint(start)) {
+      return Future.succeededFuture(stored);
+    }
+    return store.saveFirstCheckpoint(tx, flowKey, start)
+        .map(
+            version -> {
+              early.set(new EarlyStart(start, version));
+              return stored;
+            });
+  }
+
+  /** A Flow's start, and the version its BEFORE_FLOW checkpoint was written at in the acquisition's transaction. */
+  record EarlyStart(PreparedStart start, long version) {}
 
   /** Locks the Flow's resource, creating it if it's its first acquisition; empty if another executor has it. */
   private Future<OptionalLong> claim(SqlConnection tx, long flowKey, long lockId, boolean first) {
@@ -1309,7 +1354,12 @@ public final class ClusterExecutor {
     return ClusterObserver.Acquisition.Outcome.FAILED;
   }
 
-  private void resume(Reservations.Reservation reservation, OwnershipToken token, StoredFlow stored) {
+  /**
+   * Runs an acquired Flow: starts it from {@code start}, whose BEFORE_FLOW checkpoint the acquisition committed, or
+   * else resumes {@code stored}, or starts it if it's SUBMITTED.
+   */
+  private void resume(
+      Reservations.Reservation reservation, OwnershipToken token, StoredFlow stored, @Nullable EarlyStart start) {
     if (!reservations.publish(reservation, token)) {
       // Shutting down: no work starts from it
       settle(reservation, true, ClusterObserver.Release.Reason.SHUTDOWN);
@@ -1318,7 +1368,8 @@ public final class ClusterExecutor {
     ClusterExecutionContext execution = new ClusterExecutionContext(this, reservation);
     try {
       // Its end releases the Flow, or not if it finishes it
-      onExecution.accept(persistence.resume(stored, execution));
+      onExecution.accept(
+          start != null ? start.start().start(start.version(), execution) : persistence.resume(stored, execution));
     } catch (FlowResumeException e) {
       // Ended by the refusal, so released
       if (isAlreadyRunning(e)) {
@@ -1593,6 +1644,7 @@ public final class ClusterExecutor {
     private Consumer<FlowFuture<?>> onExecution = execution -> {};
     private Set<Checkpoint> checkpoints = FlowerPersistence.DEFAULT_CHECKPOINTS;
     private boolean mergeLastStepSave = true;
+    private boolean firstCheckpointInAcquisition = true;
     private Clock clock = Clock.systemUTC();
     private RetryPolicy retry = RetryPolicy.DEFAULT;
     @Nullable private Pool heartbeatPool;
@@ -1822,6 +1874,19 @@ public final class ClusterExecutor {
      */
     public Builder mergeLastStepSave(boolean value) {
       mergeLastStepSave = value;
+      return this;
+    }
+
+    /**
+     * Whether the acquisition of a Flow that never started also writes its {@code BEFORE_FLOW} checkpoint, in the
+     * same transaction, when it can: one transaction less per Flow (FIX-12C, see docs/fix-12c-design.md). The Flow
+     * then starts as usual, {@code wasResumed()} false, without saving at {@code BEFORE_FLOW} itself. Only if it's
+     * due, and no other EventProfile is attached to it, default ones included; see {@link
+     * FlowerPersistence#prepareStart}. Otherwise, or if the checkpoint can't be prepared, the acquisition is as
+     * without it. True by default: benchmarked faster on MariaDB and Galera, with fewer transactions per Flow.
+     */
+    public Builder firstCheckpointInAcquisition(boolean value) {
+      firstCheckpointInAcquisition = value;
       return this;
     }
 

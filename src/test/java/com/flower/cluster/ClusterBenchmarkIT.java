@@ -102,6 +102,10 @@ import org.junit.jupiter.api.Timeout;
  *       to prepare each anew for every execution. The creators' connections never keep any
  *   <li>{@code FLOWER_BENCHMARK_MERGE_LAST_SAVE}: {@code 1} for each Flow's final save to be made in place of step c's
  *       ({@code mergeLastStepSave}), one checkpoint less, the default as in {@link ClusterExecutor}; {@code 0} for both. The report says which
+ *   <li>{@code FLOWER_BENCHMARK_FIRST_CHECKPOINT}: {@code 1} for each Flow's {@code BEFORE_FLOW} checkpoint to be
+ *       written by its acquisition ({@code firstCheckpointInAcquisition}, FIX-12C), one transaction less, though
+ *       still a checkpoint, the default as in {@link ClusterExecutor}; {@code 0} for its own save. The report says
+ *       which
  *   <li>{@code FLOWER_BENCHMARK_OBSERVERS}: if {@code 0}, the competing executors run without observers, as every
  *       run did before them: compare the two for the observers' cost. Otherwise each has {@link
  *       BenchmarkObservers}, every module's, counting
@@ -230,6 +234,11 @@ public class ClusterBenchmarkIT {
         mergeSetting.equals("0") || mergeSetting.equals("1"),
         "FLOWER_BENCHMARK_MERGE_LAST_SAVE must be 0 or 1, not " + mergeSetting);
     boolean mergeLastSave = mergeSetting.equals("1");
+    String firstCheckpointSetting = TestDatabases.env("FLOWER_BENCHMARK_FIRST_CHECKPOINT", "1");
+    assertTrue(
+        firstCheckpointSetting.equals("0") || firstCheckpointSetting.equals("1"),
+        "FLOWER_BENCHMARK_FIRST_CHECKPOINT must be 0 or 1, not " + firstCheckpointSetting);
+    boolean firstCheckpoint = firstCheckpointSetting.equals("1");
     // The first, before step a, and the last, unless it's made in place of c's
     int checkpointsWithoutTransition = mergeLastSave ? 1 : 2;
     long leadMillis = TimeUnit.SECONDS.toMillis(intEnv("FLOWER_BENCHMARK_LEAD_SECONDS", 120));
@@ -281,6 +290,7 @@ public class ClusterBenchmarkIT {
               1,
               shuffle,
               mergeLastSave,
+              firstCheckpoint,
               0,
               0,
               pollMillis,
@@ -332,6 +342,7 @@ public class ClusterBenchmarkIT {
                 pageSize,
                 shuffle,
                 mergeLastSave,
+                firstCheckpoint,
                 acquisitionLimit,
                 refreshAfter,
                 pollMillis,
@@ -473,6 +484,11 @@ public class ClusterBenchmarkIT {
           mergeSetting);
       line(
           report,
+          "first checkpoint: %s (FLOWER_BENCHMARK_FIRST_CHECKPOINT=%s)",
+          firstCheckpoint ? "written by the acquisition, when it can be" : "the Flow's own save",
+          firstCheckpointSetting);
+      line(
+          report,
           "pick-up order within a page: %s (FLOWER_BENCHMARK_SHUFFLE=%s%s)",
           shuffle ? "random" : "due",
           shuffleSetting,
@@ -606,11 +622,16 @@ public class ClusterBenchmarkIT {
             timelineStart.epochMillis());
         line(
             report,
-            "  cross-check: committed checkpoints %d by the database, %d observed committed UPDATE and FINAL"
-                + " writes%s",
+            "  cross-check: committed checkpoints %d by the database, %d observed: committed UPDATE and FINAL"
+                + " writes, and acquisitions that wrote one%s",
             checkpoints,
             writes,
             writes == checkpoints ? "" : ": DIFFERENT");
+        line(
+            report,
+            "  first checkpoints written by acquisitions: %d of %d acquired",
+            together.sum("acquisition-first-checkpoint|ACQUIRED"),
+            acquired);
         long observedTransitions = together.sum("write-transition");
         line(
             report,
@@ -681,6 +702,7 @@ public class ClusterBenchmarkIT {
       int pageSize,
       boolean shuffle,
       boolean mergeLastSave,
+      boolean firstCheckpoint,
       int acquisitionLimit,
       int refreshAfter,
       int pollMillis,
@@ -695,6 +717,7 @@ public class ClusterBenchmarkIT {
             .pickUpPageSize(pageSize)
             .shufflePickUpPage(shuffle)
             .mergeLastStepSave(mergeLastSave)
+            .firstCheckpointInAcquisition(firstCheckpoint)
             .pollInterval(Duration.ofMillis(pollMillis))
             .sweepInterval(SWEEP_INTERVAL)
             .drainTimeout(Duration.ofSeconds(60));
@@ -749,11 +772,17 @@ public class ClusterBenchmarkIT {
     }
   }
 
-  /** Committed UPDATE and FINAL writes {@code windows} observed: each a committed checkpoint. */
-  private static long committedWrites(List<BenchmarkObservers.Window> windows) {
+  /**
+   * The committed checkpoints {@code windows} observed: committed UPDATE and FINAL writes, and acquisitions that wrote a
+   * Flow's BEFORE_FLOW checkpoint (FIX-12C). Not one whose outcome is unknown: the database counts it if it committed.
+   */
+  static long committedWrites(List<BenchmarkObservers.Window> windows) {
     long sum = 0;
     for (BenchmarkObservers.Window window : windows) {
-      sum += window.sum("write|UPDATE|COMMITTED") + window.sum("write|FINAL|COMMITTED");
+      sum +=
+          window.sum("write|UPDATE|COMMITTED")
+              + window.sum("write|FINAL|COMMITTED")
+              + window.sum("acquisition-first-checkpoint|ACQUIRED");
     }
     return sum;
   }

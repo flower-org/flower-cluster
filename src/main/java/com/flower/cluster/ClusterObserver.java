@@ -87,9 +87,19 @@ public interface ClusterObserver {
    *   <li>{@code flowId}: for logs only
    *   <li>{@code latency}: from reserving the Flow to the outcome
    *   <li>{@code failure}: why it wasn't acquired; null if it was
+   *   <li>{@code firstCheckpoint}: its transaction wrote the Flow's {@code BEFORE_FLOW} checkpoint too (see {@link
+   *       ClusterExecutor.Builder#firstCheckpointInAcquisition}), so the Flow's own save at {@code BEFORE_FLOW}
+   *       isn't made. Only if {@link Outcome#ACQUIRED}, or {@link Outcome#OUTCOME_UNKNOWN}: then the checkpoint
+   *       committed if the acquisition did
    * </ul>
    */
-  record Acquisition(String flowId, Outcome outcome, Duration latency, @Nullable Throwable failure) {
+  record Acquisition(
+      String flowId, Outcome outcome, Duration latency, @Nullable Throwable failure, boolean firstCheckpoint) {
+    /** Without a {@code BEFORE_FLOW} checkpoint: as before {@code firstCheckpoint} was reported. */
+    public Acquisition(String flowId, Outcome outcome, Duration latency, @Nullable Throwable failure) {
+      this(flowId, outcome, latency, failure, false);
+    }
+
     public enum Outcome {
       /** Acquired, and run here, unless the executor started shutting down meanwhile: then released. */
       ACQUIRED,

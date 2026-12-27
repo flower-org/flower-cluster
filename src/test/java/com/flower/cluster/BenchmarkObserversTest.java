@@ -64,6 +64,28 @@ public class BenchmarkObserversTest {
     }
   }
 
+  /**
+   * An acquisition that wrote a Flow's first checkpoint counts as a committed checkpoint, as the database counts it: in
+   * the observers' catch-up and in the cross-check. One whose outcome is unknown doesn't.
+   */
+  @Test
+  void anAcquisitionsFirstCheckpointIsACommittedCheckpoint() {
+    BenchmarkObservers observers = new BenchmarkObservers();
+    Duration latency = Duration.ofMillis(5);
+    observers.cluster.onAcquisition(
+        new ClusterObserver.Acquisition("a", ClusterObserver.Acquisition.Outcome.ACQUIRED, latency, null, true));
+    observers.cluster.onAcquisition(
+        new ClusterObserver.Acquisition("b", ClusterObserver.Acquisition.Outcome.ACQUIRED, latency, null));
+    observers.cluster.onAcquisition(
+        new ClusterObserver.Acquisition(
+            "c", ClusterObserver.Acquisition.Outcome.OUTCOME_UNKNOWN, latency, new IllegalStateException(), true));
+    BenchmarkObservers.Window window = observers.current();
+    assertEquals(1, window.sum("acquisition-first-checkpoint|ACQUIRED"));
+    assertEquals(1, window.sum("acquisition-first-checkpoint|OUTCOME_UNKNOWN"));
+    assertEquals(2, window.sum("acquisition|ACQUIRED"));
+    assertEquals(1, ClusterBenchmarkIT.committedWrites(List.of(window)));
+  }
+
   @Test
   void aHeartbeatPastItsValidityIsReportedAsSuch() {
     BenchmarkObservers observers = new BenchmarkObservers();
@@ -178,24 +200,32 @@ public class BenchmarkObserversTest {
     window.add(
         row(10_500 * ms, BenchmarkObservers.TimelineRow.Kind.STATEMENT, "HEARTBEAT|HEARTBEAT", na, na, na,
             900 * ms, 1_740 * ms, na));
-    window.add(
+    BenchmarkObservers.TimelineRow abandoned =
         row(10_510 * ms, BenchmarkObservers.TimelineRow.Kind.ABANDONED_COMPLETED, "SUCCEEDED|AFTER_DEADLINE", na,
-            na, na, na, na, 2_650 * ms));
+            na, na, na, na, 2_650 * ms);
+    // It ran, but matched no row
+    window.add(
+        new BenchmarkObservers.TimelineRow(
+            abandoned.executor(), abandoned.atNanos(), abandoned.kind(), abandoned.nodeId(), abandoned.outcome(),
+            abandoned.schedulingDelay(), abandoned.validityAtSend(), abandoned.validityAtDecision(),
+            abandoned.latency(), abandoned.checkout(), abandoned.query(), abandoned.since(), abandoned.failure(),
+            "UNMATCHED"));
 
     BenchmarkObservers.TimeAnchor anchor = new BenchmarkObservers.TimeAnchor(2 * s, 1_000_000L);
     List<String> lines = BenchmarkObservers.timelineCsv(window, anchor).lines().toList();
     assertEquals(
         List.of(
             "executor,event,node,outcome,at_ms,at_epoch_ms,start_ms,scheduling_delay_ms,validity_at_send_ms,"
-                + "validity_at_decision_ms,latency_ms,decision_lag_ms,checkout_ms,query_ms,since_ms,failure",
+                + "validity_at_decision_ms,latency_ms,decision_lag_ms,checkout_ms,query_ms,since_ms,failure,matched",
             // Sent at 3 s: its decision less the 4 s - 2.14 s of validity used; completed 10 ms before the decision
-            "bench-0,HEARTBEAT,n,SUCCEEDED,2860.000,1002860.000,1000.000,0.000,4000.000,2140.000,1850.000,10.000,,,,",
-            "bench-0,HEARTBEAT,n,ABANDONED,8000.000,1008000.000,5860.000,0.000,2140.000,0.000,2140.000,,,,,",
+            "bench-0,HEARTBEAT,n,SUCCEEDED,2860.000,1002860.000,1000.000,0.000,4000.000,2140.000,1850.000,10.000,,,,,",
+            "bench-0,HEARTBEAT,n,ABANDONED,8000.000,1008000.000,5860.000,0.000,2140.000,0.000,2140.000,,,,,,",
             // Its last successful send: the heartbeat at 3 s
-            "bench-0,LOST,n,ABANDON,8001.000,1008001.000,1000.000,,,,,,,,7001.000,",
+            "bench-0,LOST,n,ABANDON,8001.000,1008001.000,1000.000,,,,,,,,7001.000,,",
             // The abandoned attempt's statement and operation: their starts match its send
-            "bench-0,STATEMENT,n,HEARTBEAT|HEARTBEAT,8500.000,1008500.000,5860.000,,,,,,900.000,1740.000,,",
-            "bench-0,ABANDONED_COMPLETED,n,SUCCEEDED|AFTER_DEADLINE,8510.000,1008510.000,5860.000,,,,,,,,2650.000,"),
+            "bench-0,STATEMENT,n,HEARTBEAT|HEARTBEAT,8500.000,1008500.000,5860.000,,,,,,900.000,1740.000,,,",
+            "bench-0,ABANDONED_COMPLETED,n,SUCCEEDED|AFTER_DEADLINE,8510.000,1008510.000,5860.000,,,,,,,,2650.000,,"
+                + "UNMATCHED"),
         lines);
   }
 
@@ -221,7 +251,17 @@ public class BenchmarkObserversTest {
     BenchmarkObservers observers = new BenchmarkObservers("bench-1");
     observers.ephemra.onHeartbeat(heartbeat(Duration.ofSeconds(3)));
     observers.ephemra.onAbandonedHeartbeatCompleted(
-        new EphemraObserver.AbandonedHeartbeatCompleted("node", true, true, Duration.ofSeconds(4), null));
+        new EphemraObserver.AbandonedHeartbeatCompleted(
+            "node", true, EphemraObserver.AbandonedHeartbeatCompleted.Matched.MATCHED, true, Duration.ofSeconds(4),
+            null));
+    observers.ephemra.onAbandonedHeartbeatCompleted(
+        new EphemraObserver.AbandonedHeartbeatCompleted(
+            "node", true, EphemraObserver.AbandonedHeartbeatCompleted.Matched.UNMATCHED, false, Duration.ofSeconds(1),
+            null));
+    observers.ephemra.onAbandonedHeartbeatCompleted(
+        new EphemraObserver.AbandonedHeartbeatCompleted(
+            "node", false, EphemraObserver.AbandonedHeartbeatCompleted.Matched.UNAVAILABLE, true,
+            Duration.ofSeconds(5), new IllegalStateException("db")));
     observers.ephemra.onLost(
         new EphemraObserver.Lost("node", com.flower.ephemra.LossReason.ABANDON, Duration.ofSeconds(7)));
     observers.ephemra.onEstablishAttempt(
@@ -239,23 +279,35 @@ public class BenchmarkObserversTest {
         List.of(
             BenchmarkObservers.TimelineRow.Kind.HEARTBEAT,
             BenchmarkObservers.TimelineRow.Kind.ABANDONED_COMPLETED,
+            BenchmarkObservers.TimelineRow.Kind.ABANDONED_COMPLETED,
+            BenchmarkObservers.TimelineRow.Kind.ABANDONED_COMPLETED,
             BenchmarkObservers.TimelineRow.Kind.LOST,
             BenchmarkObservers.TimelineRow.Kind.ESTABLISH,
             BenchmarkObservers.TimelineRow.Kind.STATEMENT),
         rows.stream().map(BenchmarkObservers.TimelineRow::kind).toList());
     rows.forEach(row -> assertEquals("bench-1", row.executor()));
-    BenchmarkObservers.TimelineRow statement = rows.get(4);
+    BenchmarkObservers.TimelineRow statement = rows.get(6);
+    assertEquals(null, statement.matched());
     assertEquals("HEARTBEAT|HEARTBEAT|FAILED", statement.outcome());
     assertEquals("IllegalStateException", statement.failure());
     assertEquals(statement.atNanos() - 2_700_000_000L, statement.startNanos());
     assertEquals("SUCCEEDED|AFTER_DEADLINE", rows.get(1).outcome());
     assertEquals(4_000_000_000L, rows.get(1).since());
+    // Whether each updated the node's row, apart from whether it ran
+    assertEquals("MATCHED", rows.get(1).matched());
+    assertEquals("SUCCEEDED", rows.get(2).outcome());
+    assertEquals("UNMATCHED", rows.get(2).matched());
+    assertEquals("FAILED|AFTER_DEADLINE", rows.get(3).outcome());
+    assertEquals("UNAVAILABLE", rows.get(3).matched());
+    assertEquals(1, window.sum("abandoned-heartbeat-matched|MATCHED|AFTER_DEADLINE"));
+    assertEquals(1, window.sum("abandoned-heartbeat-matched|UNMATCHED"));
+    assertEquals(1, window.sum("abandoned-heartbeat-matched|UNAVAILABLE|AFTER_DEADLINE"));
     // The counts, as before
     assertEquals(1, window.sum("heartbeat|SUCCEEDED"));
     assertEquals(1, window.sum("abandoned-heartbeat-completed|SUCCEEDED|AFTER_DEADLINE"));
     assertEquals(1, window.sum("lost|ABANDON"));
     assertEquals(1, window.sum("statement-failed|HEARTBEAT|HEARTBEAT"));
-    assertEquals(10, BenchmarkObservers.Window.merged(List.of(window, window)).timeline().size());
+    assertEquals(14, BenchmarkObservers.Window.merged(List.of(window, window)).timeline().size());
     // A new window starts its timeline empty
     observers.startWindow();
     assertEquals(List.of(), observers.current().timeline());

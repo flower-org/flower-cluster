@@ -221,7 +221,9 @@ public record Heartbeat(
 /** What finally became of an abandoned attempt's database operation: one event per abandoned attempt. */
 public record AbandonedHeartbeatCompleted(
     String nodeId,
-    boolean succeeded,
+    boolean succeeded,              // the statement ran, whether or not it matched the node's row
+    Matched matched,                // MATCHED: it updated the node's row; UNMATCHED: it ran, matching no row;
+                                    // UNAVAILABLE: it failed, so no row count (or made with the old constructor)
     boolean completedAfterDeadline, // the database result arrived after the local loss deadline
     Duration sinceSent,
     @Nullable Throwable failure) {}
@@ -252,7 +254,9 @@ withheld heartbeat was never sent: it's `onHeartbeatWithheld`, not an attempt. A
 `ABANDONED` attempt's database operation isn't cancelled, and can still succeed or fail:
 `onAbandonedHeartbeatCompleted` reports that, at most once for that attempt, as a separate metric of eventual
 outcomes. Such an attempt produces two events, so the two mustn't be added up; and one whose operation hangs for
-good produces no second event at all.
+good produces no second event at all. Whether it updated the node's row is `matched`, not `succeeded`: a statement that
+ran may have matched no row. `MATCHED` is about the database only: the runtime ignores an abandoned completion, so
+the node's local membership can still expire after a `MATCHED` one.
 
 **Late, two ways.** `SUCCEEDED_PROCESSED_LATE` is a success handled after the deadline. Its `latency`, measured to
 the operation's completion, tells why: no more than `validityAtSend`, the result arrived in time and the process was

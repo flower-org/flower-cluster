@@ -99,6 +99,13 @@ creator.create(new OrderFlow(...), Instant.now().plus(Duration.ofHours(1)));  //
   over all pages; Flows acquired still run concurrently. With a limit, `refreshCandidatesAfter(k)` reads a page again
   once `k` of its candidates were tried, leaving out the Flows taken meanwhile: with a large `pickUpPageSize`,
   processes then choose among many Flows, and seldom the same. It costs more candidate queries.
+- **Starting.** By default the acquisition of a Flow that never started also writes its `BEFORE_FLOW` checkpoint, in
+  the same transaction, one transaction less: in the
+  [FIX-12C benchmark](docs/fix-12c-design.md#benchmark), throughput rose and database CPU per Flow fell on MariaDB
+  and on Galera. The Flow then starts as new, `wasResumed()` false, without its own save at `BEFORE_FLOW`.
+  `firstCheckpointInAcquisition(false)` leaves that save to the Flow. It only applies to Flows already due, with no
+  other EventProfile attached, default ones included. See
+  [flower-persistence](../flower-persistence/docs/persistence.md#saving-before_flow-before-the-start).
 - **Finishing.** By default a Flow's final save is made in place of its last step's, one transaction less: in the
   [FIX-12 benchmark](docs/transaction-fixes.md#review-checkpoint-frequency-before-p2), throughput rose and database
   CPU per Flow fell on MariaDB and on Galera. `mergeLastStepSave(false)` makes both saves. It only applies to Flows whose end has no delay, with no
