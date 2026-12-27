@@ -373,51 +373,48 @@ against source only. Recheck the templates and call order when code changes.
 
 ### Shared envelope for guarded transactions
 
-Start each guarded attempt with these three commands, then run its numbered body.
+Since FIX-11 the guard sends its statements as few queries, several statements
+each: a failed statement ends its query, so what follows it never runs. Start
+each guarded attempt with one query, then run its numbered body.
 
 ```sql
--- Keep later writes uncommitted even if the server silently rolls back the transaction.
-SET autocommit = 0;
-
--- Start the explicit transaction through Vert.x.
-BEGIN;
-
--- Mark this transaction so a hidden rollback can be detected before commit.
-SAVEPOINT flower_tx_guard;
+-- One query. Autocommit off keeps later writes uncommitted even if the server
+-- silently rolls back the transaction; the savepoint marks it, so a hidden
+-- rollback can be detected before commit.
+SET autocommit = 0; BEGIN; SAVEPOINT flower_tx_guard;
 ```
 
-On success, finish with these commands.
+On success, finish with two queries.
 
 ```sql
--- Check that the original transaction survived. A rollback would have erased this marker.
-RELEASE SAVEPOINT flower_tx_guard;
-
--- Commit the verified transaction immediately after releasing the guard.
-COMMIT;
+-- One query: the guard's check, then the COMMIT, nothing in between. If the
+-- release fails (1305 after a hidden rollback, or a conflict reported to it),
+-- the COMMIT never runs. No reply at all leaves the outcome unknown.
+RELEASE SAVEPOINT flower_tx_guard; COMMIT;
 
 -- Restore the pooled session's default mode after the commit succeeds.
 SET autocommit = 1;
 ```
 
-On ordinary body failure, including a lost claim, stop the
-body immediately and use this sequence instead.
+On ordinary body failure, including a lost claim, stop the body immediately and
+send this query instead.
 
 ```sql
--- Ask Vert.x to roll back the failed attempt.
-ROLLBACK;
-
--- Confirm rollback directly on the session even if the driver's rollback failed.
-ROLLBACK;
-
--- Restore autocommit only after the server acknowledges the cleanup rollback.
-SET autocommit = 1;
+-- Roll back; autocommit is restored only if the ROLLBACK succeeded, as a
+-- failed statement ends the query.
+ROLLBACK; SET autocommit = 1;
 ```
 
-The first rollback asks the driver to end the transaction. The second confirms
-cleanup on the connection. If cleanup cannot be confirmed, the guard attempts
-to discard the connection and does not return it to the pool.
-A lost commit acknowledgement can leave the outcome unknown. A later rollback
-cannot undo an already committed transaction.
+If the server refuses it, e.g. with a Galera conflict still to be reported,
+which fails the `ROLLBACK`, the guard sends the query once more. If cleanup
+still cannot be confirmed, the guard attempts to discard the connection and
+does not return it to the pool. A lost commit acknowledgement can leave the
+outcome unknown. A later rollback cannot undo an already committed transaction.
+
+So a transaction that commits costs three round trips besides its body, and one
+that rolls back two; before FIX-11, six each. The body runs on a connection of
+the guard's: once it has ended, anything it executes is refused, and closing it
+fails the transaction.
 
 ### 1. Submit a Flow · standalone
 

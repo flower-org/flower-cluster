@@ -196,10 +196,9 @@ class ReleaseStatementsTest {
     assertEquals(ClusterObserver.Release.Outcome.RELEASED, release.outcome());
     assertEquals(2, release.attempts());
     assertEquals(Map.of(ClusterObserver.RetryReason.DEADLOCK_OR_CERTIFICATION, 1), release.retries());
-    // The guard's ROLLBACK on the failure, then the transaction's
+    // The guard's ROLLBACK on the failure, in the query restoring autocommit
     assertEquals(
-        List.of("BEGIN", "RELEASE", "ROLLBACK", "ROLLBACK", "BEGIN", "RELEASE", "COMMIT"),
-        releaseStatements().subList(0, 7));
+        List.of("BEGIN", "RELEASE", "ROLLBACK", "BEGIN", "RELEASE", "COMMIT"), releaseStatements().subList(0, 6));
     assertEquals(parametersOfRelease(0).deepToString(), parametersOfRelease(1).deepToString(), "the same token");
     assertEquals(
         List.of(TransactionEvent.Outcome.ROLLED_BACK, TransactionEvent.Outcome.COMMITTED),

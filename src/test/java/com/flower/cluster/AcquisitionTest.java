@@ -209,7 +209,10 @@ public class AcquisitionTest {
     return statements.subList(statements.indexOf("SAVEPOINT flower_tx_guard") + 1, statements.indexOf("ROLLBACK"));
   }
 
-  /** The guard sends a second ROLLBACK, confirming the first before it restores autocommit: the two as one. */
+  /**
+   * The statements, a second ROLLBACK in a row as one: the guard before FIX-11 sent one confirming Vert.x's, the
+   * baseline still does.
+   */
   private List<String> withoutConfirmedRollback() {
     List<String> once = new ArrayList<>();
     for (String statement : statements) {
@@ -252,7 +255,16 @@ public class AcquisitionTest {
         (proxy, method, args) -> {
           switch (method.getName()) {
             case "query":
-              statements.add((String) args[0]);
+              // The guard's queries hold several statements (FIX-11): each recorded on its own
+              for (String part : ((String) args[0]).split(";")) {
+                String statement = part.strip();
+                statements.add(statement);
+                if (statement.equals("BEGIN")) {
+                  inTransaction = true;
+                } else if (statement.equals("COMMIT") || statement.equals("ROLLBACK")) {
+                  inTransaction = false;
+                }
+              }
               return reply(Query.class, List.of(), 0);
             case "preparedQuery":
               return prepared((String) args[0]);

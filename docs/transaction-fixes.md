@@ -1,6 +1,6 @@
 # Transaction overhead reduction — proposed fix backlog
 
-**Status — backlog approved in review. FIX-01, FIX-02, FIX-13, FIX-04, FIX-05, FIX-14, FIX-03, FIX-06, FIX-12, FIX-12C and FIX-07 are done.**
+**Status — backlog approved in review. FIX-01, FIX-02, FIX-13, FIX-04, FIX-05, FIX-14, FIX-03, FIX-06, FIX-12, FIX-12C, FIX-07 and FIX-11 are done.**
 See the [engineering notes](notes.md) for trade-offs and the
 [transaction inventory](transactions.md) for current SQL and operation numbers.
 
@@ -25,7 +25,7 @@ Savings are estimated uncached round trips unless stated otherwise.
 | FIX-08 | P2 | Release all holdings with one UPDATE during node cleanup (11–12). | 8 per cleanup with holdings |
 | FIX-09 | P2 | Bound memory used to track attempted Flow keys during candidate refresh (2). | Memory stability |
 | FIX-10b | P2 | Change discovery only if FIX-10a supports it and FIX-09 is complete (2). | Depends on measurements |
-| FIX-11 | P3 | Review remaining outer transaction guard overhead. | To assess |
+| FIX-11 | P3 | **Done, option B; contended throughput +13% on PXC: [fix-11-design.md](fix-11-design.md).** The guard's statements packed into three queries a commit, two a rollback. | 12 per Flow, warm (34 → 22) |
 
 ## Acceptance criteria
 
@@ -174,6 +174,55 @@ below has A off.
 
 ### Rare paths and follow-up work
 
+- **Open design review — overlapping step execution after membership loss.**
+  See [Flow abort and shutdown](#flow-abort-and-shutdown) for the proposed
+  policy shared with graceful shutdown.
+  `ClusterExecutor.NodeListener.onLost` stops new claims under the lost node ID.
+  If cleanup releases a Flow while executor A is still in a step, B can acquire
+  it and run the same step from the last checkpoint. The ownership fence rejects
+  A's stale save, but cannot undo an external request. In the FIX-11 PXC runs
+  N1S and C3S, two nodes lost membership in each run. All four local cleanup
+  transactions rolled back with 1213. Both runs finished all 2,000 Flows
+  without repeated steps. They motivated the question and did not demonstrate
+  overlap.
+  - Let the executor initiate aborts. On loss, revoke a signal tied to the
+    old node instance. Check it again when a pending acquisition commits,
+    before starting or resuming a Flow. The executor could also refuse stale
+    local saves before issuing SQL. That alone would leave work between
+    checkpoints running. For a stop before the next step, have Flower check
+    the signal before dispatch. Keep the database fence in either design.
+  - Proposed policy for `@FlowType.abortOnMembershipLoss`:
+    - `EXECUTOR_DEFAULT` (default) follows the executor's
+      `abortOnMembershipLoss(boolean)` setting, initially `false` for compatibility.
+    - `YES` enables automatic abort for this Flow type regardless of the executor setting.
+    - `NO` disables automatic abort for this Flow type regardless of the executor setting.
+    Test all six combinations. The database fence applies in every case.
+  - When automatic abort is enabled, stop scheduling the old execution
+    at the next safe boundary, including after a delay or asynchronous return.
+    Abort only that local attempt. Leave the durable Flow resumable from the
+    last committed checkpoint. Never turn ownership loss into a terminal
+    `FAILED` write. Cancelling the copy from `FlowFuture.getFuture()` cannot
+    stop a Flow.
+  - Proposed system parameter: `@FlowAbortNotifier` gives a running step a
+    read-only signal for this execution. Allow polling before external work
+    and registering a callback to cancel a pending request. Signal once,
+    include the reason, notify late subscribers immediately and never block
+    the membership callback. Consider allowing notification alone even when
+    automatic stopping is disabled.
+  - Alternatives: configure the policy by Flow type on the executor for
+    deployments that cannot edit Flow classes, or expose a local abort event
+    for cleanup and metrics. Define inheritance, child Flow behaviour and
+    races with a final save that already committed. Avoid interrupting shared
+    worker threads.
+  - Evaluate stopping new steps and requesting cooperative cancellation of work
+    owned by the lost node ID, including claims still completing. Leave a
+    rejoined node's work alone. Keep fencing and recovery independent of whether
+    the old process responds. Document idempotency or destination-side fencing
+    for external effects that can outlive cancellation.
+  - In a two-executor test, hold A inside a step, let cleanup commit and B
+    acquire, then record whether B enters the same step before A exits. Resume A
+    and verify its stale write fails and B finishes. Cover a paused A that
+    cannot receive cancellation and a failed local cleanup followed by voter cleanup.
 - **FIX-07.** Verify generation advancement and safe retries after a lost
   acknowledgement and reacquisition, and the four Galera race winners. A
   release with nothing to release now commits empty. Autocommit is deferred: it
@@ -187,8 +236,58 @@ below has A off.
   FIX-10a shows a reason to change discovery. Retain a cursor fallback for
   blocked candidates. Retrying a previously attempted Flow cannot count as
   progress. Evaluate database sampling separately.
-- **FIX-11.** Document the failure each guard command prevents and the tests
-  needed before changing it. This task is a design review.
+- **FIX-11.** Done with option B: the guard's statements packed into few
+  queries, the body on a guarded connection. Option C is deferred.
+
+### Flow abort and shutdown
+
+Design proposal only. Today `Flower.shutdownScheduler()` and
+`ClusterExecutor.drain()` stop their schedulers with `shutdownNow()`.
+Keep the existing `ClusterExecutor.shutdown()` contract for compatibility.
+
+Core Flower would provide one way to abort a local execution. The executor
+decides when to request it. Use the same policy values for two independent
+`@FlowType` settings, `abortOnShutdown` and `abortOnMembershipLoss`.
+
+| Value | Graceful shutdown | Membership loss |
+|---|---|---|
+| `EXECUTOR_DEFAULT` (default) | Follow the executor's `abortOnShutdown(boolean)` | Follow the executor's `abortOnMembershipLoss(boolean)` |
+| `YES` | Request abort when shutdown begins | Request abort when this execution's node loses membership |
+| `NO` | Allow completion during the grace period | Leave the running step alone. Ownership checks still apply. |
+
+For example, a Flow can finish during a planned shutdown and stop promptly
+when its executor loses membership by choosing `NO` for shutdown and `YES`
+for membership loss.
+
+| Proposed executor method | Behaviour |
+|---|---|
+| `shutdownGracefully(Duration timeout)` | Stop accepting work. Request abort for opted-in executions. Keep the scheduler and heartbeats running while the others finish. At the deadline, switch to immediate shutdown for all remaining executions. |
+| `shutdownNow()` | Stop accepting work and request abort for every remaining execution, overriding both policy values. Skip the grace period. |
+
+Both methods return `CompletableFuture<Void>`. The grace period limits time
+allowed for normal execution. Both paths still stop the scheduler, settle
+pending claims, release outstanding ownership and close membership before
+reporting successful shutdown. Keep the database pool available for cleanup.
+An immediate request during graceful shutdown ends the wait without starting
+a second cleanup.
+
+Membership loss uses the same abort mechanism with a narrower scope. Stop
+claims under the lost node ID immediately. Apply the membership policy only
+to that instance's executions, even if the executor has already rejoined.
+Do not wait for a grace period before cleanup or stop the shared scheduler.
+If membership is lost during graceful shutdown, apply the loss policy to
+the remaining work without extending the shutdown deadline.
+
+An abort signals `@FlowAbortNotifier` once with the reason, cancels pending
+delays and prevents late continuations from dispatching another step.
+Running application code must cooperate. Complete the local execution with
+`FlowAbortedException` and preserve the last durable checkpoint for recovery.
+An already committed final save stands. Keep ownership fencing in every mode.
+
+Test both executor defaults against all three values for each trigger,
+including a delayed step, an outstanding asynchronous call, a claim that
+commits during shutdown, timeout escalation, repeated requests, membership
+loss during the grace period and rejoining under a new node ID.
 
 ## Cost model
 
@@ -209,8 +308,8 @@ changes. Measure throughput independently of these protocol estimates.
 
 ## Review and execution
 
-Start with the baseline once authorized. FIX-11 is a design
-review. Its implementation requires a separate decision.
+Start with the baseline once authorized. FIX-11's design was reviewed, and
+option B authorized separately.
 
 After approval, keep each change independently reviewable. Include regression
 tests and affected documentation. Preserve ownership fencing, recovery and
