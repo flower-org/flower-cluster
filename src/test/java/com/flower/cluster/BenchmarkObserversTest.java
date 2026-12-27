@@ -260,6 +260,10 @@ public class BenchmarkObserversTest {
             null));
     observers.ephemra.onAbandonedHeartbeatCompleted(
         new EphemraObserver.AbandonedHeartbeatCompleted(
+            "node", true, EphemraObserver.AbandonedHeartbeatCompleted.Matched.MATCHED, true, false,
+            Duration.ofMillis(3_500), null));
+    observers.ephemra.onAbandonedHeartbeatCompleted(
+        new EphemraObserver.AbandonedHeartbeatCompleted(
             "node", false, EphemraObserver.AbandonedHeartbeatCompleted.Matched.UNAVAILABLE, true,
             Duration.ofSeconds(5), new IllegalStateException("db")));
     observers.ephemra.onLost(
@@ -281,12 +285,13 @@ public class BenchmarkObserversTest {
             BenchmarkObservers.TimelineRow.Kind.ABANDONED_COMPLETED,
             BenchmarkObservers.TimelineRow.Kind.ABANDONED_COMPLETED,
             BenchmarkObservers.TimelineRow.Kind.ABANDONED_COMPLETED,
+            BenchmarkObservers.TimelineRow.Kind.ABANDONED_COMPLETED,
             BenchmarkObservers.TimelineRow.Kind.LOST,
             BenchmarkObservers.TimelineRow.Kind.ESTABLISH,
             BenchmarkObservers.TimelineRow.Kind.STATEMENT),
         rows.stream().map(BenchmarkObservers.TimelineRow::kind).toList());
     rows.forEach(row -> assertEquals("bench-1", row.executor()));
-    BenchmarkObservers.TimelineRow statement = rows.get(6);
+    BenchmarkObservers.TimelineRow statement = rows.get(7);
     assertEquals(null, statement.matched());
     assertEquals("HEARTBEAT|HEARTBEAT|FAILED", statement.outcome());
     assertEquals("IllegalStateException", statement.failure());
@@ -297,8 +302,13 @@ public class BenchmarkObserversTest {
     assertEquals("MATCHED", rows.get(1).matched());
     assertEquals("SUCCEEDED", rows.get(2).outcome());
     assertEquals("UNMATCHED", rows.get(2).matched());
-    assertEquals("FAILED|AFTER_DEADLINE", rows.get(3).outcome());
-    assertEquals("UNAVAILABLE", rows.get(3).matched());
+    // One that renewed the instance
+    assertEquals("SUCCEEDED", rows.get(3).outcome());
+    assertEquals("MATCHED|RENEWED", rows.get(3).matched());
+    assertEquals("FAILED|AFTER_DEADLINE", rows.get(4).outcome());
+    assertEquals("UNAVAILABLE", rows.get(4).matched());
+    assertEquals(1, window.sum("abandoned-heartbeat-renewed"));
+    assertEquals(1, window.sum("abandoned-heartbeat-matched|MATCHED"));
     assertEquals(1, window.sum("abandoned-heartbeat-matched|MATCHED|AFTER_DEADLINE"));
     assertEquals(1, window.sum("abandoned-heartbeat-matched|UNMATCHED"));
     assertEquals(1, window.sum("abandoned-heartbeat-matched|UNAVAILABLE|AFTER_DEADLINE"));
@@ -307,7 +317,7 @@ public class BenchmarkObserversTest {
     assertEquals(1, window.sum("abandoned-heartbeat-completed|SUCCEEDED|AFTER_DEADLINE"));
     assertEquals(1, window.sum("lost|ABANDON"));
     assertEquals(1, window.sum("statement-failed|HEARTBEAT|HEARTBEAT"));
-    assertEquals(14, BenchmarkObservers.Window.merged(List.of(window, window)).timeline().size());
+    assertEquals(16, BenchmarkObservers.Window.merged(List.of(window, window)).timeline().size());
     // A new window starts its timeline empty
     observers.startWindow();
     assertEquals(List.of(), observers.current().timeline());

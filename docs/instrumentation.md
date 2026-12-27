@@ -224,7 +224,10 @@ public record AbandonedHeartbeatCompleted(
     boolean succeeded,              // the statement ran, whether or not it matched the node's row
     Matched matched,                // MATCHED: it updated the node's row; UNMATCHED: it ran, matching no row;
                                     // UNAVAILABLE: it failed, so no row count (or made with the old constructor)
-    boolean completedAfterDeadline, // the database result arrived after the local loss deadline
+    boolean renewed,                // it renewed the instance locally, from its send: MATCHED, abandoned (not
+                                    // closed), and handled while the instance was current and within its deadline
+                                    // as it stood then
+    boolean completedAfterDeadline, // the database result arrived after the local loss deadline that stood at send
     Duration sinceSent,
     @Nullable Throwable failure) {}
 
@@ -255,8 +258,15 @@ withheld heartbeat was never sent: it's `onHeartbeatWithheld`, not an attempt. A
 `onAbandonedHeartbeatCompleted` reports that, at most once for that attempt, as a separate metric of eventual
 outcomes. Such an attempt produces two events, so the two mustn't be added up; and one whose operation hangs for
 good produces no second event at all. Whether it updated the node's row is `matched`, not `succeeded`: a statement that
-ran may have matched no row. `MATCHED` is about the database only: the runtime ignores an abandoned completion, so
-the node's local membership can still expire after a `MATCHED` one.
+ran may have matched no row. `MATCHED` is about the database only; `renewed` says whether it also renewed the
+instance locally. A `MATCHED` completion handled after the deadline, or once the instance was lost, renews nothing:
+expiry is final.
+
+The two flags measure against different deadlines. `completedAfterDeadline` uses the deadline that stood when the
+attempt was sent; `renewed` uses the one standing when its result is handled, which an earlier attempt's late
+success may have moved meanwhile. So an attempt can be both: e.g. a heartbeat abandoned at `H` updates the row
+shortly before the deadline and renews the instance, while its retry, sent before that and slow too, completes past
+the deadline it was sent under, yet within the renewed one.
 
 **Late, two ways.** `SUCCEEDED_PROCESSED_LATE` is a success handled after the deadline. Its `latency`, measured to
 the operation's completion, tells why: no more than `validityAtSend`, the result arrived in time and the process was

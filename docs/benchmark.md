@@ -187,8 +187,11 @@ Both pool size and heartbeat isolation changed in this comparison.
   none, `UNAVAILABLE` if it failed; its `outcome`, `SUCCEEDED` or `FAILED`, says only whether it ran.
   The counts add `abandoned-heartbeat-matched|<matched>[|AFTER_DEADLINE]`. Runs before this have no
   `matched` column, and can't tell whether an abandoned heartbeat that succeeded updated its node's
-  row. `MATCHED` is the database's side only: the runtime ignores abandoned completions, so the node's
-  local membership can still expire after one.
+  row. `MATCHED` is the database's side only. Since abandoned successes renew the instance, `matched`
+  reads `MATCHED|RENEWED` for one that did, and the counts add `abandoned-heartbeat-renewed`. One
+  handled after the deadline, or once the instance was lost, renews nothing. `AFTER_DEADLINE` is
+  against the deadline that stood at its send, `RENEWED` against the one when it completed, which an
+  earlier abandoned success may have moved: a row can show both.
 
 ## Capacity 200 with production and stress timings
 

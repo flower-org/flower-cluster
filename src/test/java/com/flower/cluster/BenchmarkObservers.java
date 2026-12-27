@@ -122,7 +122,7 @@ final class BenchmarkObservers {
               new TimelineRow(executor, at, TimelineRow.Kind.ABANDONED_COMPLETED, event.nodeId(),
                   (event.succeeded() ? "SUCCEEDED" : "FAILED") + (event.completedAfterDeadline() ? "|AFTER_DEADLINE" : ""),
                   NA, NA, NA, NA, NA, NA, event.sinceSent().toNanos(), failure(event.failure()),
-                  event.matched().toString()));
+                  event.matched() + (event.renewed() ? "|RENEWED" : "")));
           w.count(
               "abandoned-heartbeat-completed|" + (event.succeeded() ? "SUCCEEDED" : "FAILED")
                   + (event.completedAfterDeadline() ? "|AFTER_DEADLINE" : ""));
@@ -130,6 +130,10 @@ final class BenchmarkObservers {
           w.count(
               "abandoned-heartbeat-matched|" + event.matched()
                   + (event.completedAfterDeadline() ? "|AFTER_DEADLINE" : ""));
+          // Whether that renewed the instance: one too late, or for a lost instance, doesn't
+          if (event.renewed()) {
+            w.count("abandoned-heartbeat-renewed");
+          }
         }
 
         @Override
