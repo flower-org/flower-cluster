@@ -209,6 +209,8 @@ public final class ClusterExecutor {
   private final Consumer<FlowFuture<?>> onExecution;
   /** Pick-up rounds completed, for tests: that rounds ran while something was held. */
   private final AtomicLong pickUpRounds = new AtomicLong();
+  /** The most keys a round with pages read again remembered at once: see {@link RoundCandidates}. */
+  private final AtomicInteger peakRemembered = new AtomicInteger();
   private final AtomicBoolean sweeping = new AtomicBoolean();
   /** Guards starting against shutting down: {@link #shuttingDown} and {@link #ephemeralNode}. */
   private final Object lifecycle = new Object();
@@ -906,6 +908,11 @@ public final class ClusterExecutor {
     final AtomicInteger peakAcquiring = new AtomicInteger();
   }
 
+  /** For tests: the most keys a round with pages read again remembered at once, over every round so far. */
+  int peakRemembered() {
+    return peakRemembered.get();
+  }
+
   /** How many pick-up rounds have completed, each having read candidates and tried to acquire them. */
   long pickUpRounds() {
     return pickUpRounds.get();
@@ -964,9 +971,16 @@ public final class ClusterExecutor {
   /**
    * The candidates of a round with a limit, a page at a time: each page after the last, once that's used up. With
    * {@link Builder#refreshCandidatesAfter}, a page ends once that many of its candidates were tried, and if it has
-   * more, it's read again, from where it started: those left are in it again, but for the Flows taken since. Those
-   * this round tried are left out: one lost to a transaction that hasn't committed yet still looks free. So every page
-   * read again has fewer left to try, and the round goes on to the next.
+   * more, it's read again, from where it started: those left are in it again, but for the Flows taken since, and with
+   * those that became due.
+   *
+   * <p>A key tried is left out of the reads after it for as long as it's in every one of them: one lost to a
+   * transaction that hasn't committed yet still looks free. Once a read doesn't have it, it's forgotten, so what's
+   * remembered is never more than a page (FIX-09). If it comes back, it may be tried again; that's no progress.
+   *
+   * <p>So that the round moves on, whatever comes and goes: once {@link #pickUpPageSize} candidates were tried since
+   * the round reached its cursor, reads again included, the page as last read is used up without reading it again,
+   * and the next is read after its last row. Then the count starts over.
    *
    * <p>Used by one thread at a time, as {@link AcquisitionWindow} does.
    */
@@ -978,10 +992,15 @@ public final class ClusterExecutor {
     private Iterator<Row> rest = Collections.emptyIterator();
     /** The next of {@link #rest}, looked at already. */
     @Nullable private Row next;
-    /** How many of the page's were tried. */
+    /** How many of the page's were tried, since it was last read. */
     private int attempts;
-    /** The keys tried in this round; none kept unless pages are read again. */
-    private final Set<Long> tried = new HashSet<>();
+    /** How many were tried since the round reached its cursor ({@link #before}), in every read from it. */
+    private int attemptsAtCursor;
+    /**
+     * The keys tried in this round that are in every read since: at most a page. Kept only if pages are read again;
+     * otherwise always empty.
+     */
+    private Set<Long> tried = new HashSet<>();
 
     RoundCandidates(@Nullable RoundTracking round) {
       this.round = round;
@@ -996,10 +1015,12 @@ public final class ClusterExecutor {
           return null;
         }
         before = current;
+        attemptsAtCursor = 0;
       }
       return readPage(before)
           .map(
               read -> {
+                forgetAllBut(read);
                 page = read;
                 rest = read.candidates.iterator();
                 next = null;
@@ -1015,13 +1036,34 @@ public final class ClusterExecutor {
     void attempted(Row row) {
       attempts++;
       if (refreshCandidatesAfter != Builder.NO_REFRESH) {
+        attemptsAtCursor++;
         tried.add(row.getLong("flow_key"));
+        peakRemembered.accumulateAndGet(tried.size(), Math::max);
       }
+    }
+
+    /** Forgets the keys tried that {@code read} doesn't have: one pass over it, whatever was tried. */
+    private void forgetAllBut(Page read) {
+      if (tried.isEmpty()) {
+        return;
+      }
+      Set<Long> kept = new HashSet<>();
+      for (Row row : read.candidates) {
+        long key = row.getLong("flow_key");
+        if (tried.contains(key)) {
+          kept.add(key);
+        }
+      }
+      tried = kept;
     }
 
     @Override
     public boolean hasNext() {
-      return (refreshCandidatesAfter == Builder.NO_REFRESH || attempts < refreshCandidatesAfter) && hasLeft();
+      // Once the cursor's budget is spent, the page is used up as last read: no more reading it again
+      return (refreshCandidatesAfter == Builder.NO_REFRESH
+              || attempts < refreshCandidatesAfter
+              || attemptsAtCursor >= pickUpPageSize)
+          && hasLeft();
     }
 
     @Override
@@ -1828,8 +1870,14 @@ public final class ClusterExecutor {
      *
      * <p>With a large {@link #pickUpPageSize} and {@link #shufflePickUpPage}, executors choose among many Flows, so
      * seldom the same, and seldom one that's taken already. The cost is more candidate queries, about one for each
-     * {@code value} tried, and each finds and sorts all the Flows due: measure it with your own backlog. Changes only
-     * what's tried, not how a Flow is acquired and owned. A Flow is tried once a round, as without it.
+     * {@code value} tried; each reads the first rows of each FlowType and status from the due index (FIX-14), so it
+     * costs more with more FlowTypes and a larger page, not with more Flows due: measure it with your own workload.
+     * Changes only what's tried, not how a Flow is acquired and owned.
+     *
+     * <p>A Flow is tried at most once while its key is in every read of the round's pages after it was tried. Once a
+     * read doesn't have it, it may be tried again if it comes back: that's no progress. What's remembered is never
+     * more than a page. Once {@link #pickUpPageSize} candidates were tried from one cursor, reads again included, the
+     * page is used up as last read, and the round moves on to the next: so it always moves through the pages.
      */
     public Builder refreshCandidatesAfter(int value) {
       refreshCandidatesAfter = requirePositive(value, "refreshCandidatesAfter");

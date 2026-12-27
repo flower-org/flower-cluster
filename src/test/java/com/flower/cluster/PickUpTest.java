@@ -26,7 +26,9 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -128,6 +130,9 @@ public class PickUpTest {
 
     @AfterEach
     void shutDown() throws Exception {
+      // No more candidates: a round that wouldn't end by itself, as one that never moves on, ends once they're failed
+      database.onPage = () -> {};
+      database.candidates = List.of();
       database.failAcquisitions();
       for (ClusterExecutor executor : executors) {
         executor.shutdown().get(30, TimeUnit.SECONDS);
@@ -630,6 +635,170 @@ public class PickUpTest {
       assertTried(flowIds(1, 10), inOrder(flowIds(1, 4), flowIds(5, 8), flowIds(9, 10)));
     }
 
+    // ---------------- What a round reading again remembers, and that it moves on (FIX-09) ----------------
+
+    /** Fails the round's acquisitions as they start, at most {@code most}: for a round that may not end by itself. */
+    private void failUpTo(int most) {
+      for (int i = 0; i < most && !database.checkouts.isEmpty(); i++) {
+        database.failAcquisition(0);
+      }
+    }
+
+    /**
+     * Two Flows take turns being free and owned elsewhere, a third always free: [1, 3], [2, 3], [1, 3]... Forgotten
+     * once out of a read, the first two could be tried in turn for ever. The cursor's budget, a page's worth of
+     * attempts, makes the round try the third, and move on.
+     */
+    @Test
+    void aFlowAlwaysFreeIsTriedThoughOthersComeAndGo() {
+      List<Candidate> odd = List.of(new Candidate(1, DUE.plusSeconds(1)), new Candidate(3, DUE.plusSeconds(3)));
+      List<Candidate> even = List.of(new Candidate(2, DUE.plusSeconds(2)), new Candidate(3, DUE.plusSeconds(3)));
+      int[] reads = {0};
+      database.onPage = () -> database.candidates = reads[0]++ % 2 == 0 ? odd : even;
+      ClusterExecutor executor = refreshing(1, 1, 100, 2);
+      executor.pickUp(() -> NODE);
+      failUpTo(100);
+      assertTrue(tried().contains("flow-3"), "never tried: " + tried());
+      assertTrue(database.pages.contains("after 3"), "never moved on: " + database.pages);
+      assertEquals(1, executor.pickUpRounds(), "ended");
+      assertTrue(executor.peakRemembered() <= 2, String.valueOf(executor.peakRemembered()));
+    }
+
+    /**
+     * The first page replenished with each read, by a Flow due before all the others, the one before it taken
+     * elsewhere meanwhile; every acquisition lost. Each read has one new to try, so without the cursor's budget the
+     * round would try them for ever. It still moves past the page, and through the rest, remembering no more than a
+     * page at any time.
+     */
+    @Test
+    void aReplenishedFirstPageIsLeftBehindAndLittleIsRemembered() {
+      database.candidates(20, i -> DUE.plusSeconds(i));
+      List<Candidate> backlog = database.candidates;
+      long[] arrivals = {1_000};
+      database.onPage =
+          () -> {
+            List<Candidate> page = new ArrayList<>();
+            // Due earlier than any yet: first in the first page. The last arrival is gone, taken elsewhere
+            page.add(new Candidate(arrivals[0], DUE.minusSeconds(arrivals[0])));
+            arrivals[0]++;
+            page.addAll(backlog);
+            database.candidates = page;
+          };
+      ClusterExecutor executor = refreshing(1, 1, 100, 5);
+      executor.pickUp(() -> NODE);
+      failUpTo(10_000);
+      assertEquals(1, executor.pickUpRounds(), "ended");
+      assertTrue(database.pages.stream().anyMatch(page -> page.startsWith("after")), database.pages.toString());
+      assertTrue(tried().containsAll(flowIds(6, 20)), "the rest, after the first page: " + tried());
+      assertTrue(executor.peakRemembered() <= 5, String.valueOf(executor.peakRemembered()));
+    }
+
+    /**
+     * {@link #aReplenishedFirstPageIsLeftBehindAndLittleIsRemembered}'s round, in due order, cursor by cursor: at
+     * each, a page's worth of attempts, one a read, then the rest of the page as last read, untried; the budget starts
+     * over at the next. The first page has a new Flow each read: five reads, five of them tried, then its other four.
+     * The pages after it don't change: five reads, five tried. The last has one.
+     */
+    @Test
+    void eachCursorGetsAPagesWorthOfAttemptsAndThenTheRestOfItsPage() {
+      org.junit.jupiter.api.Assumptions.assumeFalse(shuffle, "the order decides what's left of a page");
+      database.candidates(20, i -> DUE.plusSeconds(i));
+      List<Candidate> backlog = database.candidates;
+      long[] arrivals = {1_000};
+      database.onPage =
+          () -> {
+            List<Candidate> page = new ArrayList<>();
+            page.add(new Candidate(arrivals[0], DUE.minusSeconds(arrivals[0])));
+            arrivals[0]++;
+            page.addAll(backlog);
+            database.candidates = page;
+          };
+      ClusterExecutor executor = refreshing(1, 1, 100, 5);
+      executor.pickUp(() -> NODE);
+      failUpTo(1_000);
+      assertEquals(1, executor.pickUpRounds(), "ended");
+      Map<String, Long> reads = counted(database.pages);
+      Map<String, Long> attempts = counted(database.attemptedAt);
+      Map<String, Long> expectedReads = new LinkedHashMap<>();
+      Map<String, Long> expectedAttempts = new LinkedHashMap<>();
+      for (String cursor : List.of("first", "after 4", "after 9", "after 14", "after 19")) {
+        boolean last = cursor.equals("after 19");
+        expectedReads.put(cursor, last ? 1L : 5L);
+        expectedAttempts.put(cursor, last ? 1L : cursor.equals("first") ? 9L : 5L);
+      }
+      assertEquals(expectedReads, reads, "reads per cursor");
+      assertEquals(expectedAttempts, attempts, "attempts per cursor");
+    }
+
+    /** How many times each of {@code values} occurs, in the order each first does. */
+    private Map<String, Long> counted(List<String> values) {
+      Map<String, Long> counts = new LinkedHashMap<>();
+      for (String value : values) {
+        counts.merge(value, 1L, Long::sum);
+      }
+      return counts;
+    }
+
+    /**
+     * The budget spent while acquisitions are outstanding: the page as last read is used up within the limit, those
+     * outstanding skipped, and the round moves on; each tried once, as the backlog doesn't change.
+     */
+    @Test
+    void aSpentBudgetKeepsTheLimitAndSkipsThoseOutstanding() {
+      database.candidates(9, i -> DUE.plusSeconds(i));
+      ClusterExecutor executor = refreshing(1, 2, 100, 3);
+      executor.pickUp(() -> NODE);
+      while (!database.checkouts.isEmpty()) {
+        assertTrue(database.checkouts.size() <= 2, "over the limit");
+        database.failAcquisition(0);
+      }
+      assertEquals(1, executor.pickUpRounds());
+      assertEquals(new HashSet<>(flowIds(1, 9)), new HashSet<>(tried()));
+      assertEquals(9, tried().size(), "tried twice: " + tried());
+      assertTrue(peakAcquiring() <= 2);
+      assertTrue(executor.peakRemembered() <= 3, String.valueOf(executor.peakRemembered()));
+    }
+
+    /** A large page that doesn't change: read again as before, each tried once, the budget spent as it's used up. */
+    @Test
+    void aLargeStablePageIsReadAgainAsBefore() {
+      database.candidates(50, i -> DUE.plusSeconds(i));
+      ClusterExecutor executor = refreshing(5, 1, 100, 50);
+      executor.pickUp(() -> NODE);
+      database.failAcquisitions();
+      List<String> pages = new ArrayList<>(Collections.nCopies(10, "first"));
+      pages.add("after 50");
+      assertEquals(pages, database.pages);
+      assertEquals(new HashSet<>(flowIds(1, 50)), new HashSet<>(tried()));
+      assertEquals(50, tried().size());
+      assertTrue(executor.peakRemembered() <= 50);
+    }
+
+    /** A Flow that leaves the page and comes back is tried again: forgotten once a read didn't have it. */
+    @Test
+    void aFlowThatLeftThePageAndCameBackIsTriedAgain() {
+      database.candidates(3, i -> DUE.plusSeconds(i));
+      List<Candidate> all = database.candidates;
+      List<Candidate> withoutTheFirst = all.subList(1, 3);
+      int[] reads = {0};
+      // Gone from the second read only, as if taken, then released
+      database.onPage = () -> database.candidates = reads[0]++ == 1 ? withoutTheFirst : all;
+      ClusterExecutor executor = refreshing(1, 1, 100, 3);
+      executor.pickUp(() -> NODE);
+      // Reported as it ends
+      database.failAcquisition(0);
+      String first = tried().get(0);
+      failUpTo(100);
+      assertEquals(1, executor.pickUpRounds());
+      if (first.equals("flow-1")) {
+        assertEquals(2, tried().stream().filter("flow-1"::equals).count(), "tried again: " + tried());
+      }
+      // Never twice while it stayed
+      for (String other : List.of("flow-2", "flow-3")) {
+        assertTrue(tried().stream().filter(other::equals).count() <= 1, tried().toString());
+      }
+    }
+
     @Test
     void readingAgainNeedsALimit() {
       assertThrows(IllegalStateException.class, () -> builder(1, 1).refreshCandidatesAfter(1).build());
@@ -754,6 +923,8 @@ public class PickUpTest {
     Runnable onPage = () -> {};
     /** The acquisitions waiting for a connection, in the order they were started. */
     final List<Promise<SqlConnection>> checkouts = new ArrayList<>();
+    /** For each acquisition, as it started: the page read last, as {@link #pages} has it. */
+    final List<String> attemptedAt = new ArrayList<>();
 
     final Pool pool =
         fake(
@@ -763,6 +934,7 @@ public class PickUpTest {
                 case "preparedQuery":
                   return query();
                 case "getConnection":
+                  attemptedAt.add(pages.isEmpty() ? "none" : pages.get(pages.size() - 1));
                   Promise<SqlConnection> checkout = Promise.promise();
                   checkouts.add(checkout);
                   return checkout.future();

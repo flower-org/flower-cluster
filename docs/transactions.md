@@ -16,7 +16,11 @@ does not refresh it. With a concurrency limit, a failed claim frees capacity
 for another candidate in the same round. Optional `refreshCandidatesAfter(k)`
 then lets the executor reread a page after starting `k` attempts if candidates
 remain. Skipped rows do not count. A refresh repeats operation 2 from the
-same cursor and skips keys already tried this round. It can change how often
+same cursor and skips keys tried while they stayed in every read since. A key
+absent from a read is forgotten, and may be tried again if it returns, so the
+executor never remembers more than a page (FIX-09). After a page's worth of
+attempts at one cursor, the page as last read is used up without another
+refresh, and the round moves on after its last row. It can change how often
 operations 2, 3a and 3b run without changing any transaction boundary.
 
 While claims are outstanding, other Flows can save checkpoints, Ephemra can

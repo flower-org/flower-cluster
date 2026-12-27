@@ -1,6 +1,6 @@
 # Transaction overhead reduction — proposed fix backlog
 
-**Status — backlog approved in review. FIX-01, FIX-02, FIX-13, FIX-04, FIX-05, FIX-14, FIX-03, FIX-06, FIX-12, FIX-12C, FIX-07, FIX-11 and FIX-08 are done.**
+**Status — backlog approved in review. FIX-01, FIX-02, FIX-13, FIX-04, FIX-05, FIX-14, FIX-03, FIX-06, FIX-12, FIX-12C, FIX-07, FIX-11, FIX-08 and FIX-09 are done.**
 See the [engineering notes](notes.md) for trade-offs and the
 [transaction inventory](transactions.md) for current SQL and operation numbers.
 
@@ -23,7 +23,7 @@ Savings are estimated uncached round trips unless stated otherwise.
 | FIX-12C | P1 | **Done: `firstCheckpointInAcquisition`, on by default in `ClusterExecutor`.** Write the `BEFORE_FLOW` checkpoint in the acquisition (3a–3b). [Design and benchmark](fix-12c-design.md). | 1 transaction per Flow, measured: Transitions/s +15.6% MariaDB, +13.7% Galera |
 | FIX-07 | P2 | **Done, guarded only; release throughput doubled on MariaDB and PXC: [fix-07-design.md](fix-07-design.md).** Replace generic release with a conditional UPDATE (6). Autocommit deferred. | 14 per release (20 in autocommit, deferred) |
 | FIX-08 | P2 | **Done: [fix-08-design.md](fix-08-design.md).** Release all holdings with one UPDATE during node cleanup (11–12), through the forced `lock_id` index: no ceiling on holdings, and unrelated acquisitions no longer wait on a dense cleanup. | 8 per cleanup with holdings |
-| FIX-09 | P2 | Bound memory used to track attempted Flow keys during candidate refresh (2). | Memory stability |
+| FIX-09 | P2 | **Done: [fix-09-design.md](fix-09-design.md).** A round remembers at most a page of tried keys, and each cursor gets a page's worth of attempts before it moves on (2). | Memory stability |
 | FIX-10b | P2 | Change discovery only if FIX-10a supports it and FIX-09 is complete (2). | Depends on measurements |
 | FIX-11 | P3 | **Done, option B; contended throughput +13% on PXC: [fix-11-design.md](fix-11-design.md).** The guard's statements packed into three queries a commit, two a rollback. | 12 per Flow, warm (34 → 22) |
 
@@ -240,8 +240,11 @@ below has A off.
   `lock` row first, in the cleanup's mapping read, may avoid it without an
   additional round trip; that order hasn't been validated. See
   [fix-08-design.md](fix-08-design.md#lock-ordering). Investigate separately.
-- **FIX-09.** Test a continuously replenished backlog. Show bounded memory
-  and progress. Document when a previously tried Flow can be attempted again.
+- **FIX-09. Done.** A Flow is attempted at most once while its key remains
+  present in consecutive candidate reads; once absent from a read, it may be
+  attempted again if it returns, which isn't progress. A cursor gets a page's
+  worth of attempts, re-reads included, then the round moves on. Bounding a
+  round's total length is left to FIX-10b.
 - **FIX-10b.** Proceed only after FIX-09 defines the tried-key rules and
   FIX-10a shows a reason to change discovery. Retain a cursor fallback for
   blocked candidates. Retrying a previously attempted Flow cannot count as
