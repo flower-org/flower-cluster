@@ -1319,6 +1319,14 @@ public class ClusterExecutorIT {
       TABLES.render(
           "DELETE FROM {flocker_resource} WHERE resource_id = ? AND lock_id = ? AND ownership_generation = ?");
   private static final String FENCE = TABLES.render("UPDATE {flocker_resource} SET fence_count = fence_count + 1");
+  /**
+   * A release's one statement (FIX-07), F-Locker's {@code releaseStandalone}: saves don't send it, nor does the
+   * node's cleanup, whose unlock selects by lock.
+   */
+  private static final String RELEASE =
+      TABLES.render(
+          "UPDATE {flocker_resource} SET lock_id = NULL, ownership_generation = ownership_generation + 1"
+              + " WHERE resource_id = ?");
 
   /**
    * A submitted Flow's first acquisition committed, its acknowledgement lost: its resource exists, owned by the
@@ -1399,11 +1407,11 @@ public class ClusterExecutorIT {
     withProxy(
         fault,
         first ? FIRST_ACQUISITION : PICK_UP,
-        FENCE,
+        RELEASE,
         builder -> observed.observing(builder).firstCheckpointInAcquisition(early),
         (executor, applied, recovery) -> {
           applied.get(30, TimeUnit.SECONDS);
-          // Recovery's release, held before its fence reaches the database
+          // Recovery's release, held before its UPDATE reaches the database
           Objects.requireNonNull(recovery).reached.get(30, TimeUnit.SECONDS);
           long generation = count(generationOf, flowKey);
           long rounds = executor.pickUpRounds();
@@ -1801,15 +1809,14 @@ public class ClusterExecutorIT {
   /**
    * Starts a {@link ClusterItFlow} on a proxied executor, waits for it to wait out its delay after step a, and
    * shuts the executor down: its execution ends without finishing the Flow, so its token is released, and that
-   * release's commit is cut. Shutdown waits for the retries; the Flow must be released exactly once, by a fence of
-   * the token, not left to the node's close, which doesn't fence. Then another executor finishes it, running each
-   * step once.
+   * release's commit is cut. Shutdown waits for the retries; the Flow must be released exactly once, by its token,
+   * advancing the generation once. Then another executor finishes it, running each step once.
    *
-   * <p>The retry's fence is held, by a hold set before the cut, so it's always caught: a lost reply's retry
+   * <p>The retry's release is held, by a hold set before the cut, so it's always caught: a lost reply's retry
    * changes nothing, so only the hold shows it ran.
    *
    * @param racing whether to keep the retry held until the other executor has acquired the Flow, and is running
-   *     step b: the retry must then change nothing, neither the owner, nor the generation, nor the fence count
+   *     step b: the retry must then change nothing, neither the owner nor the generation
    */
   private void releaseWithUnknownOutcome(FaultProxy.Fault fault, boolean racing) throws Exception {
     withProxiedExecutor(
@@ -1822,10 +1829,10 @@ public class ClusterExecutorIT {
           long flowKey = flowKey(flowId);
           long generation =
               count("SELECT ownership_generation FROM {flocker_resource} WHERE resource_id = ?", flowKey);
-          long fences = count("SELECT fence_count FROM {flocker_resource} WHERE resource_id = ?", flowKey);
+          String generationOf = "SELECT ownership_generation FROM {flocker_resource} WHERE resource_id = ?";
 
-          // The retry's fence is held, set before the cut: proof the retry ran, and room for the race
-          FaultProxy.ArmedThenHeld armed = proxy.armThenHold(fault, FENCE, FENCE);
+          // The retry's release is held, set before the cut: proof the retry ran, and room for the race
+          FaultProxy.ArmedThenHeld armed = proxy.armThenHold(fault, RELEASE, RELEASE);
           CompletableFuture<Void> shutdown = executor.shutdown();
           armed.applied().get(30, TimeUnit.SECONDS);
           FaultProxy.Hold held = armed.then();
@@ -1836,14 +1843,13 @@ public class ClusterExecutorIT {
                 count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id IS NOT NULL",
                     flowKey),
                 "released by the attempt whose reply was lost");
-            assertEquals(
-                fences + 1, count("SELECT fence_count FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+            assertEquals(generation + 1, count(generationOf, flowKey));
           } else {
             assertEquals(
                 1,
                 count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id = ?"
-                    + " AND ownership_generation = ? AND fence_count = ?",
-                    flowKey, node.lockId(), generation, fences),
+                    + " AND ownership_generation = ?",
+                    flowKey, node.lockId(), generation),
                 "the dropped attempt rolled back");
           }
           assertFalse(shutdown.isDone(), "shutdown waits for the retry");
@@ -1851,10 +1857,7 @@ public class ClusterExecutorIT {
           if (!racing) {
             held.release();
             shutdown.get(90, TimeUnit.SECONDS);
-            assertEquals(
-                fences + 1,
-                count("SELECT fence_count FROM {flocker_resource} WHERE resource_id = ?", flowKey),
-                "fenced by exactly one committed release");
+            assertEquals(generation + 1, count(generationOf, flowKey), "released by exactly one committed release");
             assertEquals(
                 0,
                 count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id IS NOT NULL",
@@ -1878,19 +1881,17 @@ public class ClusterExecutorIT {
                 count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id = ?",
                     flowKey, newer.lockId()),
                 "acquired by the other executor");
-            long newerGeneration =
-                count("SELECT ownership_generation FROM {flocker_resource} WHERE resource_id = ?", flowKey);
-            assertTrue(newerGeneration > generation, "a newer generation");
-            long newerFences = count("SELECT fence_count FROM {flocker_resource} WHERE resource_id = ?", flowKey);
-            assertEquals(fences + 1, newerFences, "fenced once, by the first attempt");
+            long newerGeneration = count(generationOf, flowKey);
+            // Released once, by the first attempt, then acquired
+            assertEquals(generation + 2, newerGeneration, "a newer generation");
 
             held.release();
             shutdown.get(90, TimeUnit.SECONDS);
             assertEquals(
                 1,
                 count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id = ?"
-                    + " AND ownership_generation = ? AND fence_count = ?",
-                    flowKey, newer.lockId(), newerGeneration, newerFences),
+                    + " AND ownership_generation = ?",
+                    flowKey, newer.lockId(), newerGeneration),
                 "the retry left the newer ownership alone");
             assertEquals(0, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", node.nodeId()));
             assertEquals(0, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", node.lockId()));
@@ -1912,9 +1913,10 @@ public class ClusterExecutorIT {
    * node never lost, and the executor resumes it.
    *
    * <p>The save after step b is dropped, so the execution ends without finishing its Flow; then each release
-   * attempt is dropped too. Saves and releases both fence the Flow's resource, Ephemra's heartbeats don't: the
-   * proxy cuts exactly these transactions. The sweep is the executor's own, run once by the test rather than by its
-   * timer, so the orphan can be checked first.
+   * attempt is dropped too. The save fences the Flow's resource, and a release is one conditional UPDATE of it
+   * (FIX-07): two statements, so the proxy cuts the save by the fence, holds the first release until it's armed for
+   * the releases, and cuts each. The sweep is the executor's own, run once by the test rather than by its timer, so
+   * the orphan can be checked first.
    */
   @Test
   void aReleaseGivenUpIsLeftToTheSweep() throws Exception {
@@ -1927,17 +1929,23 @@ public class ClusterExecutorIT {
         (executor, proxy) -> {
           ClusterItThreeStepFlow.reset();
           ClusterExecutor.Node node = Objects.requireNonNull(executor.currentNode());
-          AtomicReference<CompletableFuture<Void>> applied = new AtomicReference<>();
+          AtomicReference<FaultProxy.ArmedThenHeld> saveDropped = new AtomicReference<>();
           ClusterItThreeStepFlow.BEFORE_RETURNING.put(
-              "b", () -> applied.set(proxy.arm(FaultProxy.Fault.DROP_COMMIT, FENCE, 1 + releaseAttempts)));
+              "b", () -> saveDropped.set(proxy.armThenHold(FaultProxy.Fault.DROP_COMMIT, FENCE, RELEASE)));
           Execution<ClusterItThreeStepFlow> running = run(executor, new ClusterItThreeStepFlow());
           String flowId = running.getFlowId().toString();
 
           ExecutionException e =
               assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
           assertTrue(hasCause(e, CommitOutcomeUnknownException.class), causes(e));
-          // The save, then every release attempt
-          Objects.requireNonNull(applied.get(), "the proxy wasn't armed").get(30, TimeUnit.SECONDS);
+          // The save, then every release attempt: the first held until the releases are armed
+          FaultProxy.ArmedThenHeld dropped = Objects.requireNonNull(saveDropped.get(), "the proxy wasn't armed");
+          dropped.applied().get(30, TimeUnit.SECONDS);
+          dropped.then().reached.get(30, TimeUnit.SECONDS);
+          CompletableFuture<Void> releasesDropped =
+              proxy.arm(FaultProxy.Fault.DROP_COMMIT, RELEASE, releaseAttempts);
+          dropped.then().release();
+          releasesDropped.get(30, TimeUnit.SECONDS);
           awaitTrue(() -> executor.reservedFlows() == 0, "the release given up");
           ClusterObserver.Release givenUp = observed.of(ClusterObserver.Release.class).get(0);
           assertEquals(flowId, givenUp.flowId());
@@ -2649,6 +2657,168 @@ public class ClusterExecutorIT {
     }
   }
 
+  /** FIX-07: which of a save on member 1 and a release of the same token on member 2 commits first. */
+  private enum ReleaseRace {
+    /** An ordinary checkpoint: it leaves the ownership as it was, so the release, refused, is retried and releases. */
+    CHECKPOINT_FIRST,
+    /** The final save: it deletes the resource, so the release, refused, is retried and finds nothing to release. */
+    FINAL_SAVE_FIRST,
+    /** The release: the save, refused, can't commit under the ownership the release ended. */
+    RELEASE_FIRST
+  }
+
+  /** An ordinary checkpoint commits first; the release, certified after it, is refused, retried, and releases. */
+  @Test
+  void onGaleraACheckpointCommittedFirstAndTheReleaseRetriedReleases() throws Exception {
+    releaseRacingSaveAcrossMembers(ReleaseRace.CHECKPOINT_FIRST);
+  }
+
+  /** The final save commits first, deleting the resource: the release, retried, has nothing to release. */
+  @Test
+  void onGaleraAFinalSaveCommittedFirstLeavesTheReleaseNothing() throws Exception {
+    releaseRacingSaveAcrossMembers(ReleaseRace.FINAL_SAVE_FIRST);
+  }
+
+  /** The release commits first: the save, certified after it, is refused, as a stale owner's. */
+  @Test
+  void onGaleraAReleaseCommittedFirstRefusesTheSave() throws Exception {
+    releaseRacingSaveAcrossMembers(ReleaseRace.RELEASE_FIRST);
+  }
+
+  /**
+   * FIX-07's release, one conditional UPDATE of the Flow's resource, races a save of the same ownership on the other
+   * member. A {@link ClusterItPlainThreeStepFlow} runs on an executor on member 1; its save after step b, or its final
+   * one, after c, is held at its COMMIT. Another executor, on member 2 and running no Flows, releases the saver's
+   * token, and its COMMIT is held too. Galera doesn't replicate row locks, so both wrote the resource's row, each on
+   * its own member; the first released commits, and the other's COMMIT fails. The fourth case, a release retried
+   * after the Flow was acquired again, is {@link #aRetriedReleaseLeavesANewerAcquisitionAlone}.
+   */
+  private void releaseRacingSaveAcrossMembers(ReleaseRace race) throws Exception {
+    MySQLConnectOptions member2 = galeraMember2();
+    boolean finalSave = race == ReleaseRace.FINAL_SAVE_FIRST;
+    String step = finalSave ? "c" : "b";
+    String marker = finalSave ? FINAL_DELETE : SAVE;
+    try (FaultProxy releaserProxy = new FaultProxy(member2.getHost(), member2.getPort())) {
+      Pool releaserPool = proxiedPool(member2, releaserProxy);
+      RecordingClusterObserver released = new RecordingClusterObserver();
+      // No Flow types: it never picks the Flow up, it only releases the token it's given
+      ClusterExecutor releaser =
+          released.observing(configured(releaserPool, "it-releaser")).flowTypes().build();
+      try {
+        releaser.start().get(30, TimeUnit.SECONDS);
+        withProxiedExecutor(
+            Objects.requireNonNull(options),
+            "it-saver",
+            proxy -> {},
+            // Not retried: a refused save stays refused, with its error
+            builder -> builder.flowTypes(PLAIN_THREE_STEP).retry(RetryPolicy.NONE),
+            (saver, proxy) -> {
+              ClusterItThreeStepFlow.reset();
+              AtomicReference<FaultProxy.Hold> save = new AtomicReference<>();
+              // Step c, after a committed checkpoint, waits for the release: its final save would delete the resource
+              CountDownLatch cGate = new CountDownLatch(finalSave ? 0 : 1);
+              ClusterItThreeStepFlow.BEFORE_RETURNING.put(
+                  step,
+                  () -> {
+                    save.set(proxy.holdCommit(marker));
+                    if (!finalSave) {
+                      ClusterItThreeStepFlow.BEFORE_RETURNING.put("c", () -> awaitQuietly(cGate));
+                    }
+                  });
+              try {
+                Execution<ClusterItPlainThreeStepFlow> running = run(saver, new ClusterItPlainThreeStepFlow());
+                String flowId = running.getFlowId().toString();
+                awaitTrue(() -> save.get() != null, "the save after " + step + " armed");
+                FaultProxy.Hold saving = Objects.requireNonNull(save.get());
+                saving.reached.get(30, TimeUnit.SECONDS);
+                long flowKey = flowKey(flowId);
+                ClusterExecutor.Node node = Objects.requireNonNull(saver.currentNode());
+                long generation =
+                    count("SELECT ownership_generation FROM {flocker_resource} WHERE resource_id = ?", flowKey);
+                OwnershipToken token = new OwnershipToken(flowKey, node.lockId(), generation);
+
+                FaultProxy.Hold releasing = releaserProxy.holdCommit(RELEASE);
+                io.vertx.core.Future<Void> release =
+                    releaser.release(flowId, token, ClusterObserver.Release.Reason.SWEEP);
+                releasing.reached.get(30, TimeUnit.SECONDS);
+                // Neither committed: still the saver's, in the same period of ownership
+                assertEquals(
+                    1,
+                    count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id = ?"
+                        + " AND ownership_generation = ?", flowKey, node.lockId(), generation));
+
+                if (race == ReleaseRace.RELEASE_FIRST) {
+                  releasing.release();
+                  await(release);
+                  ClusterObserver.Release first = released.of(ClusterObserver.Release.class).get(0);
+                  assertEquals(ClusterObserver.Release.Outcome.RELEASED, first.outcome(), first.toString());
+                  assertEquals(1, first.attempts());
+                  awaitTrue(
+                      () -> count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?"
+                          + " AND lock_id IS NULL AND ownership_generation = ?", flowKey, generation + 1) == 1,
+                      "released, and replicated to member 1");
+                  saving.release();
+                  ExecutionException e =
+                      assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
+                  assertTrue(
+                      hasMySqlError(e, 1213) || hasCause(e, HiddenRollbackException.class), causes(e));
+                  // Refused: the record is still at the save after a
+                  assertEquals("a", threeStepState(Objects.requireNonNull(stored(pool, flowId))).trail);
+                } else {
+                  saving.release();
+                  if (finalSave) {
+                    assertEquals("abc", running.getFuture().get(30, TimeUnit.SECONDS).trail);
+                  } else {
+                    awaitTrue(
+                        () -> "ab".equals(threeStepState(Objects.requireNonNull(stored(pool, flowId))).trail),
+                        "the save committed");
+                  }
+                  releasing.release();
+                  await(release);
+                  ClusterObserver.Release refused = released.of(ClusterObserver.Release.class).get(0);
+                  assertTrue(refused.attempts() >= 2, refused.toString());
+                  assertTrue(
+                      refused.retries().containsKey(ClusterObserver.RetryReason.DEADLOCK_OR_CERTIFICATION)
+                          || refused.retries().containsKey(ClusterObserver.RetryReason.HIDDEN_ROLLBACK),
+                      refused.toString());
+                  if (finalSave) {
+                    assertEquals(ClusterObserver.Release.Outcome.NOTHING_TO_RELEASE, refused.outcome());
+                    assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+                  } else {
+                    // The checkpoint left the ownership as it was: the retry matched it, and released
+                    assertEquals(ClusterObserver.Release.Outcome.RELEASED, refused.outcome());
+                    awaitTrue(
+                        () -> count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?"
+                            + " AND lock_id IS NULL AND ownership_generation = ?", flowKey, generation + 1) == 1,
+                        "released, and replicated to member 1");
+                    // The saver runs c, and its final save is refused: it no longer owns the Flow
+                    cGate.countDown();
+                    assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
+                    assertEquals("ab", threeStepState(Objects.requireNonNull(stored(pool, flowId))).trail);
+                  }
+                }
+                cGate.countDown();
+                if (!finalSave) {
+                  // Released, so picked up again, by the saver or another, and finished
+                  ClusterExecutor finisher = built("it-finisher", builder -> builder.flowTypes(PLAIN_THREE_STEP));
+                  // ClusterItThreeStepFlow's
+                  finisher.engine().registerEventProfile(ClusterItBrokenCleanup.class);
+                  finisher.start().get(30, TimeUnit.SECONDS);
+                  awaitTrue(() -> status(finisher, flowId) == FlowStatus.FINISHED, "finished");
+                  assertEquals("abc", threeStepState(Objects.requireNonNull(stored(pool, flowId))).trail);
+                }
+              } finally {
+                cGate.countDown();
+              }
+            });
+      } finally {
+        releaserProxy.releaseHolds();
+        releaser.shutdown().get(60, TimeUnit.SECONDS);
+        await(releaserPool.close());
+      }
+    }
+  }
+
   /** Whether {@code error} or one of its causes is a MySQL error with {@code code}. */
   private static boolean hasMySqlError(Throwable error, int code) {
     Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -3175,7 +3345,7 @@ public class ClusterExecutorIT {
     long flowKey = flowKey(flowId);
     AtomicReference<FaultProxy.ArmedThenHeld> armed = new AtomicReference<>();
     withProxiedExecutor(
-        proxy -> armed.set(proxy.armThenHold(FaultProxy.Fault.LOSE_COMMIT_REPLY, PICK_UP, FENCE)),
+        proxy -> armed.set(proxy.armThenHold(FaultProxy.Fault.LOSE_COMMIT_REPLY, PICK_UP, RELEASE)),
         builder -> builder.ephemraConfig(quorumOfTwo),
         (executor, proxy) -> {
           FaultProxy.ArmedThenHeld fault = Objects.requireNonNull(armed.get());
@@ -3275,10 +3445,12 @@ public class ClusterExecutorIT {
   @Test
   void shutdownWaitsForAPendingFirstAcquisitionAndReleasesIt() throws Exception {
     AtomicReference<String> acquiredFlowId = new AtomicReference<>();
+    RecordingClusterObserver observed = new RecordingClusterObserver();
     withProxiedExecutor(
         proxy -> {},
         // The acquisition writes nothing of the Flow: with its checkpoint, see the FIX-12C test of this
-        builder -> builder.drainTimeout(Duration.ofSeconds(30)).firstCheckpointInAcquisition(false),
+        builder ->
+            observed.observing(builder).drainTimeout(Duration.ofSeconds(30)).firstCheckpointInAcquisition(false),
         (executor, proxy) -> {
           FaultProxy.Hold commit = proxy.holdCommit(FIRST_ACQUISITION);
           ClusterExecutor.Node node = Objects.requireNonNull(executor.currentNode());
@@ -3304,8 +3476,13 @@ public class ClusterExecutorIT {
               0,
               count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id IS NOT NULL", flowKey),
               "released");
-          // By settlement, releasing exactly its token, which fences it: not by the node's close, which doesn't
-          assertEquals(1, count("SELECT fence_count FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+          // By settlement, releasing exactly its token: not by the node's close, which would find it unlocked. Created
+          // locked at generation 1, released once
+          List<ClusterObserver.Release> releases = observed.of(ClusterObserver.Release.class);
+          assertEquals(1, releases.size(), releases.toString());
+          assertEquals(ClusterObserver.Release.Outcome.RELEASED, releases.get(0).outcome());
+          assertEquals(
+              2, count("SELECT ownership_generation FROM {flocker_resource} WHERE resource_id = ?", flowKey));
           assertEquals(0, ClusterItFlow.A_RUNS.get(), "step a");
           assertEquals(0, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", node.nodeId()));
           assertEquals(0, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", node.lockId()));
@@ -3321,7 +3498,7 @@ public class ClusterExecutorIT {
   }
 
   /**
-   * Shutdown while recovery from a pick-up's unknown outcome is pending: its release held before its fence reaches
+   * Shutdown while recovery from a pick-up's unknown outcome is pending: its release held before its UPDATE reaches
    * the database. Shutdown waits for it, with its node open; once the release goes through, it completes, and
    * everything this executor held is released. Another executor finishes the Flow.
    */
@@ -3331,18 +3508,20 @@ public class ClusterExecutorIT {
     long flowKey = flowKey(flowId);
     AtomicReference<CompletableFuture<Void>> applied = new AtomicReference<>();
     AtomicReference<FaultProxy.Hold> recovery = new AtomicReference<>();
+    RecordingClusterObserver observed = new RecordingClusterObserver();
     withProxiedExecutor(
         proxy -> {
           applied.set(proxy.arm(FaultProxy.Fault.LOSE_COMMIT_REPLY, PICK_UP));
-          recovery.set(proxy.hold(FENCE));
+          recovery.set(proxy.hold(RELEASE));
         },
-        builder -> builder.drainTimeout(Duration.ofSeconds(30)),
+        builder -> observed.observing(builder).drainTimeout(Duration.ofSeconds(30)),
         (executor, proxy) -> {
           ClusterExecutor.Node node = Objects.requireNonNull(executor.currentNode());
           Objects.requireNonNull(applied.get()).get(30, TimeUnit.SECONDS);
           FaultProxy.Hold release = Objects.requireNonNull(recovery.get());
           release.reached.get(30, TimeUnit.SECONDS);
-          long fences = count("SELECT fence_count FROM {flocker_resource} WHERE resource_id = ?", flowKey);
+          long generation =
+              count("SELECT ownership_generation FROM {flocker_resource} WHERE resource_id = ?", flowKey);
 
           CompletableFuture<Void> shutdown = executor.shutdown();
           Thread.sleep(1_000);
@@ -3361,8 +3540,14 @@ public class ClusterExecutorIT {
               0,
               count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id IS NOT NULL", flowKey),
               "released");
-          // By recovery, releasing exactly the tentative token, which fences it: not by the node's close
-          assertEquals(fences + 1, count("SELECT fence_count FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+          // By recovery, releasing exactly the tentative token: not by the node's close, which would find it unlocked
+          List<ClusterObserver.Release> releases = observed.of(ClusterObserver.Release.class);
+          assertEquals(1, releases.size(), releases.toString());
+          assertEquals(ClusterObserver.Release.Reason.UNKNOWN_OUTCOME_RECOVERY, releases.get(0).reason());
+          assertEquals(ClusterObserver.Release.Outcome.RELEASED, releases.get(0).outcome());
+          assertEquals(
+              generation + 1,
+              count("SELECT ownership_generation FROM {flocker_resource} WHERE resource_id = ?", flowKey));
           assertEquals(0, count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", node.nodeId()));
           assertEquals(0, count("SELECT COUNT(*) FROM {flocker_lock} WHERE lock_id = ?", node.lockId()));
           assertEquals(0, ClusterItFlow.B_RUNS.get(), "step b");

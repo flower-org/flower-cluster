@@ -1,6 +1,6 @@
 # Transaction overhead reduction — proposed fix backlog
 
-**Status — backlog approved in review. FIX-01, FIX-02, FIX-13, FIX-04, FIX-05, FIX-14, FIX-03 and FIX-06 are done.**
+**Status — backlog approved in review. FIX-01, FIX-02, FIX-13, FIX-04, FIX-05, FIX-14, FIX-03, FIX-06, FIX-12, FIX-12C and FIX-07 are done.**
 See the [engineering notes](notes.md) for trade-offs and the
 [transaction inventory](transactions.md) for current SQL and operation numbers.
 
@@ -21,7 +21,7 @@ Savings are estimated uncached round trips unless stated otherwise.
 | FIX-06 | P1 | **Done.** Eliminate the executor lock SELECT during acquisition (3a–3b). | 2 per attempt reaching the resource write |
 | FIX-12 | P1 | **Done: `mergeLastStepSave`, on by default in `ClusterExecutor`.** Make the final save in place of the last step's. | 1 commit per Flow, measured; round trips not measured |
 | FIX-12C | P1 | **Done: `firstCheckpointInAcquisition`, on by default in `ClusterExecutor`.** Write the `BEFORE_FLOW` checkpoint in the acquisition (3a–3b). [Design and benchmark](fix-12c-design.md). | 1 transaction per Flow, measured: Transitions/s +15.6% MariaDB, +13.7% Galera |
-| FIX-07 | P2 | Replace generic release with a conditional UPDATE, guarded or autocommit (6). | 14 or 20 per successful release |
+| FIX-07 | P2 | **Done, guarded only; release throughput doubled on MariaDB and PXC: [fix-07-design.md](fix-07-design.md).** Replace generic release with a conditional UPDATE (6). Autocommit deferred. | 14 per release (20 in autocommit, deferred) |
 | FIX-08 | P2 | Release all holdings with one UPDATE during node cleanup (11–12). | 8 per cleanup with holdings |
 | FIX-09 | P2 | Bound memory used to track attempted Flow keys during candidate refresh (2). | Memory stability |
 | FIX-10b | P2 | Change discovery only if FIX-10a supports it and FIX-09 is complete (2). | Depends on measurements |
@@ -175,9 +175,10 @@ below has A off.
 ### Rare paths and follow-up work
 
 - **FIX-07.** Verify generation advancement and safe retries after a lost
-  acknowledgement and reacquisition. Compare guarded and autocommit costs.
-  Autocommit bypasses the guard's `OP_RELEASE` events. Decide how to observe
-  release outcomes and compare counts across modes before selecting one.
+  acknowledgement and reacquisition, and the four Galera race winners. A
+  release with nothing to release now commits empty. Autocommit is deferred: it
+  would bypass the guard's `OP_RELEASE` events, and its hidden-rollback
+  behaviour needs validating first.
 - **FIX-08.** Keep bulk release and lock deletion in one transaction. Test
   empty and large ownership sets, rollback, lock ordering and concurrent claims.
 - **FIX-09.** Test a continuously replenished backlog. Show bounded memory

@@ -54,7 +54,7 @@ savepoints, connection setup and transaction control are excluded from these cla
 | 3b | Reacquire a released Flow | RW | Guarded per attempt | Conditionally claim the existing resource with `tryLockLeaf`, then read the Flow `FOR UPDATE` and verify identity and status. |
 | 4 | Save an intermediate checkpoint | RW | Guarded per save | The first is `BEFORE_FLOW`, which turns a SUBMITTED Flow RUNNING. Fence ownership with the token's Flow key, then conditionally update the Flow state and version. The Flow isn't read first. |
 | 5 | Finalize an existing Flow | RW | Guarded per final save | Delete the Flow's resource under the ownership token and persist FINISHED or FAILED. The final Flow row remains available. |
-| 6 | Release an unfinished Flow | RW | Guarded per release attempt | Fence the exact token and unlock the resource. Triggered by a failed resume, interruption, shutdown, an uncertain commit or a missing local reservation detected by operation 13. |
+| 6 | Release an unfinished Flow | RW | Guarded per release attempt | One conditional UPDATE unlocks the resource only under the exact token (FIX-07). Triggered by a failed resume, interruption, shutdown, an uncertain commit or a missing local reservation detected by operation 13. |
 
 **When each acquisition applies.** A submitted Flow has no resource until an
 acquisition of it commits (3a). From then on the resource exists until the
@@ -197,7 +197,8 @@ than hitting a duplicate.
 
 A first acquisition costs what a reacquisition does: the insert of the owned
 resource takes the place of the conditional update. Each release and
-reacquisition adds a release (8 prepared statements, 22 round trips) and a win.
+reacquisition adds a release (1 prepared statement, about 8 round trips; 8 and 22
+before FIX-07) and a win.
 
 **Against creation by an executor.** Until December 2026 the first save created
 the Flow, created its resource and acquired it in one guarded transaction: 12
@@ -250,7 +251,8 @@ execution window saw 2,000 wins, 2,763 duplicate losses, one late loss and
   reads (13), bringing the estimate to 433. The sweep count is an estimate and
   the intervals differ, so this is an approximate reconciliation.
 
-All five sweep releases (6) rolled back with `NOTHING_TO_RELEASE`. They
+All five sweep releases (6) rolled back with `NOTHING_TO_RELEASE` (since FIX-07
+such a release commits empty instead). They
 changed no ownership. For example, a Flow can finish between the sweep read
 and the release fence. The report does not distinguish a missing resource
 from a changed ownership token.
@@ -652,66 +654,32 @@ an unfinished Flow. If the periodic check (13) finds a Flow with no local
 reservation, it calls the same method with the token read from the database.
 Both triggers run the same transaction.
 
-A zero-row fence stops the transaction. The caller treats stale ownership as
-already released. Otherwise the unlock increments the generation, then reloads
-the resource.
+One conditional UPDATE (FIX-07). It fences as it unlocks: it matches only the
+token's lock and generation, and advances the generation, so an older token
+can't match afterwards. A Flow's resource has no parents or children, so there
+is no subtree to unlock and no parent lock to check: F-Locker's
+`releaseStandalone` relies on that, and is for standalone resources only.
+
+If the token no longer holds (the Flow was released, finished or acquired again
+since), the UPDATE matches no row and writes nothing, and the transaction
+commits empty: a COMMITTED transaction, and a release whose outcome is
+`NOTHING_TO_RELEASE`. Before FIX-07 the zero-row fence rolled the transaction
+back instead.
 
 ```sql
--- Reject a stale release before it can unlock a newer owner's resource.
+-- Unlock exactly this token's ownership, invalidating the token by advancing the generation.
 UPDATE `flocker_resource`
-SET fence_count = fence_count + 1
+SET lock_id = NULL, ownership_generation = ownership_generation + 1
 WHERE resource_id = ?
 AND lock_id = ?
 AND ownership_generation = ?;
-
--- Lock the resource and read its current owner for the subtree unlock.
-SELECT resource_id, lock_id, ownership_generation
-FROM `flocker_resource`
-WHERE resource_id IN (?)
-ORDER BY resource_id
-FOR UPDATE;
-
--- Discover any descendants that must be unlocked with this resource.
-SELECT parent_resource_id, child_resource_id
-FROM `flocker_parenthood`
-WHERE parent_resource_id IN (?)
-ORDER BY parent_resource_id, child_resource_id
-LOCK IN SHARE MODE;
-
--- Check for a locked parent outside the release set that would forbid unlocking.
-SELECT parent_resource_id, child_resource_id
-FROM `flocker_parenthood`
-WHERE child_resource_id IN (?)
-ORDER BY child_resource_id, parent_resource_id
-LOCK IN SHARE MODE;
-
--- Clear this owner's lock and invalidate the old token by advancing the generation.
-UPDATE `flocker_resource`
-SET lock_id = NULL, ownership_generation = ownership_generation + 1
-WHERE lock_id = ?
-AND resource_id IN (?);
-
--- Reload the unlocked resource and its new generation for the result.
-SELECT resource_id, lock_id, ownership_generation
-FROM `flocker_resource`
-WHERE resource_id IN (?)
-ORDER BY resource_id
-LOCK IN SHARE MODE;
-
--- Populate the returned resource's child list after unlocking.
-SELECT parent_resource_id, child_resource_id
-FROM `flocker_parenthood`
-WHERE parent_resource_id IN (?)
-ORDER BY parent_resource_id, child_resource_id
-LOCK IN SHARE MODE;
-
--- Populate its parent list after unlocking.
-SELECT parent_resource_id, child_resource_id
-FROM `flocker_parenthood`
-WHERE child_resource_id IN (?)
-ORDER BY child_resource_id, parent_resource_id
-LOCK IN SHARE MODE;
 ```
+
+On Galera, a save of the same ownership certified first makes this COMMIT fail
+with 1213, and the release is retried with the same token. A checkpoint keeps
+the ownership as it was, so the retry matches and releases; a final save deleted
+the resource, so the retry finds nothing to release. A release certified first
+makes the save's COMMIT fail instead: the saver no longer owns the Flow.
 
 ### 7. Register an executor · guarded
 

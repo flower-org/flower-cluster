@@ -2,7 +2,6 @@ package com.flower.cluster;
 
 import com.flocker.mysql.LockNotFoundException;
 import com.flocker.mysql.MySqlFLockerEngine;
-import com.flocker.mysql.OwnershipLostException;
 import com.flocker.mysql.ResourceJoin;
 import com.flower.conf.FlowAlreadyRunningException;
 import com.flower.conf.FlowFuture;
@@ -676,18 +675,17 @@ public final class ClusterExecutor {
             pool,
             OP_RELEASE,
             transactionObserver,
-            tx ->
-                flocker
-                    .fence(tx, token.flowKey(), token.lockId(), token.generation())
-                    .compose(ignored -> flocker.unlockResource(tx, token.flowKey(), token.lockId()))
-                    .<Void>mapEmpty())
+            // One conditional UPDATE, fencing as it unlocks (FIX-07): a Flow's resource has no parents or children.
+            // Not held by the token any more, it writes nothing, and the transaction commits empty
+            tx -> flocker.releaseStandalone(tx, token.flowKey(), token.lockId(), token.generation()))
         .onComplete(
             outcome -> {
               Throwable error = outcome.cause();
-              if (outcome.succeeded()) {
+              if (outcome.succeeded() && outcome.result()) {
                 released(tracking, attempt, ClusterObserver.Release.Outcome.RELEASED, null);
                 done.complete();
-              } else if (isNothingToRelease(error)) {
+              } else if (outcome.succeeded()) {
+                // Only a false result means nothing to release: every failure, whatever it is, is retried
                 released(tracking, attempt, ClusterObserver.Release.Outcome.NOTHING_TO_RELEASE, null);
                 done.complete();
               } else {
@@ -779,11 +777,6 @@ public final class ClusterExecutor {
     } catch (RejectedExecutionException e) {
       return false;
     }
-  }
-
-  private static boolean isNothingToRelease(@Nullable Throwable error) {
-    Throwable cause = error == null ? null : Transactions.unwrap(error);
-    return cause instanceof OwnershipLostException || cause instanceof NoSuchElementException;
   }
 
   /** Why a transaction that failed with {@code error} is retried. */
