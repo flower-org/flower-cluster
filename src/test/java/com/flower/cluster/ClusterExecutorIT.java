@@ -1288,6 +1288,130 @@ public class ClusterExecutorIT {
         });
   }
 
+  // ---------------- The final save made in place of the last step's ----------------
+
+  private static final Consumer<ClusterExecutor.Builder> MERGING =
+      builder -> builder.flowTypes(ClusterItEndingFlow.class).mergeLastStepSave(true);
+
+  /** Committed, its reply lost: finished, with the last iteration's outcome, and nothing runs again. */
+  @Test
+  void aMergedFinishWhoseCommitReplyIsLostStaysFinished() throws Exception {
+    mergedFinishWithUnknownOutcome(FaultProxy.Fault.LOSE_COMMIT_REPLY, 3, 3);
+  }
+
+  /** Rolled back: resumed from the save before it, so only the last iteration runs again. */
+  @Test
+  void aMergedFinishWhoseCommitIsDroppedRunsTheLastIterationAgain() throws Exception {
+    mergedFinishWithUnknownOutcome(FaultProxy.Fault.DROP_COMMIT, 3, 4);
+  }
+
+  /** The save before it is BEFORE_FLOW's. */
+  @Test
+  void aOneStepFlowsDroppedMergedFinishRunsItsStepAgain() throws Exception {
+    mergedFinishWithUnknownOutcome(FaultProxy.Fault.DROP_COMMIT, 1, 2);
+  }
+
+  private void mergedFinishWithUnknownOutcome(FaultProxy.Fault fault, int iterations, int runs) throws Exception {
+    withProxiedExecutor(
+        proxy -> {},
+        MERGING,
+        (executor, proxy) -> {
+          AtomicReference<CompletableFuture<Void>> applied = new AtomicReference<>();
+          ClusterItEndingFlow.reset(() -> applied.set(proxy.arm(fault, SAVE)));
+          Execution<ClusterItEndingFlow> running = run(executor, new ClusterItEndingFlow(iterations, 0));
+          String flowId = running.getFlowId().toString();
+          ExecutionException e =
+              assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
+          assertTrue(hasCause(e, CommitOutcomeUnknownException.class), causes(e));
+          Objects.requireNonNull(applied.get(), "the proxy wasn't armed").get(30, TimeUnit.SECONDS);
+          awaitTrue(() -> status(executor, flowId) == FlowStatus.FINISHED, "finished");
+          long rounds = executor.pickUpRounds();
+          awaitTrue(() -> executor.pickUpRounds() >= rounds + 5, "pick-up rounds after it finished");
+          assertEnded(executor, flowId, iterations + 2, runs);
+        });
+  }
+
+  /** Shut down while the last step runs, so before its save: another executor runs that step again. */
+  @Test
+  void aShutdownBeforeTheMergedFinishRunsTheLastStepAgainElsewhere() throws Exception {
+    ClusterExecutor first = started("it-a", MERGING);
+    AtomicReference<CompletableFuture<Void>> shutdown = new AtomicReference<>();
+    ClusterItEndingFlow.reset(
+        () -> {
+          shutdown.set(first.shutdown());
+          try {
+            Thread.sleep(30_000);
+            throw new IllegalStateException("not interrupted by the shutdown");
+          } catch (InterruptedException e) {
+            // The engine's scheduler is stopped: the step returns, and nothing follows it here
+          }
+        });
+    Execution<ClusterItEndingFlow> running = run(first, new ClusterItEndingFlow(2, 0));
+    String flowId = running.getFlowId().toString();
+    assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
+    Objects.requireNonNull(shutdown.get()).get(60, TimeUnit.SECONDS);
+    assertEquals(FlowStatus.RUNNING, status(first, flowId));
+
+    ClusterExecutor second = started("it-b", MERGING);
+    awaitTrue(() -> status(second, flowId) == FlowStatus.FINISHED, "finished by the other executor");
+    assertEnded(second, flowId, 4, 3);
+  }
+
+  /** Unlocked while the last step runs, as by a cleanup of the node: refused, and that step runs again once acquired. */
+  @Test
+  void aMergedFinishWithoutOwnershipIsRefused() throws Exception {
+    ClusterExecutor executor = started("it-a", MERGING);
+    ClusterItEndingFlow.reset(
+        () -> {
+          try {
+            sql(TABLES.render("UPDATE {flocker_resource} SET lock_id = NULL"));
+          } catch (Exception e) {
+            throw new IllegalStateException(e);
+          }
+        });
+    Execution<ClusterItEndingFlow> running = run(executor, new ClusterItEndingFlow(2, 0));
+    String flowId = running.getFlowId().toString();
+    ExecutionException e =
+        assertThrows(ExecutionException.class, () -> running.getFuture().get(30, TimeUnit.SECONDS));
+    assertTrue(hasCause(e, OwnershipLostException.class), causes(e));
+    awaitTrue(() -> status(executor, flowId) == FlowStatus.FINISHED, "finished after being acquired again");
+    assertEnded(executor, flowId, 4, 3);
+  }
+
+  /** Saved before its delay, with its due time: shut down during it, the step doesn't run again elsewhere. */
+  @Test
+  void aDelayedEndIsSavedBeforeItsDelay() throws Exception {
+    ClusterItEndingFlow.reset(null);
+    ClusterExecutor first = started("it-a", MERGING);
+    String flowId = run(first, new ClusterItEndingFlow(1, 3_000)).getFlowId().toString();
+    awaitTrue(() -> delayed(first, flowId), "saved with a due time");
+    first.shutdown().get(60, TimeUnit.SECONDS);
+    ClusterExecutor second = started("it-b", MERGING);
+    awaitTrue(() -> status(second, flowId) == FlowStatus.FINISHED, "finished by the other executor");
+    assertEnded(second, flowId, 4, 1);
+  }
+
+  /** Another profile, attached by default, though with a function for FLOW_EXCEPTION and BEFORE_FLOW only. */
+  @Test
+  void anotherProfileKeepsTheLastStepsSave() throws Exception {
+    ClusterItEndingFlow.reset(null);
+    ClusterExecutor executor = built("it-a", MERGING);
+    executor.engine().registerEventProfile(ClusterItBrokenCleanup.class, true);
+    executor.start().get(30, TimeUnit.SECONDS);
+    Execution<ClusterItEndingFlow> running = run(executor, new ClusterItEndingFlow(1, 0));
+    running.getFuture().get(30, TimeUnit.SECONDS);
+    assertEnded(executor, running.getFlowId().toString(), 4, 1);
+  }
+
+  /** Finished at {@code version}, one more than its saves, its step having run {@code runs} times. */
+  private static void assertEnded(ClusterExecutor executor, String flowId, long version, int runs) throws Exception {
+    StoredFlow stored = Objects.requireNonNull(stored(executor, flowId));
+    assertEquals(FlowStatus.FINISHED, stored.status());
+    assertEquals(version, stored.version());
+    assertEquals(runs, ClusterItEndingFlow.RUNS.get(), "the step's runs");
+    assertSettled(executor, flowId);
+  }
+
   // ---------------- Unknown outcomes of FAILED records ----------------
 
   /**
@@ -2082,6 +2206,17 @@ public class ClusterExecutorIT {
     saveRacingDeletionAcrossMembers(true, false);
   }
 
+  /** The final save, made in place of c's: refused, c is replayed from the save after b. */
+  @Test
+  void onGaleraADeletionCommittedFirstRefusesAMergedFinish() throws Exception {
+    saveRacingDeletionAcrossMembers(true, true, false);
+  }
+
+  @Test
+  void onGaleraAMergedFinishCommittedFirstIsKeptAndTheDeletionFollows() throws Exception {
+    saveRacingDeletionAcrossMembers(true, true, true);
+  }
+
   /** The Flow is finished, by the saver, and its resource gone: the deletion, done again, has nothing to release. */
   @Test
   void onGaleraAFinalSaveCommittedFirstIsKeptAndTheDeletionFollows() throws Exception {
@@ -2101,10 +2236,19 @@ public class ClusterExecutorIT {
    * @param saveWins whether the save's COMMIT is released first
    */
   private void saveRacingDeletionAcrossMembers(boolean finalSave, boolean saveWins) throws Exception {
+    saveRacingDeletionAcrossMembers(finalSave, false, saveWins);
+  }
+
+  /** As above, the final save made in place of c's if {@code merging}, with the default checkpoints. */
+  private void saveRacingDeletionAcrossMembers(boolean finalSave, boolean merging, boolean saveWins)
+      throws Exception {
+    Supplier<ClusterItThreeStepFlow> newFlow =
+        merging ? ClusterItPlainThreeStepFlow::new : ClusterItThreeStepFlow::new;
+    Class<?>[] flowTypes = merging ? PLAIN_THREE_STEP : new Class<?>[] {ClusterItThreeStepFlow.class};
     MySQLConnectOptions member2 = galeraMember2();
     EphemraConfig quorumOfTwo = FAST.toBuilder().minQuorum(2).build();
     // A Flow saved before its steps only has no save between c and the final one: a refused one replays c
-    Set<Checkpoint> checkpoints = finalSave ? BEFORE_STEPS : AFTER_ITERATIONS;
+    Set<Checkpoint> checkpoints = finalSave && !merging ? BEFORE_STEPS : AFTER_ITERATIONS;
     String step = finalSave ? "c" : "b";
     String saved = finalSave ? "ab" : "a";
     String marker = finalSave ? FINAL_DELETE : SAVE;
@@ -2124,8 +2268,9 @@ public class ClusterExecutorIT {
             // Not retried: a refused save stays refused, with its 1213, rather than failing again on the outage
             builder ->
                 builder
-                    .flowTypes(ClusterItThreeStepFlow.class)
+                    .flowTypes(flowTypes)
                     .checkpoints(checkpoints)
+                    .mergeLastStepSave(merging)
                     .ephemraConfig(quorumOfTwo)
                     .retry(RetryPolicy.NONE),
             (saver, proxy) -> {
@@ -2141,7 +2286,7 @@ public class ClusterExecutorIT {
                     ClusterItThreeStepFlow.BEFORE_RETURNING.put(step, () -> awaitQuietly(replay));
                   });
               try {
-                Execution<ClusterItThreeStepFlow> running = run(saver, new ClusterItThreeStepFlow());
+                Execution<ClusterItThreeStepFlow> running = run(saver, newFlow.get());
                 String flowId = running.getFlowId().toString();
                 awaitTrue(() -> save.get() != null, "the save after " + step + " armed");
                 FaultProxy.Hold saving = Objects.requireNonNull(save.get());
@@ -2152,8 +2297,9 @@ public class ClusterExecutorIT {
                 for (String voterId : List.of("it-voter-1", "it-voter-2")) {
                   ClusterExecutor each =
                       configured(votersPool, voterId)
-                          .flowTypes(ClusterItThreeStepFlow.class)
+                          .flowTypes(flowTypes)
                           .checkpoints(checkpoints)
+                          .mergeLastStepSave(merging)
                           .ephemraConfig(quorumOfTwo)
                           .build();
                   each.engine().registerEventProfile(ClusterItBrokenCleanup.class);
@@ -2271,10 +2417,15 @@ public class ClusterExecutorIT {
     assertSettled(executor, flowId);
   }
 
+  /** {@link ClusterItPlainThreeStepFlow}, with its FlowSuperType: an engine needs both. */
+  static final Class<?>[] PLAIN_THREE_STEP = {ClusterItThreeStepFlow.class, ClusterItPlainThreeStepFlow.class};
+
   private static ClusterItThreeStepFlow threeStepState(StoredFlow stored) {
-    PersistentStateMapping mapping = Objects.requireNonNull(PersistentStateMapping.of(ClusterItThreeStepFlow.class));
+    boolean plain =
+        stored.flowTypeName().equals(PersistentStateMapping.flowTypeName(ClusterItPlainThreeStepFlow.class));
+    ClusterItThreeStepFlow state = plain ? new ClusterItPlainThreeStepFlow() : new ClusterItThreeStepFlow();
+    PersistentStateMapping mapping = Objects.requireNonNull(PersistentStateMapping.of(state.getClass()));
     byte[] checkpoint = Objects.requireNonNull(stored.checkpoint(), "missing checkpoint for " + stored.flowId());
-    ClusterItThreeStepFlow state = new ClusterItThreeStepFlow();
     mapping.restore(state, mapping.serializer().deserializeCheckpoint(checkpoint).flowState());
     return state;
   }
@@ -3020,7 +3171,7 @@ public class ClusterExecutorIT {
     return false;
   }
 
-  private static boolean hasCause(Throwable error, Class<? extends Throwable> type) {
+  static boolean hasCause(Throwable error, Class<? extends Throwable> type) {
     Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
     for (Throwable cause = error; cause != null && seen.add(cause); cause = cause.getCause()) {
       if (type.isInstance(cause)) {
@@ -3142,7 +3293,12 @@ public class ClusterExecutorIT {
   private static ClusterFlowCreator.Builder creator(Pool pool) {
     return ClusterFlowCreator.builder(pool)
         .tables(TABLES)
-        .flowTypes(ClusterItFlow.class, ClusterItThreeStepFlow.class, ClusterItLoadFlow.class);
+        .flowTypes(
+            ClusterItFlow.class,
+            ClusterItThreeStepFlow.class,
+            ClusterItPlainThreeStepFlow.class,
+            ClusterItLoadFlow.class,
+            ClusterItEndingFlow.class);
   }
 
   /** Submits {@code flow}, for any executor to run at its next poll; its FlowId. */
@@ -3455,6 +3611,56 @@ class ClusterItThreeStepFlow {
   static Transition c(@InOut(throwIfNull = true) InOutPrm<String> trail, @Terminal Transition end) {
     ran("c", C_RUNS, trail);
     return end;
+  }
+}
+
+/** {@link ClusterItThreeStepFlow} without its EventProfile, which a FlowSubType doesn't inherit. */
+@FlowType(name = "ClusterIT_PlainThreeStep", extendz = ClusterItThreeStepFlow.class)
+@Persistent
+class ClusterItPlainThreeStepFlow extends ClusterItThreeStepFlow {}
+
+/** One step, run {@code iterations} times, then the end, delayed if {@code delayMillis} isn't zero. No EventProfiles. */
+@FlowType(name = "ClusterIT_Ending", firstStep = "again")
+@Persistent
+class ClusterItEndingFlow {
+  static final AtomicInteger RUNS = new AtomicInteger();
+  /** Run once, by the next last iteration, before it returns. */
+  private static final AtomicReference<Runnable> IN_LAST = new AtomicReference<>();
+
+  @State @Persist int iterations;
+  @State @Persist long delayMillis;
+  @State @Persist int done;
+
+  ClusterItEndingFlow() {}
+
+  ClusterItEndingFlow(int iterations, long delayMillis) {
+    this.iterations = iterations;
+    this.delayMillis = delayMillis;
+  }
+
+  static void reset(@Nullable Runnable inLast) {
+    RUNS.set(0);
+    IN_LAST.set(inLast);
+  }
+
+  @SimpleStepFunction
+  static Transition again(
+      @In int iterations,
+      @In long delayMillis,
+      @InOut(throwIfNull = true) InOutPrm<Integer> done,
+      @StepRef Transition again,
+      @Terminal Transition end) {
+    RUNS.incrementAndGet();
+    int now = done.getInValue() + 1;
+    done.setOutValue(now);
+    if (now < iterations) {
+      return again;
+    }
+    Runnable action = IN_LAST.getAndSet(null);
+    if (action != null) {
+      action.run();
+    }
+    return delayMillis == 0 ? end : end.setDelay(Duration.ofMillis(delayMillis));
   }
 }
 

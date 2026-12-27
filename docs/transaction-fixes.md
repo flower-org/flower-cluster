@@ -19,7 +19,7 @@ Savings are estimated uncached round trips unless stated otherwise.
 | FIX-04 | P1 | **Done.** Eliminate the initial Flow SELECT before intermediate and final saves (4–5). | 10 per Flow |
 | FIX-05 | P1 | **Done.** Remove the hook savepoint pair only if rollback detection and retry behavior are preserved (4–5). | 10 per Flow |
 | FIX-06 | P1 | **Done.** Eliminate the executor lock SELECT during acquisition (3a–3b). | 2 per attempt reaching the resource write |
-| FIX-12 | P1 | Review whether a checkpoint commit can be removed safely. Design only. | 1 commit per omitted save |
+| FIX-12 | P1 | **Done: `mergeLastStepSave`, on by default in `ClusterExecutor`.** Make the final save in place of the last step's. | 1 commit per Flow, measured; round trips not measured |
 | FIX-07 | P2 | Replace generic release with a conditional UPDATE, guarded or autocommit (6). | 14 or 20 per successful release |
 | FIX-08 | P2 | Release all holdings with one UPDATE during node cleanup (11–12). | 8 per cleanup with holdings |
 | FIX-09 | P2 | Bound memory used to track attempted Flow keys during candidate refresh (2). | Memory stability |
@@ -137,23 +137,33 @@ ROLLBACK TO SAVEPOINT flower_tx_guard;
 
 ### Review checkpoint frequency before P2
 
-**FIX-12. Design review only.** The user decides whether the change in
-recovery behavior is acceptable. Document the crash points, persisted state,
-events and steps that could replay, and any repeated external side effects.
-Evaluate these options independently.
+**FIX-12. Done: option A, on by default in `ClusterExecutor`.** Three ways to save a
+commit were considered:
 
-1. **Omit the `BEFORE_FLOW` checkpoint for submitted Flows.** The initial
-   state is already durable. Until the first step's save commits, the Flow
-   would remain SUBMITTED. A crash could replay completed `BEFORE_FLOW`
-   functions from the original submission and lose their unsaved state.
-2. **Combine the last step's checkpoint with finalization.** A crash before
-   the final commit could repeat the last step. Account for terminal delays,
-   `AFTER_FLOW` functions and their failures, which can extend the replay window.
+- **A. Merge the last step's save with the final one. Implemented** as
+  [`mergeLastStepSave`](../../flower-persistence/docs/persistence.md#merging-the-last-steps-save), only
+  for Flows whose end has no delay, with no other EventProfile and with the default checkpoints.
+- **B. Omit the `BEFORE_FLOW` save. Rejected.** After a crash in the first step its rerun would be a
+  fresh start: `wasResumed()` would be false though the step may have run, `BEFORE_FLOW`
+  functions would run again, and their unsaved state would be lost.
+- **C. Do the `BEFORE_FLOW` save inside the claim. Not done yet**; worth investigating next.
 
-Each omitted intermediate save would remove one of seven lifecycle commits
-and 10 uncached round trips today. Measure
-durable storage and Galera separately if the user approves an implementation.
-The cost model below retains all five saves.
+A removes one of seven lifecycle commits: measured, five committed checkpoint saves per Flow
+became four, with the same Transitions. Three matched off/on pairs each on MariaDB 11.4.5 and a
+two-member Percona XtraDB Cluster 8.4.13, disk-backed, `innodb_flush_log_at_trx_commit=1`, four
+executors, 3,000 Flows a run. A won all six pairs:
+
+| | MariaDB | Galera |
+|---|---:|---:|
+| Committed Transitions/s, median paired change | +15.4% | +6.6% |
+| Database CPU per Flow, median paired change | −10.8% | −16.7% |
+| JVM CPU per Flow, median paired change | −5.7% | −2.0% |
+
+Database CPU fell in every pair. The estimated 10 uncached round trips saved weren't measured. One
+merged Galera run lost a member once, a heartbeat finishing after its deadline: fencing refused 19
+writes, 19 steps ran again, and every Flow finished. The other five Galera runs had none, and
+nothing ties it to A; it's to be looked into separately. The host was shared. The cost model
+below has A off.
 
 ### Rare paths and follow-up work
 
@@ -191,8 +201,8 @@ changes. Measure throughput independently of these protocol estimates.
 
 ## Review and execution
 
-Start with the baseline once authorized. FIX-12 and FIX-11 are design
-reviews. Implementation of either requires a separate decision.
+Start with the baseline once authorized. FIX-11 is a design
+review. Its implementation requires a separate decision.
 
 After approval, keep each change independently reviewable. Include regression
 tests and affected documentation. Preserve ownership fencing, recovery and

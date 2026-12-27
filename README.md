@@ -99,6 +99,11 @@ creator.create(new OrderFlow(...), Instant.now().plus(Duration.ofHours(1)));  //
   over all pages; Flows acquired still run concurrently. With a limit, `refreshCandidatesAfter(k)` reads a page again
   once `k` of its candidates were tried, leaving out the Flows taken meanwhile: with a large `pickUpPageSize`,
   processes then choose among many Flows, and seldom the same. It costs more candidate queries.
+- **Finishing.** By default a Flow's final save is made in place of its last step's, one transaction less: in the
+  [FIX-12 benchmark](docs/transaction-fixes.md#review-checkpoint-frequency-before-p2), throughput rose and database
+  CPU per Flow fell on MariaDB and on Galera. `mergeLastStepSave(false)` makes both saves. It only applies to Flows whose end has no delay, with no
+  other EventProfile attached, default ones included, and with the default checkpoints. See
+  [flower-persistence](../flower-persistence/docs/persistence.md#merging-the-last-steps-save).
 - **Release.** A Flow is released when its execution ends without finishing it, and on shutdown. A periodic sweep
   releases anything the process's lock still holds without an execution.
 - **Shutdown** stops new work, stops the Flows' scheduler, drains and releases, then closes the Ephemra node. Close

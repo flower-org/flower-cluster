@@ -100,6 +100,8 @@ import org.junit.jupiter.api.Timeout;
  *   <li>{@code FLOWER_BENCHMARK_CACHE_STATEMENTS}: {@code 1} for each connection of the competing executors, those for
  *       heartbeats included, to keep its prepared statements and reuse them; {@code 0}, the default and the driver's,
  *       to prepare each anew for every execution. The creators' connections never keep any
+ *   <li>{@code FLOWER_BENCHMARK_MERGE_LAST_SAVE}: {@code 1} for each Flow's final save to be made in place of step c's
+ *       ({@code mergeLastStepSave}), one checkpoint less, the default as in {@link ClusterExecutor}; {@code 0} for both. The report says which
  *   <li>{@code FLOWER_BENCHMARK_OBSERVERS}: if {@code 0}, the competing executors run without observers, as every
  *       run did before them: compare the two for the observers' cost. Otherwise each has {@link
  *       BenchmarkObservers}, every module's, counting
@@ -111,7 +113,7 @@ import org.junit.jupiter.api.Timeout;
  * second; successful acquisitions per second, overall and per executor, with those lost; and finished Flows per second.
  * Checkpoints are counted from the Flows' versions: 1 as submitted, which isn't a checkpoint, then one more for each.
  * A Flow's first checkpoint, before its first step, and its last, its completion, have no Transition: Transitions are
- * checkpoints less two a Flow. Also reports, each as p50, p90, p99 and max: from calling {@code create} to step a
+ * checkpoints less two a Flow, or less one with {@code FLOWER_BENCHMARK_MERGE_LAST_SAVE}. Also reports, each as p50, p90, p99 and max: from calling {@code create} to step a
  * first running, if {@code immediate}; from the Flow being eligible (due, or for {@code immediate} its submission
  * acknowledged) to that; and to step c first running. And notifications, the pick-ups requested by them, and the
  * rounds run; steps run again; executors that lost their membership; and on Galera, each member's certification
@@ -142,8 +144,8 @@ public class ClusterBenchmarkIT {
   private static final ClusterTables TABLES = ClusterTables.withPrefix(PREFIX);
   /** How long before the Flows' due time the window's start is snapshotted. */
   private static final long SNAPSHOT_LEAD_MILLIS = 500;
-  /** A Flow's checkpoints without a Transition: its first, before step a, and its last, its completion. */
-  private static final int CHECKPOINTS_WITHOUT_TRANSITION = 2;
+  /** A Flow's Transitions: those of a, b and c. */
+  private static final int TRANSITIONS = 3;
   /** A stress run's, with {@code FLOWER_BENCHMARK_AGGRESSIVE=1}: heartbeats every 250 ms, expiry after 5 s. */
   private static final EphemraConfig AGGRESSIVE =
       EphemraConfig.builder()
@@ -220,6 +222,13 @@ public class ClusterBenchmarkIT {
         cacheSetting.equals("0") || cacheSetting.equals("1"),
         "FLOWER_BENCHMARK_CACHE_STATEMENTS must be 0 or 1, not " + cacheSetting);
     boolean cacheStatements = cacheSetting.equals("1");
+    String mergeSetting = TestDatabases.env("FLOWER_BENCHMARK_MERGE_LAST_SAVE", "1");
+    assertTrue(
+        mergeSetting.equals("0") || mergeSetting.equals("1"),
+        "FLOWER_BENCHMARK_MERGE_LAST_SAVE must be 0 or 1, not " + mergeSetting);
+    boolean mergeLastSave = mergeSetting.equals("1");
+    // The first, before step a, and the last, unless it's made in place of c's
+    int checkpointsWithoutTransition = mergeLastSave ? 1 : 2;
     long leadMillis = TimeUnit.SECONDS.toMillis(intEnv("FLOWER_BENCHMARK_LEAD_SECONDS", 120));
 
     List<MySQLConnectOptions> members = new ArrayList<>();
@@ -268,6 +277,7 @@ public class ClusterBenchmarkIT {
               1,
               1,
               shuffle,
+              mergeLastSave,
               0,
               0,
               pollMillis,
@@ -279,6 +289,8 @@ public class ClusterBenchmarkIT {
           "the reference Flow finished",
           Duration.ofSeconds(60));
       long finalVersion = Objects.requireNonNull(stored(first, referenceId)).version();
+      assertEquals(
+          1 + TRANSITIONS + checkpointsWithoutTransition, finalVersion, "the reference Flow's version, as configured");
       stop(first, running);
 
       Submissions submissions = new Submissions(flowCount, submitConcurrency, submitRate);
@@ -316,6 +328,7 @@ public class ClusterBenchmarkIT {
                 capacity,
                 pageSize,
                 shuffle,
+                mergeLastSave,
                 acquisitionLimit,
                 refreshAfter,
                 pollMillis,
@@ -402,7 +415,7 @@ public class ClusterBenchmarkIT {
       // From the executors, not their rounds' events: a round still running hasn't reported yet
       int peakAcquiring = pickers.stream().mapToInt(ClusterExecutor::peakAcquiring).max().orElse(0);
       assertEquals(0, count(admin, "SELECT COUNT(*) FROM {flocker_resource}"), "Flows' resources left");
-      long transitions = checkpoints - (long) CHECKPOINTS_WITHOUT_TRANSITION * flowCount;
+      long transitions = checkpoints - (long) checkpointsWithoutTransition * flowCount;
       int replays = 0;
       for (int id = 0; id < flowCount; id++) {
         int[] runs = BenchFlow.runs(id);
@@ -448,6 +461,11 @@ public class ClusterBenchmarkIT {
               ? "kept by each connection and reused, after it prepared them once"
               : "prepared anew for every execution",
           cacheSetting);
+      line(
+          report,
+          "final save: %s (FLOWER_BENCHMARK_MERGE_LAST_SAVE=%s)",
+          mergeLastSave ? "in place of the last step's" : "after the last step's own",
+          mergeSetting);
       line(
           report,
           "pick-up order within a page: %s (FLOWER_BENCHMARK_SHUFFLE=%s%s)",
@@ -584,6 +602,13 @@ public class ClusterBenchmarkIT {
             checkpoints,
             writes,
             writes == checkpoints ? "" : ": DIFFERENT");
+        long observedTransitions = together.sum("write-transition");
+        line(
+            report,
+            "  cross-check: committed Transitions %d from the checkpoints, %d observed%s",
+            transitions,
+            observedTransitions,
+            observedTransitions == transitions ? "" : ": DIFFERENT");
         line(
             report,
             "  cross-check: successful acquisitions %d by the executors' counters, %d observed ACQUIRED%s",
@@ -642,6 +667,7 @@ public class ClusterBenchmarkIT {
       int capacity,
       int pageSize,
       boolean shuffle,
+      boolean mergeLastSave,
       int acquisitionLimit,
       int refreshAfter,
       int pollMillis,
@@ -655,6 +681,7 @@ public class ClusterBenchmarkIT {
             .maxRunning(capacity)
             .pickUpPageSize(pageSize)
             .shufflePickUpPage(shuffle)
+            .mergeLastStepSave(mergeLastSave)
             .pollInterval(Duration.ofMillis(pollMillis))
             .sweepInterval(SWEEP_INTERVAL)
             .drainTimeout(Duration.ofSeconds(60));

@@ -134,6 +134,10 @@ final class BenchmarkObservers {
         @Override
         public void onWrite(FlowWriteEvent event) {
           Window w = window;
+          // Before the write: the benchmark closes its window once every write is counted
+          if (event.outcome() == FlowWriteEvent.Outcome.COMMITTED && event.hasTransition()) {
+            w.count("write-transition");
+          }
           w.count("write|" + event.kind() + "|" + event.outcome());
           w.record("write-latency|" + event.kind(), event.latency());
           w.record("write-attempts|" + event.kind(), event.attempts());

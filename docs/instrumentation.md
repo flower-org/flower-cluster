@@ -316,6 +316,7 @@ public record FlowWriteEvent(
     String flowId,                  // for logs only
     HookedWrite.Kind kind,          // SUBMIT, CREATE, UPDATE, FINAL: SUBMIT is a submission, which no hook sees
     @Nullable Checkpoint checkpoint, // the checkpoint saved; null for a fail, which keeps none
+    boolean mergedTransition,       // a final save made in place of the last step's (mergeLastStepSave)
     FlowStatus resultingStatus,     // RUNNING, FINISHED, FAILED: what the record says if it committed
     Outcome outcome,
     int attempts,                   // zero if INVALID
@@ -353,7 +354,8 @@ The event names the **checkpoint** written, rather than classifying it. Three ch
 (`AFTER_TRANSIT`, `AFTER_STEP_ITERATION`, `AFTER_STEP`; see `Checkpoint.hasTransition()`): an application enabling
 all three persists one Transition up to three times. Counting decisions is the consumer's call, from its own
 checkpoint configuration. The benchmark, with its configuration, counts one Transition per committed write with
-`checkpoint.hasTransition()`, and keeps the database's version count as the reference.
+`event.hasTransition()`, which includes the last step's when `mergeLastStepSave` merged it into the final save
+(`checkpoint.hasTransition()` misses it), and keeps the database's version count as the reference.
 
 Each attempt is also a `TransactionEvent`, labelled `store.save`.
 

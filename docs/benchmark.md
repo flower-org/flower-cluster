@@ -498,6 +498,11 @@ is larger. Each report says which. Among the observers' counts, `candidate-query
 those reading a page again included, `candidate-query-latency` how long each took, the wait for a connection
 included, and `candidate-query-returned` the rows returned: compare their cost with the losses saved.
 
+`FLOWER_BENCHMARK_MERGE_LAST_SAVE=1`, the default as in `ClusterExecutor`, makes each Flow's final save in place of
+its last step's (`mergeLastStepSave`, FIX-12); `0` makes both. Each report says which. A merged Flow commits four
+checkpoints rather than five, and still three Transitions: compare Transitions/s or Flows/s, not checkpoints/s. The
+report cross-checks the Transitions derived from the checkpoints with those the writes report.
+
 Set `FLOWER_BENCHMARK_CACHE_STATEMENTS=1` for each connection of the competing executors to keep its prepared
 statements and reuse them, or `0`, the default, to prepare each anew for every execution, as every earlier run did.
 Their heartbeat connections follow the setting too. The creators' never cache, so submission stays comparable. Each

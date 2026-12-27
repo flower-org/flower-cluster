@@ -264,7 +264,8 @@ public final class ClusterExecutor {
             builder.clock,
             (flowId, flowTypeName) -> {
               throw new UnmanagedStartException(flowId, flowTypeName);
-            });
+            },
+            builder.mergeLastStepSave);
     List<String> names = new ArrayList<>();
     for (Class<?> flowType : builder.flowTypes) {
       requirePersistent(flowType);
@@ -1591,6 +1592,7 @@ public final class ClusterExecutor {
     private Supplier<? extends Random> pageRandom = ThreadLocalRandom::current;
     private Consumer<FlowFuture<?>> onExecution = execution -> {};
     private Set<Checkpoint> checkpoints = FlowerPersistence.DEFAULT_CHECKPOINTS;
+    private boolean mergeLastStepSave = true;
     private Clock clock = Clock.systemUTC();
     private RetryPolicy retry = RetryPolicy.DEFAULT;
     @Nullable private Pool heartbeatPool;
@@ -1808,6 +1810,18 @@ public final class ClusterExecutor {
     /** The checkpoints saved; see {@link FlowerPersistence#install}. */
     public Builder checkpoints(Set<Checkpoint> value) {
       checkpoints = Set.copyOf(value);
+      return this;
+    }
+
+    /**
+     * Whether a Flow's final save is made right after its last step, in place of that step's own: one transaction less.
+     * True by default; false makes both saves. Only if the last Transition has no delay, no other EventProfile is attached to the Flow, default
+     * ones included, and {@link #checkpoints} are the default ones; otherwise both saves are made. See {@link
+     * FlowerPersistence#install(com.flower.conf.FlowerEngine, com.flower.persistence.FlowStore, Set, Clock,
+     * com.flower.persistence.ExecutionContextFactory, boolean)}.
+     */
+    public Builder mergeLastStepSave(boolean value) {
+      mergeLastStepSave = value;
       return this;
     }
 

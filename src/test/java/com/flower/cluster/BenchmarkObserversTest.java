@@ -119,6 +119,9 @@ public class BenchmarkObserversTest {
     assertEquals(1, window.sum("tx|cluster.acquire|COMMITTED"));
     assertEquals(2, window.sumOf("tx|"));
     assertEquals(1, window.sum("write|UPDATE|COMMITTED"));
+    assertEquals(0, window.sum("write-transition"));
+    observers.flowStore.onWrite(write(HookedWrite.Kind.FINAL, Map.of()));
+    assertEquals(1, observers.current().sum("write-transition"), "merged into the final save");
     assertEquals(2, window.sum("write-retry|SNAPSHOT_CONFLICT"));
     assertEquals(3, window.sum("write-attempts|UPDATE"));
 
@@ -170,6 +173,7 @@ public class BenchmarkObserversTest {
         "flow",
         kind,
         null,
+        kind == HookedWrite.Kind.FINAL,
         FlowStatus.RUNNING,
         FlowWriteEvent.Outcome.COMMITTED,
         3,
