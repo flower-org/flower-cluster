@@ -1228,6 +1228,213 @@ public class ClusterExecutorIT {
         });
   }
 
+  // ---------------- The node's cleanup, by either path (FIX-08) ----------------
+
+  /** The node's cleanup's release of everything its lock holds: F-Locker's {@code releaseAll}. */
+  private static final String RELEASE_ALL =
+      TABLES.render(
+          "UPDATE {flocker_resource} FORCE INDEX ("
+              + MySqlFLockerEngine.RESOURCE_LOCK_INDEX
+              + ") SET lock_id = NULL, ownership_generation = ownership_generation + 1 WHERE lock_id = ?");
+
+  /**
+   * The node's loss hook releases its Flow, and deletes its row and lock: the voters, deleting the node later, find
+   * nothing more to release. The stale owner's save is refused; the Flow is resumed from its committed checkpoint,
+   * step a running again, and finishes once.
+   */
+  @Test
+  void aLossHookReleasesTheNodesFlowsAndLeavesTheVotersOnlyItsRow() throws Exception {
+    cleanedUp(false);
+  }
+
+  /**
+   * The node's loss hook fails, and isn't retried: the node keeps its Flow, row and lock until the voters delete it,
+   * whose delete hook releases them. Then as {@link #aLossHookReleasesTheNodesFlowsAndLeavesTheVotersOnlyItsRow}.
+   */
+  @Test
+  void aFailedLossHookLeavesTheNodesFlowsToTheVotersCleanup() throws Exception {
+    cleanedUp(true);
+  }
+
+  /**
+   * A node lost while one of its Flows, its first checkpoint committed, waits at step a's save. Its loss hook runs as
+   * Ephemra runs it, on a connection of its own, and succeeds or, if {@code lossHookFails}, has its COMMIT dropped after
+   * the release. Then the node goes, and the voters delete it.
+   */
+  private void cleanedUp(boolean lossHookFails) throws Exception {
+    EphemraConfig quorumOfTwo = FAST.toBuilder().minQuorum(2).build();
+    // Voters that can't run the Flow: it stays where the cleanup leaves it until the resumer starts
+    started("it-b", builder -> builder.ephemraConfig(quorumOfTwo).flowTypes());
+    started("it-c", builder -> builder.ephemraConfig(quorumOfTwo).flowTypes());
+    AtomicReference<FaultProxy.Hold> stepSave = new AtomicReference<>();
+    RecordingClusterObserver observed = new RecordingClusterObserver();
+    MySQLConnectOptions direct = Objects.requireNonNull(options);
+    withProxiedExecutor(
+        // Step a's save's first statement
+        proxy -> stepSave.set(proxy.hold(FENCE)),
+        builder -> early(observed).accept(builder.ephemraConfig(quorumOfTwo).retry(RetryPolicy.NONE)),
+        (executor, proxy) -> {
+          ClusterExecutor.Node node = Objects.requireNonNull(executor.currentNode());
+          Execution<ClusterItFlow> lost = run(executor, new ClusterItFlow(1));
+          String flowId = lost.getFlowId().toString();
+          Objects.requireNonNull(stepSave.get()).reached.get(30, TimeUnit.SECONDS);
+          assertEquals(1, ClusterItFlow.A_RUNS.get(), "step a, before its save");
+          long flowKey = flowKey(flowId);
+          long generation =
+              count("SELECT ownership_generation FROM {flocker_resource} WHERE resource_id = ?", flowKey);
+
+          try (FaultProxy lossProxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+            Pool lossPool = proxiedPool(direct, lossProxy);
+            try {
+              // Its release run, then its COMMIT dropped: the server rolls it back as the connection closes
+              CompletableFuture<Void> dropped =
+                  lossHookFails ? lossProxy.arm(FaultProxy.Fault.DROP_COMMIT, RELEASE_ALL) : null;
+              CompletableFuture<Void> lossHook =
+                  new MySqlEphemraStore(lossPool, TABLES.ephemra())
+                      .runLossHook(
+                          new LostNode(node.nodeId(), "it-proxied", true, LossReason.ABANDON),
+                          (tx, lostNode) ->
+                              Transactions.toCompletable(executor.releaseNode(tx, lostNode.nodeId())));
+              if (dropped != null) {
+                dropped.get(30, TimeUnit.SECONDS);
+                assertThrows(ExecutionException.class, () -> lossHook.get(30, TimeUnit.SECONDS));
+                // Not retried: all of it still the node's
+                assertEquals(node.lockId(), lockOf(flowKey), "still held");
+                assertEquals(1, mappings(node), "its row kept");
+                assertEquals(1, lockRows(pool, node), "its lock kept");
+              } else {
+                lossHook.get(30, TimeUnit.SECONDS);
+                assertReleased(flowKey, generation, node);
+                assertEquals(
+                    1,
+                    count("SELECT COUNT(*) FROM {ephemeral_node} WHERE ephemeral_node_id = ?", node.nodeId()),
+                    "the node itself left to the voters");
+                // The stale owner's save: refused, as its ownership is gone
+                Objects.requireNonNull(stepSave.get()).release();
+                ExecutionException e =
+                    assertThrows(ExecutionException.class, () -> lost.getFuture().get(30, TimeUnit.SECONDS));
+                assertTrue(hasCause(e, OwnershipLostException.class), causes(e));
+              }
+            } finally {
+              await(lossPool.close());
+            }
+          }
+
+          proxy.down();
+          awaitTrue(
+              () -> count("SELECT COUNT(*) FROM {ephemeral_node} WHERE ephemeral_node_id = ?", node.nodeId()) == 0,
+              "the node deleted by the voters");
+          // Released once, by whichever cleanup did it
+          assertReleased(flowKey, generation, node);
+          StoredFlow checkpointed = Objects.requireNonNull(stored(executors.get(0), flowId));
+          assertEquals(FlowStatus.RUNNING, checkpointed.status(), "its committed checkpoint kept");
+          assertEquals(Checkpoint.BEFORE_FLOW, checkpointed.at());
+
+          proxy.up();
+          proxy.releaseHolds();
+          if (lossHookFails) {
+            // Whatever its save got: its connection went down meanwhile, and its ownership with the cleanup
+            assertThrows(ExecutionException.class, () -> lost.getFuture().get(30, TimeUnit.SECONDS));
+          }
+          ClusterExecutor resumer = started("it-d", early(observed));
+          awaitTrue(() -> status(resumer, flowId) == FlowStatus.FINISHED, "finished by the resumer");
+          assertEquals("ab", finalState(Objects.requireNonNull(stored(resumer, flowId))).trail);
+          // Not checkpointed after it: step a runs again, resumed; step b once
+          assertEquals(2, ClusterItFlow.A_RUNS.get(), "step a: the lost execution's, then the resumed one's");
+          assertEquals(List.of(false, true), ClusterItFlow.A_RESUMED);
+          assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b");
+          assertSettled(resumer, flowId);
+          assertEquals(
+              0,
+              count(
+                  "SELECT COUNT(*) FROM {flocker_resource} r WHERE r.lock_id IS NOT NULL AND NOT EXISTS"
+                      + " (SELECT 1 FROM {executor_node} n WHERE n.lock_id = r.lock_id)"),
+              "nothing held by a lock without its executor");
+        });
+  }
+
+  /** The Flow's resource: free, a period on from {@code generation}, its node's row and lock deleted. */
+  private static void assertReleased(long flowKey, long generation, ClusterExecutor.Node node) {
+    assertEquals(
+        1,
+        count(
+            "SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id IS NULL"
+                + " AND ownership_generation = ?",
+            flowKey,
+            generation + 1),
+        "released, once");
+    assertEquals(0, mappings(node), "its row deleted");
+    assertEquals(0, lockRows(pool, node), "its lock deleted");
+  }
+
+  /**
+   * Waits until a transaction is blocked on a row lock: so it has actually reached it. Reads {@code
+   * information_schema.INNODB_TRX}, which needs the PROCESS privilege.
+   */
+  private static void awaitLockWait() throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (System.nanoTime() < deadline) {
+      if (count("SELECT COUNT(*) FROM information_schema.INNODB_TRX WHERE trx_state = 'LOCK WAIT'") > 0) {
+        return;
+      }
+      // MariaDB can keep returning stale INNODB_TRX rows when polled too often
+      Thread.sleep(200);
+    }
+    throw new AssertionError("no transaction waited on a lock");
+  }
+
+  /** The resource's lock, or 0 if it's free. */
+  private static long lockOf(long flowKey) {
+    return count("SELECT COALESCE(lock_id, 0) FROM {flocker_resource} WHERE resource_id = ?", flowKey);
+  }
+
+  private static long mappings(ClusterExecutor.Node node) {
+    return count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", node.nodeId());
+  }
+
+  /**
+   * Both cleanups of one node at once, its loss hook's and the voters' delete hook's: the first holds its COMMIT, the
+   * second waits for its row lock, then finds no row, and does nothing. Released once.
+   */
+  @Test
+  void bothCleanupsOfANodeReleaseItOnce() throws Exception {
+    ClusterExecutor executor = started("it-a", builder -> builder.flowTypes());
+    ClusterExecutor.Node node = Objects.requireNonNull(executor.currentNode());
+    MySqlFLockerEngine flocker = new MySqlFLockerEngine(pool, TABLES.flocker());
+    for (long key : List.of(910_001L, 910_002L, 910_003L)) {
+      await(GuardedTransactions.run(pool, tx -> flocker.createLockedLeaf(tx, key, node.lockId()).mapEmpty()));
+    }
+    MySQLConnectOptions direct = Objects.requireNonNull(options);
+    try (FaultProxy first = new FaultProxy(direct.getHost(), direct.getPort())) {
+      Pool firstPool = proxiedPool(direct, first);
+      try {
+        FaultProxy.Hold held = first.holdCommit(CLEANUP);
+        Future<Void> one = GuardedTransactions.run(firstPool, tx -> executor.releaseNode(tx, node.nodeId()));
+        held.reached.get(30, TimeUnit.SECONDS);
+        Future<Void> other = GuardedTransactions.run(pool, tx -> executor.releaseNode(tx, node.nodeId()));
+        awaitLockWait();
+        assertFalse(other.isComplete(), "the second waits for the first's row lock");
+        held.release();
+        await(one);
+        await(other);
+      } finally {
+        await(firstPool.close());
+      }
+    }
+    for (long key : List.of(910_001L, 910_002L, 910_003L)) {
+      assertEquals(
+          1,
+          count(
+              "SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ? AND lock_id IS NULL"
+                  + " AND ownership_generation = 2",
+              key),
+          "released once: " + key);
+      sql(TABLES.render("DELETE FROM {flocker_resource} WHERE resource_id = " + key));
+    }
+    assertEquals(0, mappings(node));
+    assertEquals(0, lockRows(pool, node));
+  }
+
   /**
    * Shutdown while a first acquisition that writes the Flow's checkpoint is pending: once its COMMIT goes through, the
    * Flow doesn't start here, and is released, RUNNING at BEFORE_FLOW. Another executor resumes it after BEFORE_FLOW.

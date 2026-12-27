@@ -1,6 +1,6 @@
 # Transaction overhead reduction — proposed fix backlog
 
-**Status — backlog approved in review. FIX-01, FIX-02, FIX-13, FIX-04, FIX-05, FIX-14, FIX-03, FIX-06, FIX-12, FIX-12C, FIX-07 and FIX-11 are done.**
+**Status — backlog approved in review. FIX-01, FIX-02, FIX-13, FIX-04, FIX-05, FIX-14, FIX-03, FIX-06, FIX-12, FIX-12C, FIX-07, FIX-11 and FIX-08 are done.**
 See the [engineering notes](notes.md) for trade-offs and the
 [transaction inventory](transactions.md) for current SQL and operation numbers.
 
@@ -22,7 +22,7 @@ Savings are estimated uncached round trips unless stated otherwise.
 | FIX-12 | P1 | **Done: `mergeLastStepSave`, on by default in `ClusterExecutor`.** Make the final save in place of the last step's. | 1 commit per Flow, measured; round trips not measured |
 | FIX-12C | P1 | **Done: `firstCheckpointInAcquisition`, on by default in `ClusterExecutor`.** Write the `BEFORE_FLOW` checkpoint in the acquisition (3a–3b). [Design and benchmark](fix-12c-design.md). | 1 transaction per Flow, measured: Transitions/s +15.6% MariaDB, +13.7% Galera |
 | FIX-07 | P2 | **Done, guarded only; release throughput doubled on MariaDB and PXC: [fix-07-design.md](fix-07-design.md).** Replace generic release with a conditional UPDATE (6). Autocommit deferred. | 14 per release (20 in autocommit, deferred) |
-| FIX-08 | P2 | Release all holdings with one UPDATE during node cleanup (11–12). | 8 per cleanup with holdings |
+| FIX-08 | P2 | **Done: [fix-08-design.md](fix-08-design.md).** Release all holdings with one UPDATE during node cleanup (11–12), through the forced `lock_id` index: no ceiling on holdings, and unrelated acquisitions no longer wait on a dense cleanup. | 8 per cleanup with holdings |
 | FIX-09 | P2 | Bound memory used to track attempted Flow keys during candidate refresh (2). | Memory stability |
 | FIX-10b | P2 | Change discovery only if FIX-10a supports it and FIX-09 is complete (2). | Depends on measurements |
 | FIX-11 | P3 | **Done, option B; contended throughput +13% on PXC: [fix-11-design.md](fix-11-design.md).** The guard's statements packed into three queries a commit, two a rollback. | 12 per Flow, warm (34 → 22) |
@@ -65,7 +65,7 @@ Savings are estimated uncached round trips unless stated otherwise.
 
 ### Main path
 
-**F-Locker API.** `deleteStandalone` exists since FIX-03. The others are proposed. Keep the existing general
+**F-Locker API.** `deleteStandalone` exists since FIX-03, `releaseStandalone` since FIX-07, `releaseAll` since FIX-08. Keep the existing general
 methods available to other callers.
 
 | Task | Method | Zero affected rows |
@@ -228,8 +228,18 @@ below has A off.
   release with nothing to release now commits empty. Autocommit is deferred: it
   would bypass the guard's `OP_RELEASE` events, and its hidden-rollback
   behaviour needs validating first.
-- **FIX-08.** Keep bulk release and lock deletion in one transaction. Test
-  empty and large ownership sets, rollback, lock ordering and concurrent claims.
+- **FIX-08. Done.** Bulk release and lock deletion stay in one transaction.
+  The `UPDATE` forces `idx_resource_lock`: unforced, every server scanned the
+  table for a lock holding most of it, locking every resource.
+- **Follow-up — the cleanup's lock-order deadlock.** An acquisition with a
+  node's own lock, waiting on that node's cleanup, deadlocks with its deletion
+  of the lock: confirmed in FIX-08. The victim depends on the acquisition:
+  claiming an existing resource, the cleanup on MariaDB and MySQL and the
+  acquisition on both Galera servers; creating a new one, the acquisition on
+  all four. Correct either way, as the voters' cleanup is retried. Locking the
+  `lock` row first, in the cleanup's mapping read, may avoid it without an
+  additional round trip; that order hasn't been validated. See
+  [fix-08-design.md](fix-08-design.md#lock-ordering). Investigate separately.
 - **FIX-09.** Test a continuously replenished backlog. Show bounded memory
   and progress. Document when a previously tried Flow can be attempted again.
 - **FIX-10b.** Proceed only after FIX-09 defines the tried-key rules and

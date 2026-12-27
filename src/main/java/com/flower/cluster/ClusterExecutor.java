@@ -512,10 +512,12 @@ public final class ClusterExecutor {
   }
 
   /**
-   * Delete and loss hooks: releases everything the node's lock holds, and deletes its row and lock. Whichever hook
-   * reads the row first does it; the other finds no row, and does nothing. In one transaction, the hook's: an
-   * acquisition locking with the lock either commits first, and is released here, or finds the lock gone. Package
-   * visible for tests, which run it as a loss hook on another Galera member.
+   * Delete and loss hooks: releases everything the node's lock holds, with one {@code UPDATE} (FIX-08), and deletes
+   * its row and lock. Whichever hook reads the row first does it; the other finds no row, and does nothing. In one
+   * transaction, the hook's: an acquisition locking with the lock either commits first, and is released here, or
+   * finds the lock gone. The voters' delete hook is retried at their next sweep if it fails; the loss hook is tried
+   * once, and if it fails, the voters' cleanup releases the node's Flows instead. Package visible for tests, which run
+   * it as a loss hook on another Galera member.
    */
   Future<Void> releaseNode(SqlConnection tx, String nodeId) {
     return tx.preparedQuery(selectNodeSql)
@@ -527,8 +529,8 @@ public final class ClusterExecutor {
               }
               long lockId = rows.iterator().next().getLong("lock_id");
               return flocker
-                  .unlockAll(tx, lockId)
-                  .compose(ignored -> tx.preparedQuery(deleteNodeSql).execute(Tuple.of(nodeId)))
+                  .releaseAll(tx, lockId)
+                  .compose(released -> tx.preparedQuery(deleteNodeSql).execute(Tuple.of(nodeId)))
                   .compose(ignored -> flocker.deleteLock(tx, lockId))
                   .mapEmpty();
             });

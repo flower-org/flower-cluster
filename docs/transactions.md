@@ -752,46 +752,17 @@ expiry votes and the Ephemra node.
 SELECT lock_id FROM `cluster_executor_node` WHERE ephemeral_node_id = ? FOR UPDATE;
 ```
 
-If the mapping exists, read all resources held by its lock.
+If the mapping exists, release everything its lock holds with one statement
+(FIX-08). It binds only the lock, so it has no limit on how many resources;
+the old `unlockAll` bound each one, and failed past 65,534.
 
 ```sql
--- Lock the resources held by this instance in ID order before releasing them.
-SELECT resource_id
-FROM `flocker_resource`
-WHERE lock_id = ?
-ORDER BY resource_id
-FOR UPDATE;
-```
-
-Only for a nonempty result, clear and reload the returned resource IDs.
-
-```sql
--- Release the selected holdings and invalidate all their old ownership tokens.
-UPDATE `flocker_resource`
+-- Release every holding and invalidate all their old ownership tokens. The index
+-- is forced: scanning the table, as the optimizer does when the lock holds most of
+-- it, would lock every resource. Affects 0 rows if the lock held nothing.
+UPDATE `flocker_resource` FORCE INDEX (idx_resource_lock)
 SET lock_id = NULL, ownership_generation = ownership_generation + 1
-WHERE lock_id = ?
-AND resource_id IN (?);
-
--- Reload the released resources and generations for unlockAll's result.
-SELECT resource_id, lock_id, ownership_generation
-FROM `flocker_resource`
-WHERE resource_id IN (?)
-ORDER BY resource_id
-LOCK IN SHARE MODE;
-
--- Load child edges for the resources returned by unlockAll.
-SELECT parent_resource_id, child_resource_id
-FROM `flocker_parenthood`
-WHERE parent_resource_id IN (?)
-ORDER BY parent_resource_id, child_resource_id
-LOCK IN SHARE MODE;
-
--- Load parent edges to complete the unlockAll result.
-SELECT parent_resource_id, child_resource_id
-FROM `flocker_parenthood`
-WHERE child_resource_id IN (?)
-ORDER BY child_resource_id, parent_resource_id
-LOCK IN SHARE MODE;
+WHERE lock_id = ?;
 ```
 
 For an existing mapping, delete it and the lock even if no resources were held.
@@ -821,52 +792,25 @@ DELETE FROM `ephemeral_node` WHERE ephemeral_node_id = ?;
 On membership loss or normal shutdown, lock the executor mapping. If it is
 absent, cleanup is already complete and the transaction has no more work.
 The Ephemra node and its expiry votes remain for the voters to delete (11).
+The loss hook is tried once: if it fails, Ephemra logs it and doesn't retry, and
+the voters' cleanup (11) releases the node's Flows when they delete it.
 
 ```sql
 -- Serialize cleanup on the mapping and find the instance's lock if it still exists.
 SELECT lock_id FROM `cluster_executor_node` WHERE ephemeral_node_id = ? FOR UPDATE;
 ```
 
-If the mapping exists, read all resources held by its lock.
+If the mapping exists, release everything its lock holds with one statement
+(FIX-08). It binds only the lock, so it has no limit on how many resources;
+the old `unlockAll` bound each one, and failed past 65,534.
 
 ```sql
--- Lock the resources held by this instance in ID order before releasing them.
-SELECT resource_id
-FROM `flocker_resource`
-WHERE lock_id = ?
-ORDER BY resource_id
-FOR UPDATE;
-```
-
-Only for a nonempty result, clear and reload the returned resource IDs.
-
-```sql
--- Release the selected holdings and invalidate all their old ownership tokens.
-UPDATE `flocker_resource`
+-- Release every holding and invalidate all their old ownership tokens. The index
+-- is forced: scanning the table, as the optimizer does when the lock holds most of
+-- it, would lock every resource. Affects 0 rows if the lock held nothing.
+UPDATE `flocker_resource` FORCE INDEX (idx_resource_lock)
 SET lock_id = NULL, ownership_generation = ownership_generation + 1
-WHERE lock_id = ?
-AND resource_id IN (?);
-
--- Reload the released resources and generations for unlockAll's result.
-SELECT resource_id, lock_id, ownership_generation
-FROM `flocker_resource`
-WHERE resource_id IN (?)
-ORDER BY resource_id
-LOCK IN SHARE MODE;
-
--- Load child edges for the resources returned by unlockAll.
-SELECT parent_resource_id, child_resource_id
-FROM `flocker_parenthood`
-WHERE parent_resource_id IN (?)
-ORDER BY parent_resource_id, child_resource_id
-LOCK IN SHARE MODE;
-
--- Load parent edges to complete the unlockAll result.
-SELECT parent_resource_id, child_resource_id
-FROM `flocker_parenthood`
-WHERE child_resource_id IN (?)
-ORDER BY child_resource_id, parent_resource_id
-LOCK IN SHARE MODE;
+WHERE lock_id = ?;
 ```
 
 For an existing mapping, delete it and the lock even if no resources were held.
