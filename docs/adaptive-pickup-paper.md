@@ -10,11 +10,11 @@ Flower project · Draft of 28 December 2026
 
 ## Abstract
 
-Executors in Flower Cluster discover runnable workflows by reading the same ordered page from a shared database, then compete to claim them in independent transactions. The database decides every claim, so the scheme is safe without coordination, but it is wasteful: executors that read the same page attempt the same rows. In our baseline, with a fixed limit on simultaneous claims, 59% of claim transactions lost, 1,454 for every 1,000 that won.
+Executors in Flower Cluster discover runnable workflows by reading the same ordered page from a shared database, then compete to claim them in independent transactions. The database decides every claim, so the scheme is safe without coordination, but it is wasteful: executors that read the same page attempt the same rows. With unrestricted or fixed-limit claiming, 60–64% of claim transactions lost: about 1,500 to 1,800 for every 1,000 that won.
 
 We describe *adaptive pick-up*, a claiming policy that needs no shared schedule and no message between executors. Each executor (i) sizes a batch as its share of the visible page, computed from the page size and its own estimate of membership, (ii) attempts first a *preferred partition* of the page derived from its rank, (iii) bounds the claims it has in flight, and (iv) discards the page and reads again after every batch. Preference is advisory. Ownership remains a database decision, and a stale membership view costs efficiency only.
 
-On a single-host MariaDB testbed with four executors, adaptive pick-up won 87–90% of its claims, against 40–55% under fixed limits and 72% with unrestricted claiming. Lost claims fell to 119–149 per 1,000 wins, about a tenth of the fixed-limit baseline, while the mean connection wait of a checkpoint save stayed near 1 ms instead of 120 ms. Replacing a remembered-keys budget with a fresh read after every batch cut lost claims by a further 80% in a 30,000-workflow screening.
+On a single-host MariaDB testbed with four executors, in a matched comparison at identical settings, adaptive pick-up won 87% of its claims, against 36–40% for unrestricted and fixed-limit claiming and 70% for a fixed refresh interval. It lost about 90% fewer claims than the first two and 63–65% fewer than the third, with 70% fewer candidate reads. Median throughput was 10–55% higher on a backlog and 9–31% higher on arriving work, and adaptive pick-up led in every one of six passes. Checkpoint saves waited under 1 ms for a connection, where unrestricted claiming made them wait about half a second. Across the development series the win rate stayed at 87–90% from 50 to 1,000 slots per executor, and replacing a remembered-keys budget with a fresh read after every batch cut lost claims by 80% in a 30,000-workflow screening.
 
 We then compare two partitions of the same page. *Contiguous* slices give the lowest contention: 12.9% of attempts lost. *Interleaved* positions lose 23.8%, because a single removed row changes the preferred executor of every row behind it, and cost 1.4–4.0% of median throughput. In exchange interleaving gives three things.
 
@@ -35,7 +35,7 @@ This paper asks how far that contention can be reduced while keeping the design'
 The paper makes the following contributions.
 
 1. **An algorithm** (Section 3). Adaptive pick-up combines membership-proportional batches, a rank-derived preferred partition, bounded claim concurrency and a fresh read after every batch. We state it precisely and argue that it cannot violate ownership.
-2. **A contention result** (Section 6.1–6.3). Against fixed-limit and unrestricted baselines the policy raises the claim win rate from 40–72% to 87–90% and cuts lost claims per 1,000 wins from 381–1,454 to 119–149, with short checkpoint waits. We separate the contributions of batch size, concurrency and fresh reads.
+2. **A contention result** (Section 6.1–6.3). In a matched comparison the policy raises the claim win rate from 36–40% (unrestricted and fixed-limit claiming) and 70% (fixed refresh) to 87%, cuts lost claims per 1,000 wins from 1,473–1,810 and 414–431 to 149–154, and has the highest throughput in every pass, with short checkpoint waits. We separate the contributions of batch size, concurrency and fresh reads.
 3. **A model of preference shift** (Section 4). Because executors read at different moments, a row's preferred executor can differ between readers. We count how many preferences change when a page moves, for two partitions, and derive how many rows a missing executor strands.
 4. **A comparison of two partitions** (Section 6.5–6.8). Contiguous and interleaved preferences are measured on healthy workloads, under concentrated acquisition failures and under the abrupt death of one executor. They trade contention against balance and resilience. The model predicts the direction of each difference and, for a process death, the exact number of stranded Flows: a quarter of a page under contiguous slices and one Flow under interleaving, in the worst case.
 
@@ -49,16 +49,13 @@ A **Flow** is a persisted workflow. Its steps produce **Transitions**, and each 
 
 Executors find work with a **candidate read**: a query for due Flows in a runnable state (`SUBMITTED` or `RUNNING`) of the types this executor serves, that appear unowned, ordered by due time and then by Flow key, up to a page of 100 rows. The read takes no locks. Between the read and a claim, another executor's transaction can commit.
 
-A claim therefore ends in one of a few ways. We use these terms throughout.
+We call one acquisition transaction a **claim** or an **attempt**. It ends in one of three ways.
 
-| Term | Meaning |
-|---|---|
-| Attempt | One acquisition transaction |
-| Win | The transaction commits and the executor owns the Flow |
-| Lost claim | The Flow was taken by another executor, or is no longer runnable. Also called a stale claim |
-| Win rate | Wins divided by attempts |
-| Lost per 1,000 wins | Lost claims × 1,000 / wins. Our main contention measure |
-| Failure | Any other outcome, such as a connection error. Reported separately |
+- **Win.** The transaction commits and the executor owns the Flow.
+- **Lost claim.** Another executor took the Flow first, or the Flow is no longer runnable because it has already finished. We also call this a stale claim. It is the cost this paper sets out to reduce.
+- **Failure.** Anything else, such as a connection error. Failures are rare in healthy runs and are reported separately.
+
+Two ratios measure contention. The **win rate** is wins divided by attempts. **Lost per 1,000 wins** is lost claims × 1,000 / wins, and is our main measure.
 
 Because each of the 5,000 (or 3,000) Flows in a run is won exactly once, the number of wins is fixed by the workload. Lost claims are pure overhead, and lost per 1,000 wins is comparable across runs of different length.
 
@@ -222,7 +219,7 @@ Two workloads recur. A **backlog** makes all Flows due at one instant. **Arrival
 
 ### 5.2 Series
 
-The algorithm was developed in stages, and each stage was measured before the next was designed. The implementation therefore differs between series, and so do the capacity and polling settings. Comparisons are valid within a series. Section 6.1 places results from several series side by side and says so.
+The algorithm was developed in stages, and each stage was measured before the next was designed. The implementation therefore differs between series, and so do the capacity and polling settings. Comparisons are valid within a series. The headline comparison of Section 6.1 is therefore a single matched series, S11, run last at the final settings; the same section also places the earlier series side by side and says so.
 
 | Series | Section | Runs | Flows per run | Slots per executor |
 |---|---|---:|---:|---:|
@@ -236,8 +233,10 @@ The algorithm was developed in stages, and each stage was measured before the ne
 | S8 Contiguous against interleaved, healthy | 6.5 | 12 | 5,000 | 200 |
 | S9 Contiguous against interleaved, injected failures | 6.6 | 12 | 5,000 | 200 |
 | S10 Executor death | 6.8 | 24 | 5,000 | 200 |
+| S11 Matched baselines at the final settings | 6.1 | 24 | 5,000 | 200 |
+| S12 No-death controls and page traces | 6.5, 6.8 | 6 + 2 + 1 | 5,000 | 200 |
 
-Series S1–S9 ran all four executors in one JVM. S10 ran the victim in a JVM of its own.
+Series S1–S9 and S11 ran all four executors in one JVM. S10 ran the victim in a JVM of its own.
 
 ### 5.3 Measures and reporting
 
@@ -249,11 +248,38 @@ Every run was checked for completion: all Flows finished at the expected version
 
 ## 6. Results
 
-### 6.1 Contention before and after
+Sections 6.1–6.4 establish the algorithm and its parameters. All of their measurements used contiguous slices, the only partition that existed at the time. Sections 6.5–6.8 then compare contiguous and interleaved preferences with everything else held fixed.
 
-Table 1 collects the claim statistics of the baseline policies and of adaptive pick-up at each stage. The rows come from different series, with different capacities and workloads, and the adaptive rows are not a matched control for the baseline rows. Within those limits the difference is large enough to read.
+### 6.1 Contention before and after (contiguous slices)
 
-**Table 1.** Claim contention by policy. Medians of three trials, except S7 which pools four single trials. Save wait is the mean connection checkout time of a checkpoint save.
+**Matched comparison.** Series S11 ran the three baseline policies and adaptive pick-up side by side at the final settings: one build, 5,000 Flows, 200 slots per executor, five simultaneous claims where a limit applies, and three rotated passes on each workload. Adaptive pick-up used contiguous slices, *k* = −0.5 and peer hints. All four policies polled every second, and on arrivals the creator notified every executor of every submission under all four: each executor received 5,000 notifications in each of the twelve arrivals runs. Peer hints were the only difference in wake-ups.
+
+**Table 1.** Matched baselines, series S11. Medians of three passes; throughput ranges in brackets. Save wait is the mean time a checkpoint save waited for a connection.
+
+| Load | Policy | Win rate | Lost claims | Lost per 1,000 wins | Reads | Transitions/s | Save wait, ms |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Backlog | Unrestricted | 39.8% | 7,573 | 1,515 | 167 | 316.6 [301.5–344.8] | 473.19 |
+| Backlog | Fixed limit 5 | 38.2% | 8,090 | 1,618 | 155 | 273.5 [261.2–279.8] | 0.64 |
+| Backlog | Fixed limit 5, refresh after 5 | 70.7% | 2,070 | 414 | 952 | 386.1 [329.9–404.6] | 0.60 |
+| Backlog | **Adaptive** | **86.6%** | **771** | **154** | 287 | **424.7** [352.9–429.0] | 0.69 |
+| Arrivals | Unrestricted | 40.4% | 7,363 | 1,473 | 177 | 261.0 [257.1–266.5] | 595.47 |
+| Arrivals | Fixed limit 5 | 35.6% | 9,051 | 1,810 | 165 | 239.5 [222.3–266.9] | 0.77 |
+| Arrivals | Fixed limit 5, refresh after 5 | 69.9% | 2,153 | 431 | 967 | 286.9 [278.9–294.6] | 0.88 |
+| Arrivals | **Adaptive** | **87.0%** | **746** | **149** | 294 | **313.2** [298.4–333.0] | 0.86 |
+
+Adaptive pick-up had the fewest lost claims and the highest throughput of the four policies in all six passes (Appendix E). A fixed refresh was second on both measures in every pass.
+
+**Against unrestricted claiming and a fixed limit,** adaptive pick-up lost about 90% fewer claims: 771 against 7,573 and 8,090 on the backlog, and 746 against 7,363 and 9,051 on arrivals. The win rate rose from 36–40% to 87%. Median throughput was 34% and 55% higher on the backlog, and 20% and 31% higher on arrivals.
+
+The two baselines fail differently. Unrestricted claiming starts a claim for every free slot, up to 117 at once in one executor in the first run, on 20 pooled connections. Its claims collide with those of its peers, and a checkpoint save waited 473–595 ms on average for a connection, where the other three policies waited under 1 ms. A fixed limit protects the pool, but it replaces each lost claim from the same page without reading again: three quarters of its lost claims were attempts on Flows that had already finished.
+
+**Against a fixed refresh,** adaptive pick-up lost 63–65% fewer claims, 771 against 2,070 and 746 against 2,153, while making 70% fewer candidate reads, 287 against 952 on the backlog. Median throughput was 10% higher on the backlog and 9% higher on arrivals. Reading again after every five attempts is the right idea at too fine a grain and without a division of the page: each executor still starts from the same rows as its peers, and pays for a read to learn that.
+
+Throughput rose over the session for every policy, as the passes show (the first backlog pass was the slowest for all four), so the ranges in Table 1 overlap between neighbouring policies. The comparison rests on the within-pass ordering, which did not vary.
+
+**Development series.** Table 2 places the same statistics from the earlier series side by side. They were measured on different builds at 50 to 1,000 slots, and they are not matched with each other. They show that the result did not depend on one configuration: adaptive pick-up won 87–90% of its claims in every series in which it used contiguous slices.
+
+**Table 2.** Claim contention across the development series. Medians of three trials, except S7 which pools four single trials.
 
 | Policy | Series, workload | Win rate | Lost per 1,000 wins | Transitions/s | Save wait, ms |
 |---|---|---:|---:|---:|---:|
@@ -271,21 +297,15 @@ Table 1 collects the claim statistics of the baseline policies and of adaptive p
 | Adaptive v1, interleaved | S8, backlog | 76.2% | 313 | 355.8 | — |
 | Adaptive v1, interleaved | S8, arrivals | 75.9% | 318 | 302.4 | — |
 
-Three observations follow.
+The two interleaved rows are included for reference; Section 6.5 discusses them.
 
-**Fixed limits waste most of their claims.** With limits from 1 to 10, between 55% and 60% of attempts lost. A limited round replaces each lost claim at once from the same page, and the page is as stale as the round is long: at limit 7 a round made about 76 attempts per candidate read.
+The baselines are sensitive to capacity where adaptive pick-up is not. With 50 slots per executor, unrestricted claiming won 72.4% and a fixed refresh won 87.7%, as much as adaptive pick-up, though with 736–741 candidate reads per 3,000 Flows where adaptive pick-up made 227. With 200 slots they won 40% and 70%. Adaptive pick-up won 87% at both. A policy whose batch follows the page and the membership, and not the number of free slots or a constant, keeps its contention when the executor is given more room.
 
-**Unrestricted claiming hides its cost in the connection pool.** It won 72.4% and had the best throughput of the sweep, 344.1 Transitions per second. But it starts as many claims as it has free slots, and the mean wait of a checkpoint save for a connection was 120 ms, against 0.4–0.8 ms at limits 1–4. Claiming and running compete for the same pool.
+### 6.2 Choosing the offset and the concurrency (contiguous slices)
 
-**Adaptive pick-up obtains both properties.** It won 87–90% of its claims across five series and two workloads, and the save wait stayed near 1 ms. Lost claims per 1,000 wins fell from 1,454 at fixed limit 4 to 134–149, a reduction of about 90%, and from 381 under unrestricted claiming, a reduction of about 61%.
+**Offset.** With *C* = 4 on arriving work, a larger offset attempts a larger share of each page and loses more of it (Table 3). At *k* = −0.5 the win rate and throughput were highest, at a cost of three extra candidate reads per 3,000 Flows against *k* = 0. It beat *k* = 0 on both measures in two of three passes. The throughput difference of 1.6% is within run-to-run variation; the ordering of lost claims was monotonic in *k*.
 
-The control row deserves a note. A fixed limit of 4 with a refresh after every 5 attempts reached the same win rate as adaptive pick-up, 87.7%. Most of the reduction in contention comes from acting on fresh information in small batches; the two policies agree on that. They differ in three respects. The fixed policy needs a constant chosen for a known number of executors, while the adaptive batch follows membership and page size. A refresh every 5 attempts reads the page about once per 5 attempts, while the adaptive batch of 23 needed 227 reads for roughly 3,400 attempts in S2, about one per 15. And only the adaptive policy makes executors prefer different rows. We did not run the two side by side on the same workload, so we do not claim a throughput difference between them.
-
-### 6.2 Choosing the offset and the concurrency
-
-**Offset.** With *C* = 4 on arriving work, a larger offset attempts a larger share of each page and loses more of it (Table 2). At *k* = −0.5 the win rate and throughput were highest, at a cost of three extra candidate reads per 3,000 Flows against *k* = 0. It beat *k* = 0 on both measures in two of three passes. The throughput difference of 1.6% is within run-to-run variation; the ordering of lost claims was monotonic in *k*.
-
-**Table 2.** Offset *k*, series S2. Medians of three.
+**Table 3.** Offset *k*, series S2. Medians of three.
 
 | *k* | Batch on a full page | Win rate | Lost per 1,000 wins | Transitions/s | Reads |
 |---|---:|---:|---:|---:|---:|
@@ -293,9 +313,9 @@ The control row deserves a note. A fixed limit of 4 with a refresh after every 5
 | 0 | 25 | 85.23% | 173 | 297.1 | 224 |
 | +0.5 | 29 | 81.74% | 223 | 294.9 | 219 |
 
-**Concurrency.** With *k* = −0.5 we varied *C* in three rotated passes (Table 3). Higher concurrency raised the win rate, because a batch that settles sooner has acted on a fresher page: among batches of 23, attempts 20–23 started a median 479 ms into the batch at *C* = 5 and 178 ms at *C* = 20, and the share of those late attempts that targeted a key already tried in the run was 21.5% against 9.0%. But the wait of checkpoint saves for a connection grew from about 1 ms to about 100 ms.
+**Concurrency.** With *k* = −0.5 we varied *C* in three rotated passes (Table 4). Higher concurrency raised the win rate, because a batch that settles sooner has acted on a fresher page: among batches of 23, attempts 20–23 started a median 479 ms into the batch at *C* = 5 and 178 ms at *C* = 20, and the share of those late attempts that targeted a key already tried in the run was 21.5% against 9.0%. But the wait of checkpoint saves for a connection grew from about 1 ms to about 100 ms.
 
-**Table 3.** Claim concurrency *C*, series S3. Medians of three. The p99 is a histogram bucket bound.
+**Table 4.** Claim concurrency *C*, series S3. Medians of three. The p99 is a histogram bucket bound.
 
 | *C* | Win rate | Lost per 1,000 wins | Transitions/s | Gap | Save wait mean / p99, ms |
 |---|---:|---:|---:|---:|---:|
@@ -308,11 +328,11 @@ The control row deserves a note. A fixed limit of 4 with a refresh after every 5
 
 We chose *C* = 5. It delivered 98.5% of the best median throughput with a mean save wait of 1.31 ms. An operator who values the win rate and balance over checkpoint latency could choose 20. The win rate is not the objective: it is highest where running work waits longest.
 
-### 6.3 Fresh reads against a remembered budget
+### 6.3 Fresh reads against a remembered budget (contiguous slices)
 
 The first integrated implementation kept a memory of attempted keys and a budget of attempts at one cursor position, to guarantee forward movement on a changing page. Series S6 screened three ways of leaving a cursor once its budget was spent, at capacities of 200 and 1,000 where the budget is actually reached: **A** tried the rest of the last read, **B** skipped it and moved to the next page, **C** read once more and then drained that read. Series S7 measured the algorithm of Section 3.4, which has no budget and no memory.
 
-**Table 4.** Sums over the same four cells (arrivals and backlog, capacity 200 and 1,000; 30,000 Flows per policy). One trial per cell. S ran in a later session.
+**Table 5.** Sums over the same four cells (arrivals and backlog, capacity 200 and 1,000; 30,000 Flows per policy). One trial per cell. S ran in a later session.
 
 | Policy | Lost claims | Win rate | Lost per 1,000 wins | Candidate reads | Moves |
 |---|---:|---:|---:|---:|---:|
@@ -327,13 +347,13 @@ S lost 80% fewer claims than A and 77% fewer than C, for about 10% more reads th
 
 Two costs of S should be stated. C split work more evenly in all four cells. And without a budget, a Flow whose claim keeps failing while it stays eligible is retried at every read, with no bound; Section 6.6 measures that. S removed the budget and the attempted-key memory together, so the data do not separate their effects.
 
-### 6.4 Wake-ups and the position effect
+### 6.4 Wake-ups and the position effect (contiguous slices)
 
 **Wake-ups** affect how soon executors join, not how they contend, and we summarise them briefly. On sustained arrivals, five notification policies gave median throughputs between 300.2 and 304.4 Transitions per second. When the creator notified only one fixed executor, peer hints shortened the median time until all four executors had won work from 1,288 ms to 386 ms. With bursts of 10 Flows every 200 ms and one fixed recipient, all four executors joined 2 of 900 bursts without hints and 900 of 900 with them, and the recipient's share of the work fell from 93.1% to 29.4%. The win rate fell with it, from 95.4% to 82.6%: one executor working alone wins nearly everything it tries. This is the clearest case in our data that a high win rate can indicate poor distribution, and it is why we report the two together.
 
 **Position.** Under contiguous slices the outer ranks won more than the middle ranks in all 15 sustained runs of series S5. To separate rank from executor identity we rotated ranks over the executors, three runs per rotation, with everything else fixed.
 
-**Table 5.** Rank rotation, contiguous slices. Pooled over 12 runs.
+**Table 6.** Rank rotation, contiguous slices. Pooled over 12 runs.
 
 | Rank | Preferred rows of a full page | Attempts | Wins | Win rate | Runs led |
 |---|---|---:|---:|---:|---:|
@@ -348,7 +368,7 @@ Rank 3 led every run, and each executor led exactly when it held rank 3. Win rat
 
 Series S8 compared the two partitions with everything else frozen: three matched pairs on a backlog and three on arrivals, 5,000 Flows per run.
 
-**Table 6.** Healthy workloads. Medians of three; ranges in brackets.
+**Table 7.** Healthy workloads. Medians of three; ranges in brackets.
 
 | Load | Partition | Lost claims (share of attempts) | Win rate | Gap | Moves | Transitions/s |
 |---|---|---:|---:|---:|---:|---:|
@@ -357,19 +377,21 @@ Series S8 compared the two partitions with everything else frozen: three matched
 | Arrivals | Contiguous | 745 (13.0%) [12.5–16.5%] | 87.0% | 145 | 92 | 306.6 [299.6–309.9] |
 | Arrivals | Interleaved | 1,592 (24.2%) [23.0–24.7%] | 75.9% | 47 | 28 | 302.4 [297.7–307.0] |
 
-**Contention.** Interleaving lost roughly twice as many claims, in all six pairs, and the ranges of the two partitions do not overlap on either workload. This is the direction the preference-shift model predicts. Attempts on the remainder were too rare to account for it, 4–14 per 15,000 wins. We did not trace individual pages, so the model is supported by the direction and size of the effect, not by a direct observation of shifted rows.
+**Contention.** Interleaving lost roughly twice as many claims, in all six pairs, and the ranges of the two partitions do not overlap on either workload. This is the direction the preference-shift model predicts. Attempts on the remainder were too rare to account for it, 4–14 per 15,000 wins. 
+
+Two traced runs, one per partition, recorded every page read and every claim (series S12), so that each lost claim can be matched with the winning claim on the same Flow and with the page each of the two executors was acting on. Under contiguous slices, in 646 of 651 lost claims (99.2%) the loser and the winner each attempted the Flow as a preferred row of its own read. Under interleaving it was 1,286 of 1,288 (99.8%). In other words, almost every collision is a preference shift: two executors, each inside its own share, holding pages that disagree about whose share the row is in. Collisions through the remainder, or between executors with different views of membership, were five and two claims. The traced interleaved run lost about twice as many claims as the traced contiguous run, 1,288 against 651, in line with the untraced pairs. The traced runs carry instrumentation overhead and are not included in the throughput figures.
 
 **Balance.** Interleaving narrowed the gap and the moves in all six pairs. The median gap fell by 73% on the backlog and 68% on arrivals. The smallest reduction in any pair was 42 Flows and the largest 178. Every interleaved executor prefers the same mix of old and new rows, so the position effect of Section 6.4 has nothing to act on.
 
 **Cost.** Median throughput was 4.0% lower on the backlog and 1.4% lower on arrivals; the throughput ranges overlap, and one backlog pair went the other way. Per 5,000 Flows, interleaving made 826 more losing claims and 45 more candidate reads and used 0.18 ms more database CPU per Flow. Doubling the lost claims costs so little throughput because a losing claim is cheap next to the work a win starts: it runs no step and writes no checkpoint.
 
-Both partitions remain far below the baseline's contention: 313 lost claims per 1,000 wins under interleaving, against 381 for unrestricted claiming and 1,454 at a fixed limit of 4.
+Both partitions remain below every baseline's contention at the same settings: 313 lost claims per 1,000 wins under interleaving in this series, against 414 for a fixed refresh, 1,515 for unrestricted claiming and 1,618 for a fixed limit in S11. Interleaving was not an arm of S11, so this last comparison is across two series.
 
-### 6.6 Concentrated acquisition failures
+### 6.6 Contiguous against interleaved under concentrated acquisition failures
 
 Series S9 made the claims of a set of Flows fail for 30 s while the Flows stayed eligible. A test harness rejected the connection checkout, before any SQL, for the first 50 or 90 submitted Flows of a 5,000-Flow backlog. The injection stands for records that fail on every attempt, such as rows an executor cannot parse. Submission is concurrent, so the targets are near the front of the queue but need not be an exact prefix. No backoff or deferral was active in either arm.
 
-**Table 7.** The 30 s of injection. Medians of three. Healthy figures exclude the targeted Flows.
+**Table 8.** The 30 s of injection. Medians of three. Healthy figures exclude the targeted Flows.
 
 | Failing | Partition | Failed attempts | Reads | Healthy starts by rank 0 / 1 / 2 / 3 | Healthy Transitions/s | DB CPU, s |
 |---:|---|---:|---:|---|---:|---:|
@@ -386,11 +408,11 @@ Healthy throughput was higher under interleaving in all three pairs at 90, by 19
 
 Neither partition helps when a full page fails permanently: healthy rows leave, failing rows gather at the front, and every executor stalls. That case needs a different mechanism, discussed in Section 7.
 
-### 6.7 Integrity across the comparison
+### 6.7 Integrity across the partition comparison
 
 Over the 24 runs of S8 and S9, 120,000 Flows finished with 360,000 committed Transitions and 480,000 checkpoints, through 1,182,030 injected failures. Observers recorded no replayed step, lost membership, abandoned heartbeat, unknown commit outcome or discarded connection.
 
-### 6.8 Death of one executor
+### 6.8 Contiguous against interleaved when an executor dies
 
 **Claim.** The death of one executor strands free work only if the dead executor held rank 0. In that worst case contiguous slices strand a full share of the page, 25 Flows here, until the survivors' membership converges, and interleaving strands one Flow. For any other rank neither partition strands anything. Both halves are predicted by Section 4.3 and both were observed in every trial.
 
@@ -398,11 +420,11 @@ Over the 24 runs of S8 and S9, 120,000 Flows finished with 360,000 committed Tra
 
 For each survivor we take its first page read after the death and keep the rows that it left to the dead rank under its four-member view. The union of these rows over the three survivors, less any Flow already acquired at the death or owned by the victim, is the **exposed set**. For each Flow in it we measure the time from the confirmed death to its acquisition, and we sum these waits as **Flow-seconds**.
 
-The exposed set is a sample taken by three reads at slightly different moments. Its size varies, 28–74 Flows, and is larger under interleaving because three shifted reads disagree more about which rows belong to the dead rank. Waits include ordinary queueing: this backlog takes about a minute to drain. No matched run without a death was made, so a wait of a second or two cannot be attributed to the death.
+The exposed set is a sample taken by three reads at slightly different moments. Its size varies, 28–74 Flows, and is larger under interleaving because three shifted reads disagree more about which rows belong to the dead rank. Waits include ordinary queueing: this backlog takes about a minute to drain. To separate queueing from the effect of the death, six control runs (series S12, three per partition) used the same harness and settings without killing anything. At the moment the kill would have happened, each control run computes the same exposed set for every rank in turn, as if that rank had died.
 
-**Rank 0.** Table 8 gives the trials in which the first-ranked executor died.
+**Rank 0.** Table 9 gives the trials in which the first-ranked executor died.
 
-**Table 8.** Death of rank 0. One row per trial.
+**Table 9.** Death of rank 0. One row per trial.
 
 | Partition | Exposed Flows | Not acquired after 7 s | Predicted stranded | Longest wait, s | Flow-seconds | Survivors converged, s |
 |---|---:|---:|---:|---:|---:|---:|
@@ -417,17 +439,21 @@ The stranded prefix of Section 4.3 appears as predicted. Under contiguous slices
 
 **Other ranks.** In all 18 trials with a victim of rank 1, 2 or 3, no exposed Flow was still waiting after 7 s under either partition, as predicted, and the longest wait was 4.84 s. The pooled mean wait was 1.36 s under contiguous slices (410 Flows) and 1.26 s under interleaving (515 Flows). Interleaving accumulated more Flow-seconds in six of these nine pairs, 650.5 against 555.8 in total, because its exposed sets were larger, not because its Flows waited longer.
 
-**Table 9.** Flow-seconds by victim rank. Medians of three trials; the last row sums all twelve trials of each partition.
+**Table 10.** Flow-seconds by victim rank, with and without a death. Medians of three trials. The control columns score the same rank in runs where nothing was killed.
 
-| Dead rank | Contiguous | Interleaved |
-|---|---:|---:|
-| 0 | 274.7 | 70.8 |
-| 1 | 48.2 | 70.0 |
-| 2 | 57.3 | 81.7 |
-| 3 | 66.7 | 69.8 |
-| Sum over all trials | 1,431.6 | 887.3 |
+| Rank | Contiguous, death | Contiguous, no death | Interleaved, death | Interleaved, no death |
+|---|---:|---:|---:|---:|
+| 0 | 274.7 | 57.2 | 70.8 | 85.7 |
+| 1 | 48.2 | 85.4 | 70.0 | 83.8 |
+| 2 | 57.3 | 81.2 | 81.7 | 88.8 |
+| 3 | 66.7 | 96.2 | 69.8 | 78.5 |
+| Sum over the twelve death trials | 1,431.6 | | 887.3 | |
 
-Each partition had the lower Flow-seconds in six of the twelve pairs, and interleaving's total over all trials was 38% lower. We do not rest the comparison on that aggregate. The whole of the difference comes from rank 0, over the other three ranks interleaving's total was 17% higher, and the sum depends on weighting the four ranks equally, which is a choice of design and not an estimate of how often each rank fails. The result we do claim is about the worst case and needs no weighting: the range of the four rank medians was 48.2–274.7 Flow-seconds under contiguous slices and 69.8–81.7 under interleaving. Interleaving makes the cost of a death nearly independent of which executor dies, at a level close to contiguous slicing's ordinary case, and removes the one case in which a quarter of the front of the queue waits for failure detection. We read these trials as showing no detectable effect of the death on free work under either partition, with the caveat about the missing control.
+**The control isolates one effect.** Without any death, the exposed Flows of a rank waited 52–121 Flow-seconds in a run, with a pooled mean of 1.61 s under contiguous slices and 1.41 s under interleaving, and none waited longer than 4.8 s. That is ordinary queueing on this backlog. Seven of the eight cells of the death series fall inside or below that band: the death of rank 1, 2 or 3 under either partition, and the death of rank 0 under interleaving apart from its single stranded Flow, cannot be told from no death at all. The eighth cell, rank 0 under contiguous slices, is 4.8 times its control. Exposed sets differ from run to run, so we compare each cell with the band and do not subtract one from the other. The death of an executor has exactly one measurable effect on free work, and it is the one the model predicts.
+
+Each partition had the lower Flow-seconds in six of the twelve pairs, and interleaving's total over all trials was 38% lower. We do not rest the comparison on that aggregate. The whole of the difference comes from rank 0, over the other three ranks interleaving's total was 17% higher for no reason other than the size of its exposed sets, and the sum depends on weighting the four ranks equally, which is a choice of design and not an estimate of how often each rank fails. The result we do claim is about the worst case and needs no weighting: the range of the four rank medians was 48.2–274.7 Flow-seconds under contiguous slices and 69.8–81.7 under interleaving. Interleaving makes the cost of a death independent of which executor dies and indistinguishable from ordinary queueing, and removes the one case in which a quarter of the front of the queue waits for failure detection.
+
+**How stranded rows are released.** In the three contiguous rank-0 trials some stranded Flows were acquired a second or so before any survivor's snapshot dropped the victim. A fourth, traced trial (series S12) shows why. All 25 exposed Flows were still waiting 7 s after the death. From 11.2 s, 12 of them were won by the executor of rank 1 while it still counted four members, and the other 13 were won from 13.6 s, after the survivors had dropped the victim at 12.8 s and one of them had become rank 0 of three. The 12 were released by the victim's own Flows: cleanup of the dead executor's ownership returned the 12 Flows it had held to the front of the queue, ahead of the stranded rows, and pushed 12 of them from positions 13–24 to positions 25–36, across the boundary into rank 1's slice. This departs from the proposition's assumption that rows enter only at the back, in the direction of shorter waits, and it explains why the Flows recovered early never outnumbered the Flows the victim owned (9 against 13 owned, 7 against 7 and 9 against 9 in the three trials). The traced trial accumulated 326.0 Flow-seconds, within the range of the other three.
 
 **Detection time is set by the heartbeat, not the partition.** The time for all survivors to drop the victim ranged from 10.0 to 14.3 s and was bimodal. Adding the age of the victim's last heartbeat at its death gives 12.5–15.2 s in every trial: the victim is dropped a fixed time after its last heartbeat, and the kill lands at an arbitrary phase of the 3 s heartbeat. By chance the arms differed in that phase, and the median convergence was 10.4 s for contiguous and 13.5 s for interleaved trials. Measures that depend on convergence, such as when the victim's own Flows resume, therefore cannot be compared between the arms in this series.
 
@@ -435,7 +461,7 @@ Each partition had the lower Flow-seconds in six of the twelve pairs, and interl
 
 ## 7. Discussion
 
-**Where the reduction in contention comes from.** Three mechanisms compound. Batches proportional to an executor's share stop it from attempting rows that its peers will reach first. A preferred partition makes simultaneous batches nearly disjoint. A fresh read after each batch keeps the information acted on young; the budget screening shows directly that a list an executor has already worked through wins 16% of the time and a new one 90%. The remaining 10–13% of lost claims under contiguous slices are the residue of executors reading at different moments, and the position effect shows where they fall: on the slices that have neighbours on both sides.
+**Where the reduction in contention comes from.** Three mechanisms compound. Batches proportional to an executor's share stop it from attempting rows that its peers will reach first. A preferred partition makes simultaneous batches nearly disjoint. A fresh read after each batch keeps the information acted on young; the budget screening shows directly that a list an executor has already worked through wins 16% of the time and a new one 90%. The remaining 13% of lost claims under contiguous slices are the residue of executors reading at different moments, and the position effect shows where they fall: on the slices that have neighbours on both sides.
 
 **Win rate is a diagnostic, not a goal.** It was highest in three situations we would not choose: twenty simultaneous claims with 100 ms checkpoint waits, one executor doing 93% of the work, and the last contiguous rank. We therefore read it together with the distribution of work and the latency of running Flows.
 
@@ -463,55 +489,33 @@ Contiguous slices suit an operator who wants the least database work per Flow on
 
 **Small samples.** Most comparisons rest on three pairs, and the budget screening on one trial per cell. We report direction, range and exceptions. Throughput differences of a few percent are not established; differences in lost claims and in work distribution are large against their ranges.
 
-**Evolving implementation.** Table 1 spans builds, capacities (50 to 1,000 slots), polling intervals and workloads. The baseline rows and the adaptive rows were not run as one matched experiment at the final settings. The fixed-refresh control was measured on a backlog and the early adaptive rows on arrivals.
+**Evolving implementation.** Table 2 spans builds, capacities (50 to 1,000 slots), polling intervals and workloads, and its rows are not matched. Only Table 1 is a matched comparison of baselines with adaptive pick-up, and it covers contiguous slices only. In that series polling and creator notifications were identical across the arms; the adaptive arm additionally used peer hints, which the baseline policies do not have.
 
-**Order and interference.** Some arms were not rotated: the fixed limit of 7 ran after the others under lighter background load, and the fresh-read runs came in a later session than the budget variants they are compared with.
+**Order and interference.** Some arms were not rotated: the fixed limit of 7 ran after the others under lighter background load, and the fresh-read runs came in a later session than the budget variants they are compared with. Throughput drifted upward during the matched baseline series, so only its within-pass comparisons are safe.
 
 **One workload shape.** All Flows were identical, with three short steps. Gap and moves count Flows, and say nothing about balance when Flows differ in cost. Four executors and pages of 100 were used throughout; the batch-to-share ratio and the boundary effects depend on both.
 
 **Synthetic failures.** Injected failures were instant, row-specific checkout rejections, a pattern no real pool produces. Slow failures, such as lock-wait timeouts, were not tested and would pace retries differently.
 
-**Death series.** The exposed set is an observed sample whose size differs between arms; there was no no-death control; heartbeat phase differed between arms by chance; and the victim's rank was assigned by a test adapter, not by the production ordering.
+**Death series.** The exposed set is an observed sample whose size differs between arms; the no-death control was run in a later hour of the same session, not interleaved with the death trials; heartbeat phase differed between arms by chance; and the victim's rank was assigned by a test adapter, not by the production ordering.
 
-**Explanations not directly observed.** The preference-shift account of interleaving's extra lost claims, and the boundary account of the position effect, are supported by the direction and size of the effects. Neither was confirmed by tracing individual pages.
+**Explanations and their evidence.** The preference-shift account of lost claims was confirmed by tracing, but in one run per partition. The boundary account of the position effect is supported only by the direction and size of the effect. The release of stranded rows by the victim's returning Flows was reproduced in one traced trial.
 
 ## 9. Related work
 
-**Coordinated assignment.** Many systems avoid claim contention by agreeing on who owns what. Consumer groups in log-based messaging assign partitions to members through a group coordinator [1]; the two classical assignment strategies there, by contiguous range and by round-robin, are close relatives of our two partitions, with the difference that ours are computed independently by each executor from an unagreed view and bind nobody. Consistent hashing [2] and rendezvous hashing [3] map keys to nodes stably, with minimal remapping when membership changes; Section 7 notes why a stable mapping is a different tradeoff for a queue whose arbiter is elsewhere.
+**Coordinated assignment.** Many systems avoid claim contention by agreeing on who owns what. Consumer groups in log-based messaging assign partitions to members through a group coordinator; the two classical assignment strategies there, by contiguous range and by round-robin, are close relatives of our two partitions, with the difference that ours are computed independently by each executor from an unagreed view and bind nobody. Consistent hashing and rendezvous hashing map keys to nodes stably, with minimal remapping when membership changes; Section 7 notes why a stable mapping is a different tradeoff for a queue whose arbiter is elsewhere.
 
-**Uncoordinated claiming.** Work stealing [4] lets idle workers take work from others and resolves races locally. Randomised load balancing with a small number of probes [5] and its use in decentralised schedulers [6] show how little shared state is needed for good balance. Our setting differs in that all work is visible to all workers in one ordered queue, and the cost to minimise is wasted transactions against a shared database. The problem resembles random access to a shared channel [7]: uncoordinated senders collide, and both a partition of the resource and backoff after collisions reduce the waste.
+**Uncoordinated claiming.** Work stealing lets idle workers take work from others and resolves races locally. Randomised load balancing with a small number of probes and its use in decentralised schedulers show how little shared state is needed for good balance. Our setting differs in that all work is visible to all workers in one ordered queue, and the cost to minimise is wasted transactions against a shared database. The problem resembles random access to a shared channel: uncoordinated senders collide, and both a partition of the resource and backoff after collisions reduce the waste.
 
-**Database-backed queues.** Relational databases offer row-level primitives for competing consumers, notably `SELECT … FOR UPDATE SKIP LOCKED`, which lets a reader pass over rows locked by others. That removes contention while a claim's transaction is open. In our system ownership outlives the claiming transaction and is recorded in a separate lock resource, so discovery reads take no locks and the technique does not apply directly. Claiming without locks and validating at commit is a form of optimistic concurrency control [8].
+**Database-backed queues.** Relational databases offer row-level primitives for competing consumers, notably `SELECT … FOR UPDATE SKIP LOCKED`, which lets a reader pass over rows locked by others. That removes contention while a claim's transaction is open. In our system discovery and acquisition are separate operations, and ownership outlives the claiming transaction in a separate lock resource. Adding the clause to discovery alone would leave the interval between the read and the claim open; using it properly would mean redesigning selection and claim as one transaction, which we did not attempt. Claiming without locks and validating at commit is a form of optimistic concurrency control.
 
-**Leases and fencing.** Ownership that survives its holder's failure is commonly built on leases [9], and stale holders are excluded by fencing each write with a token, as in lock services [10]. Flower Cluster relies on both; this paper leaves them unchanged and studies only the policy above them.
+**Leases and fencing.** Ownership that survives its holder's failure is commonly built on leases, and stale holders are excluded by fencing each write with a token, as in lock services. Flower Cluster relies on both; this paper leaves them unchanged and studies only the policy above them.
 
 ## 10. Conclusion
 
-Letting a database arbitrate every claim makes a workflow cluster simple to reason about, and it need not be wasteful. With batches sized to an executor's share of the page, a preferred partition, bounded concurrency and a fresh read after every batch, four uncoordinated executors won 87–90% of their claims where fixed limits won 40–55%, with about a tenth of the lost claims and without making running work wait for connections. The partition is a real choice. Contiguous slices minimise contention. Interleaved positions accept about twice the lost claims and a few percent of throughput, and in return divide work evenly and keep one failure, whether of records at the front of the queue or of the first-ranked process, from concentrating on particular executors. A short counting argument predicts the direction of each difference and, for the rows stranded by a death, their number: 25 in the worst case under contiguous slices, where we observed 22, 25 and 25, and one under interleaving, where we observed one in every trial.
+Letting a database arbitrate every claim makes a workflow cluster simple to reason about, and it need not be wasteful. With batches sized to an executor's share of the page, a preferred partition, bounded concurrency and a fresh read after every batch, four uncoordinated executors won 87% of their claims where unrestricted and fixed-limit claiming won 36–40% at the same settings, with a tenth of the lost claims, 20–55% more throughput, and without making running work wait for connections. The partition is a real choice. Contiguous slices minimise contention. Interleaved positions accept about twice the lost claims and a few percent of throughput, and in return divide work evenly and keep one failure, whether of records at the front of the queue or of the first-ranked process, from concentrating on particular executors. A short counting argument predicts the direction of each difference and, for the rows stranded by a death, their number: 25 in the worst case under contiguous slices, where we observed 22, 25 and 25, and one under interleaving, where we observed one in every trial.
 
-Three things would strengthen these results: a matched baseline at the final settings, repetition on separate hosts with more executors and heterogeneous Flows, and measurements of backoff and invalid-record deferral, which the fresh-read rule makes necessary.
-
-## References
-
-[1] J. Kreps, N. Narkhede and J. Rao. Kafka: a distributed messaging system for log processing. *NetDB*, 2011.
-
-[2] D. Karger, E. Lehman, T. Leighton, R. Panigrahy, M. Levine and D. Lewin. Consistent hashing and random trees: distributed caching protocols for relieving hot spots on the World Wide Web. *STOC*, 1997.
-
-[3] D. G. Thaler and C. V. Ravishankar. Using name-based mappings to increase hit rates. *IEEE/ACM Transactions on Networking* 6(1), 1998.
-
-[4] R. D. Blumofe and C. E. Leiserson. Scheduling multithreaded computations by work stealing. *Journal of the ACM* 46(5), 1999.
-
-[5] M. Mitzenmacher. The power of two choices in randomized load balancing. *IEEE Transactions on Parallel and Distributed Systems* 12(10), 2001.
-
-[6] K. Ousterhout, P. Wendell, M. Zaharia and I. Stoica. Sparrow: distributed, low latency scheduling. *SOSP*, 2013.
-
-[7] R. M. Metcalfe and D. R. Boggs. Ethernet: distributed packet switching for local computer networks. *Communications of the ACM* 19(7), 1976.
-
-[8] H. T. Kung and J. T. Robinson. On optimistic methods for concurrency control. *ACM Transactions on Database Systems* 6(2), 1981.
-
-[9] C. Gray and D. Cheriton. Leases: an efficient fault-tolerant mechanism for distributed file cache consistency. *SOSP*, 1989.
-
-[10] M. Burrows. The Chubby lock service for loosely-coupled distributed systems. *OSDI*, 2006.
+Three things would strengthen these results: interleaving as an arm of the matched baseline, repetition on separate hosts with more executors and heterogeneous Flows, and measurements of backoff and invalid-record deferral, which the fresh-read rule makes necessary.
 
 ## Appendix A. Healthy trials, series S8
 
@@ -619,3 +623,36 @@ Supporting material in this repository:
 - The harnesses: [`ClusterBenchmarkIT`](../src/test/java/com/flower/cluster/ClusterBenchmarkIT.java), [`ExecutorDeathBenchmarkIT`](../src/test/java/com/flower/cluster/ExecutorDeathBenchmarkIT.java) and [`DeathMetrics`](../src/test/java/com/flower/cluster/DeathMetrics.java).
 
 The raw per-run output was written under the build directory and is not part of the repository. The appendices above reproduce the per-trial figures the paper relies on.
+
+## Appendix E. Matched baseline trials, series S11
+
+Run at revision `07b411e`. B is the backlog and I the arrivals workload (called A in Appendix A); the digit is the pass. U is unrestricted claiming, L a fixed limit of 5, R the same limit with a refresh after 5 attempts, and A adaptive pick-up with contiguous slices. Rows are in launch order. Finished counts lost claims on Flows that were no longer runnable.
+
+| Run | Attempts | Win rate | Taken by another | Finished | Reads | Transitions/s | Save wait, ms | Gap |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| B1U | 12,573 | 39.8% | 7,562 | 11 | 167 | 301.5 | 473.19 | 70 |
+| B1L | 13,336 | 37.5% | 2,164 | 6,165 | 153 | 279.8 | 0.42 | 233 |
+| B1R | 7,071 | 70.7% | 840 | 1,230 | 952 | 329.9 | 0.60 | 129 |
+| B1A | 5,771 | 86.6% | 634 | 137 | 289 | 352.9 | 0.74 | 110 |
+| I1A | 5,746 | 87.0% | 614 | 132 | 294 | 313.2 | 0.84 | 101 |
+| I1R | 7,156 | 69.9% | 865 | 1,289 | 972 | 286.9 | 0.90 | 68 |
+| I1L | 14,457 | 34.6% | 2,477 | 6,966 | 167 | 222.3 | 0.66 | 81 |
+| I1U | 12,363 | 40.4% | 7,345 | 18 | 177 | 266.5 | 595.47 | 145 |
+| I2R | 7,108 | 70.3% | 781 | 1,326 | 952 | 294.6 | 0.61 | 72 |
+| I2L | 13,410 | 37.3% | 2,187 | 6,216 | 157 | 266.9 | 0.83 | 193 |
+| I2U | 13,925 | 35.9% | 8,925 | 0 | 192 | 257.1 | 536.86 | 76 |
+| I2A | 5,698 | 87.8% | 592 | 106 | 291 | 333.0 | 0.93 | 123 |
+| B2L | 13,067 | 38.3% | 2,086 | 5,974 | 155 | 261.2 | 0.64 | 166 |
+| B2R | 7,098 | 70.4% | 899 | 1,198 | 976 | 386.1 | 0.66 | 42 |
+| B2A | 5,787 | 86.4% | 643 | 144 | 286 | 429.0 | 0.69 | 178 |
+| B2U | 14,780 | 33.8% | 9,780 | 0 | 176 | 344.8 | 337.01 | 81 |
+| B3R | 6,997 | 71.5% | 756 | 1,240 | 932 | 404.6 | 0.56 | 209 |
+| B3A | 5,730 | 87.3% | 612 | 118 | 287 | 424.7 | 0.68 | 141 |
+| B3U | 11,918 | 42.0% | 6,905 | 13 | 162 | 316.6 | 509.61 | 186 |
+| B3L | 13,097 | 38.2% | 2,014 | 6,076 | 156 | 273.5 | 0.65 | 258 |
+| I3L | 14,063 | 35.6% | 2,342 | 6,709 | 165 | 239.5 | 0.77 | 138 |
+| I3U | 12,178 | 41.1% | 7,170 | 8 | 169 | 261.0 | 601.53 | 60 |
+| I3A | 5,947 | 84.1% | 802 | 145 | 311 | 298.4 | 0.86 | 165 |
+| I3R | 7,156 | 69.9% | 842 | 1,311 | 967 | 278.9 | 0.88 | 65 |
+
+Every run finished all 5,000 Flows with 15,000 committed Transitions and 20,000 checkpoints, with no replayed step, abandoned heartbeat or lost membership.
