@@ -32,10 +32,68 @@ See [Choosing pick-up settings](pickup-tuning.md) for the live submission baseli
 | `immediate` | Executors are running and idle. The Flows are submitted, due at once. | Response, and throughput with creation competing for the same database. |
 
 For `immediate`, `FLOWER_BENCHMARK_NOTIFY` chooses whom a submission notifies: `one` executor in turn (the
-default), `all`, or `off`, when executors only poll. The notifier calls executors of the same JVM directly, so it has
+default), `fixed`, always the same executor, bench-0, `all`, or `off`, when executors only poll. With `fixed` the other
+executors learn of work only by polling or from their peers' hints. The notifier calls executors of the same JVM directly, so it has
 no transport delay. `FLOWER_BENCHMARK_POLL_MILLIS` sets the poll interval. With the benchmark's usual
 100 ms, polling alone already responds within about 100 ms. Compare at the 1,000 ms the executor defaults to as well.
-A backlog has no notifications: nothing announces that a Flow became due.
+A backlog has no submission notifications when a Flow becomes due.
+
+Set `FLOWER_BENCHMARK_ADAPTIVE_OFFSET=-0.5` to use [adaptive pick-up](pickup-tuning.md) with a local peer group.
+It defaults to five outstanding claims and, for immediate submissions, notifying all executors. Override the limit
+with `FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY`. Leave `FLOWER_BENCHMARK_REFRESH_AFTER` unset.
+`FLOWER_BENCHMARK_NOTIFY` only selects the creator's behavior. Peer hints during draining are independent.
+Use page 100, four executors, 50 slots and 20 connections each, 1,000 ms polling and 3,000 immediate
+submissions without a rate limit for the workload in the adaptive sweep. Observer reports retain the overall
+candidate counts and split page latency and returned rows by FIRST, NEXT and REFRESH.
+
+`FLOWER_BENCHMARK_RANK_ROTATION=r`, from 0 (the default) to the executor count less one, gives bench-i rank
+(i + r) mod the executor count in the local group, and so its preferred segment. Nothing else changes: identities,
+pools, start order, notification recipients and per-executor counts stay by bench-i. It needs
+`FLOWER_BENCHMARK_ADAPTIVE_OFFSET`. Each executor's report line gives its rank as the group sees it.
+
+`FLOWER_BENCHMARK_PEER_HINTS=0` turns off the hints executors send each other while draining. The group then only
+ranks them. It's independent of `FLOWER_BENCHMARK_NOTIFY`, which is the creator's. The report's `notifications`
+line counts submission notifications and the requests they made.
+
+Each executor's report also has a `pick-up:` line: its first successful acquisition, in ms after the window's start
+(the first submission, or when the backlog was due); its attempts, wins and losses; its empty candidate reads; and the
+submission notifications and peer wake-ups it received. Only the received counts are there with
+`FLOWER_BENCHMARK_OBSERVERS=0`. Peer wake-ups are counted by the benchmark's own delivery of the local group's hints,
+which mirrors `LocalPickUpGroup`, as the executor doesn't report hints it receives. Both are counted over the observers' window, and a
+`peer wake-ups received in the window` line cross-checks their total against the recipients the observers saw sent:
+equal but for hints under way as the window opened or closed.
+
+With adaptive pick-up the observer report adds:
+
+| Statistic | Counts |
+|---|---|
+| `candidate-page-empty\|KIND` | Reads that returned no rows |
+| `pickup-signal\|HINT_SENT` and `pickup-hint-recipients` | Peer broadcasts, and the individual wake-up requests they made. A broadcast that found no eligible peer counts with zero recipients. With `FLOWER_BENCHMARK_PEER_HINTS=0` there are none, nor any skipped |
+| `pickup-signal\|HINT_SKIPPED_NO_WIN`, `\|HINT_SKIPPED_INTERVAL` | Hints held back for lack of progress or by the 100 ms cooldown |
+| `pickup-signal\|HINT_FAILED` | Hints whose delivery threw |
+| `pickup-signal\|RESUME_PENDING`, `\|RESUME_REQUESTED` | Rounds that found the executor full, and requests made as capacity returned. Requests coalesce with others pending, so the second is not a count of rounds |
+| `pickup-batch\|KIND\|WON` or `\|NONE` | Batches after a read of each kind, with or without an acquisition |
+| `pickup-batch-attempted\|KIND`, `-acquired\|KIND`, `-lost\|KIND` | Their attempts, wins and losses |
+
+`KIND` `DRAIN` marks batches taken from the last read after the cursor's budget was spent, without another query.
+
+`FLOWER_BENCHMARK_WORKLOAD=burst` submits like `immediate`, but in bursts on a fixed schedule:
+`FLOWER_BENCHMARK_BURST_SIZE` Flows (100) every `FLOWER_BENCHMARK_BURST_INTERVAL_MILLIS` (2,000), measured from the
+first. A burst starts at its scheduled time whatever earlier bursts left, and is late only if submitting the one before
+took longer than the interval. It can't be combined with `FLOWER_BENCHMARK_SUBMIT_RATE`. The report adds a summary:
+how late the latest burst was, how many bursts were run by one, two, three or four executors, burst drain percentiles,
+how much earlier bursts left waiting, and, over bursts every executor took part in, when the last of them joined. `cluster-benchmark-<stamp>-bursts.csv` has one row per burst:
+
+| Column | Meaning |
+|---|---|
+| `late_ms` | From its scheduled time to its first `create()` |
+| `submit_ms` | From its first `create()` to its last acknowledgement |
+| `waiting_at_start`, `unfinished_at_start` | Earlier bursts' Flows that hadn't started, or finished, as it started |
+| `executors` | Executors that ran its Flows, attributed when each execution starts |
+| `unattributed` | Its Flows not attributed to an executor: should be zero |
+| `first_step_p50_ms`, `first_step_p99_ms` | `create()` to step a's first run |
+| `drain_ms` | From its first `create()` until its last Flow ran step c |
+| `joined_ms_i` | From its first `create()` to bench-i's first step a of one of its Flows; empty if bench-i ran none |
 
 `FLOWER_BENCHMARK_SUBMIT_CONCURRENCY` (16) bounds the submissions outstanding, and
 `FLOWER_BENCHMARK_SUBMIT_RATE` the submissions started per second. Without a rate, submission outruns execution and

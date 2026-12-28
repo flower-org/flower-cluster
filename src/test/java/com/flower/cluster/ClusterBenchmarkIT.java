@@ -11,11 +11,14 @@ import com.flower.anno.params.common.In;
 import com.flower.anno.params.common.InOut;
 import com.flower.anno.params.transit.StepRef;
 import com.flower.anno.params.transit.Terminal;
+import com.flower.conf.FlowFuture;
+import com.flower.conf.FlowId;
 import com.flower.conf.InOutPrm;
 import com.flower.conf.Transition;
-import com.flower.ephemra.EphemraConfig;
-import com.flower.mysql.transactions.TestDatabases;
 import com.flower.engine.FlowerId;
+import com.flower.ephemra.EphemraConfig;
+import com.flower.ephemra.NodeConfig;
+import com.flower.mysql.transactions.TestDatabases;
 import com.flower.persistence.FlowStatus;
 import com.flower.persistence.StoredFlow;
 import com.flower.persistence.anno.Persist;
@@ -35,10 +38,15 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -46,6 +54,7 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -64,6 +73,12 @@ import org.junit.jupiter.api.Timeout;
  *       notifies anyone.
  *   <li>{@code immediate}: executors are running, idle, when the Flows are submitted, due at once. Submission and
  *       execution share the window, and the database.
+ *   <li>{@code burst}: as {@code immediate}, but submitted in bursts on a fixed schedule: {@code
+ *       FLOWER_BENCHMARK_BURST_SIZE} Flows (100) every {@code FLOWER_BENCHMARK_BURST_INTERVAL_MILLIS} (2000), each
+ *       burst at its time whatever is left of earlier ones, and late only if submitting the one before took longer
+ *       than the interval. Each burst is reported apart: its lateness, what earlier ones left waiting at its start,
+ *       how many executors ran its Flows, its first steps and its drain time. Not with {@code
+ *       FLOWER_BENCHMARK_SUBMIT_RATE}: the schedule sets the rate.
  * </ul>
  *
  * <p>Opt-in: runs only when {@code FLOWER_BENCHMARK} is set, besides {@link TestDatabases}' {@code FLOWER_MYSQL_HOST}.
@@ -72,7 +87,9 @@ import org.junit.jupiter.api.Timeout;
  * <ul>
  *   <li>{@code FLOWER_BENCHMARK_FLOWS}: Flows, 2000
  *   <li>{@code FLOWER_BENCHMARK_NOTIFY}: for {@code immediate}, whom each submission notifies: {@code one}, the
- *       default, an executor, in turn; {@code all}, every executor; {@code off}, none: they only poll
+ *       default without adaptive pick-up, an executor, in turn; {@code fixed}, always the same one, bench-0, so that
+ *       the others learn of work only by polling or from their peers; {@code all}, every executor; {@code off}, none:
+ *       they only poll
  *   <li>{@code FLOWER_BENCHMARK_POLL_MILLIS}: the competing executors' poll interval, 100
  *   <li>{@code FLOWER_BENCHMARK_SUBMIT_CONCURRENCY}: submissions outstanding at once, 16, each on a connection of its
  *       own: the creators have their own pools, one a member, Flows alternating between them
@@ -95,6 +112,15 @@ import org.junit.jupiter.api.Timeout;
  *   <li>{@code FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY}: each competing executor's maxConcurrentAcquisitions; no
  *       limit, the executor's default, if unset. The report says which, and the most any had outstanding at once
  *       since it started: more than the limit fails the benchmark
+ *   <li>{@code FLOWER_BENCHMARK_ADAPTIVE_OFFSET}: enable adaptive pick-up with this offset (e.g. -0.5),
+ *       five concurrent claims by default, a shared local peer group, immediate notifications to all by default
+ *       and no fixed refresh threshold
+ *   <li>{@code FLOWER_BENCHMARK_RANK_ROTATION}: with adaptive pick-up, 0, the default, to rank bench-i i in the local
+ *       group, or r to rank it (i + r) mod the executor count. Only the preferred segments change: identities, pools,
+ *       start order, notification recipients and counts stay by bench-i. The report gives each executor's rank
+ *   <li>{@code FLOWER_BENCHMARK_PEER_HINTS}: with adaptive pick-up, {@code 1}, the default, for executors to wake
+ *       their peers as reads find work; {@code 0} for none. Independent of {@code FLOWER_BENCHMARK_NOTIFY}, which is
+ *       the creator's
  *   <li>{@code FLOWER_BENCHMARK_REFRESH_AFTER}: each competing executor's refreshCandidatesAfter, which needs {@code
  *       FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY}; pages aren't read again, the executor's default, if unset
  *   <li>{@code FLOWER_BENCHMARK_CACHE_STATEMENTS}: {@code 1} for each connection of the competing executors, those for
@@ -182,12 +208,22 @@ public class ClusterBenchmarkIT {
     int flowCount = intEnv("FLOWER_BENCHMARK_FLOWS", 2000);
     String workload = TestDatabases.env("FLOWER_BENCHMARK_WORKLOAD", "backlog");
     assertTrue(
-        workload.equals("backlog") || workload.equals("immediate"),
-        "FLOWER_BENCHMARK_WORKLOAD must be backlog or immediate, not " + workload);
-    boolean immediate = workload.equals("immediate");
-    String notify = TestDatabases.env("FLOWER_BENCHMARK_NOTIFY", immediate ? "one" : "off");
+        workload.equals("backlog") || workload.equals("immediate") || workload.equals("burst"),
+        "FLOWER_BENCHMARK_WORKLOAD must be backlog, immediate or burst, not " + workload);
+    boolean burst = workload.equals("burst");
+    // Submitted to running executors, due at once: bursts too, only on a schedule
+    boolean immediate = workload.equals("immediate") || burst;
+    int burstSize = burst ? intEnv("FLOWER_BENCHMARK_BURST_SIZE", 100) : 0;
+    int burstIntervalMillis = burst ? intEnv("FLOWER_BENCHMARK_BURST_INTERVAL_MILLIS", 2000) : 0;
     assertTrue(
-        List.of("off", "one", "all").contains(notify), "FLOWER_BENCHMARK_NOTIFY must be off, one or all, not " + notify);
+        !burst || (burstSize > 0 && burstIntervalMillis > 0),
+        "FLOWER_BENCHMARK_BURST_SIZE and FLOWER_BENCHMARK_BURST_INTERVAL_MILLIS must be positive");
+    String offset = System.getenv("FLOWER_BENCHMARK_ADAPTIVE_OFFSET");
+    String immediateDefault = offset == null ? "one" : "all";
+    String notify = TestDatabases.env("FLOWER_BENCHMARK_NOTIFY", immediate ? immediateDefault : "off");
+    assertTrue(
+        List.of("off", "one", "fixed", "all").contains(notify),
+        "FLOWER_BENCHMARK_NOTIFY must be off, one, fixed or all, not " + notify);
     assertTrue(
         immediate || notify.equals("off"),
         "FLOWER_BENCHMARK_NOTIFY needs FLOWER_BENCHMARK_WORKLOAD=immediate: a backlog is submitted before there's any"
@@ -195,6 +231,8 @@ public class ClusterBenchmarkIT {
     int pollMillis = intEnv("FLOWER_BENCHMARK_POLL_MILLIS", 100);
     int submitConcurrency = intEnv("FLOWER_BENCHMARK_SUBMIT_CONCURRENCY", 16);
     int submitRate = intEnv("FLOWER_BENCHMARK_SUBMIT_RATE", 0);
+    assertTrue(
+        !burst || submitRate == 0, "FLOWER_BENCHMARK_SUBMIT_RATE can't be combined with bursts: their schedule sets the rate");
     assertTrue(
         pollMillis > 0 && submitConcurrency > 0 && submitRate >= 0,
         "FLOWER_BENCHMARK_POLL_MILLIS and _SUBMIT_CONCURRENCY must be positive, _SUBMIT_RATE not negative");
@@ -211,13 +249,30 @@ public class ClusterBenchmarkIT {
         shuffleSetting.equals("0") || shuffleSetting.equals("1"),
         "FLOWER_BENCHMARK_SHUFFLE must be 0 or 1, not " + shuffleSetting);
     boolean shuffle = shuffleSetting.equals("1");
-    boolean limited = System.getenv("FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY") != null;
+    LocalPickUpGroup group = offset == null ? null : new LocalPickUpGroup();
+    int rankRotation = intEnv("FLOWER_BENCHMARK_RANK_ROTATION", 0);
+    assertTrue(
+        rankRotation >= 0 && rankRotation < executorCount,
+        "FLOWER_BENCHMARK_RANK_ROTATION must be from 0 to the executor count less one, not " + rankRotation);
+    assertTrue(
+        rankRotation == 0 || group != null, "FLOWER_BENCHMARK_RANK_ROTATION needs FLOWER_BENCHMARK_ADAPTIVE_OFFSET");
+    String hintSetting = TestDatabases.env("FLOWER_BENCHMARK_PEER_HINTS", "1");
+    assertTrue(
+        hintSetting.equals("0") || hintSetting.equals("1"),
+        "FLOWER_BENCHMARK_PEER_HINTS must be 0 or 1, not " + hintSetting);
+    // The group ranks either way; without hints, executors only rank themselves in it, and nobody is woken by a peer
+    CountingPeers counting = group == null || !hintSetting.equals("1") ? null : new CountingPeers(group);
+    PickUpPeers peers = group == null ? null : counting != null ? counting : group::position;
+    double adaptiveOffset = offset == null ? 0 : Double.parseDouble(offset);
+    assertTrue(Double.isFinite(adaptiveOffset) && adaptiveOffset < 1, "Invalid adaptive offset");
+    boolean limited = peers != null || System.getenv("FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY") != null;
     int acquisitionLimit =
         limited
-            ? intEnv("FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY", 0)
+            ? intEnv("FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY", ClusterExecutor.Builder.ADAPTIVE_CONCURRENCY)
             : ClusterExecutor.Builder.UNLIMITED_ACQUISITIONS;
     assertTrue(!limited || acquisitionLimit > 0, "FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY must be positive");
     boolean refreshing = System.getenv("FLOWER_BENCHMARK_REFRESH_AFTER") != null;
+    assertTrue(!refreshing || peers == null, "Choose fixed refresh or adaptive pick-up");
     int refreshAfter =
         refreshing ? intEnv("FLOWER_BENCHMARK_REFRESH_AFTER", 0) : ClusterExecutor.Builder.NO_REFRESH;
     assertTrue(!refreshing || refreshAfter > 0, "FLOWER_BENCHMARK_REFRESH_AFTER must be positive");
@@ -286,6 +341,8 @@ public class ClusterBenchmarkIT {
               null,
               null,
               "bench-reference",
+              null,
+              0,
               1,
               1,
               shuffle,
@@ -294,7 +351,8 @@ public class ClusterBenchmarkIT {
               0,
               0,
               pollMillis,
-              running);
+              running,
+              null);
       // Whatever its poll interval
       first.requestPickUp();
       awaitTrue(
@@ -306,7 +364,9 @@ public class ClusterBenchmarkIT {
           1 + TRANSITIONS + checkpointsWithoutTransition, finalVersion, "the reference Flow's version, as configured");
       stop(first, running);
 
-      Submissions submissions = new Submissions(flowCount, submitConcurrency, submitRate);
+      Submissions submissions =
+          new Submissions(
+              flowCount, submitConcurrency, submitRate, burstSize, TimeUnit.MILLISECONDS.toNanos(burstIntervalMillis));
       long dueAt = 0;
       List<BenchmarkDatabaseActivity.Snapshot> submittingBefore = new ArrayList<>();
       List<BenchmarkDatabaseActivity.Snapshot> submittingAfter = new ArrayList<>();
@@ -328,6 +388,7 @@ public class ClusterBenchmarkIT {
         MySQLConnectOptions member =
             new MySQLConnectOptions(members.get(i % members.size())).setCachePreparedStatements(cacheStatements);
         BenchmarkObservers observed = OBSERVING ? new BenchmarkObservers("bench-" + i) : null;
+        int executorIndex = i;
         if (observed != null) {
           observers.add(observed);
         }
@@ -338,6 +399,8 @@ public class ClusterBenchmarkIT {
                 heartbeatConnections == 0 ? null : pool(vertx, member, heartbeatConnections, pools),
                 observed,
                 "bench-" + i,
+                peers,
+                adaptiveOffset,
                 capacity,
                 pageSize,
                 shuffle,
@@ -346,11 +409,19 @@ public class ClusterBenchmarkIT {
                 acquisitionLimit,
                 refreshAfter,
                 pollMillis,
-                running);
+                running,
+                execution -> submissions.ran(execution.getFlowId(), executorIndex));
         pickers.add(picker);
         joinedAs.add(Objects.requireNonNull(picker.currentNode()).nodeId());
       }
-      notifier.executors = List.copyOf(pickers);
+      if (group != null) {
+        // Ranks alone: identities, pools, start order, notifications and hint counts stay by bench-i
+        group.setExecutors(rotated(pickers, rankRotation));
+      }
+      if (counting != null) {
+        counting.executors(pickers);
+      }
+      notifier.executors(pickers);
       assertTrue(
           immediate || System.currentTimeMillis() < dueAt,
           "submitting took " + submissions.millis() + " ms, and the executors joined, after the Flows were due: raise "
@@ -371,6 +442,8 @@ public class ClusterBenchmarkIT {
       for (Pool member : memberPools) {
         activityBefore.add(activity.snapshot(member));
       }
+      // Peer wake-ups over the same window as the observers': counted on, as the executors keep running after it
+      long[] hintsAtStart = counting == null ? null : counting.snapshot();
       for (BenchmarkObservers observed : observers) {
         observed.startWindow();
       }
@@ -423,6 +496,13 @@ public class ClusterBenchmarkIT {
       List<BenchmarkObservers.Window> observedWindows = new ArrayList<>();
       for (BenchmarkObservers observed : observers) {
         observedWindows.add(observed.endWindow());
+      }
+      long[] hintsInWindow = null;
+      if (counting != null) {
+        hintsInWindow = counting.snapshot();
+        for (int i = 0; i < hintsInWindow.length; i++) {
+          hintsInWindow[i] -= hintsAtStart[i];
+        }
       }
       List<ClusterHealth> health = new ArrayList<>();
       for (ClusterExecutor picker : pickers) {
@@ -502,9 +582,12 @@ public class ClusterBenchmarkIT {
       line(
           report,
           "pages read again: %s",
-          refreshing
-              ? "after " + refreshAfter + " candidates tried (FLOWER_BENCHMARK_REFRESH_AFTER)"
-              : "never, the executor's default");
+          peers != null
+              ? "adaptive, offset " + adaptiveOffset + ", preferred segments, peer hints "
+                  + (hintSetting.equals("1") ? "on" : "off (FLOWER_BENCHMARK_PEER_HINTS)")
+              : refreshing
+                  ? "after " + refreshAfter + " candidates tried (FLOWER_BENCHMARK_REFRESH_AFTER)"
+                  : "never, the executor's default");
       line(
           report,
           "most acquisitions outstanding at once in one executor: %d%s",
@@ -513,10 +596,20 @@ public class ClusterBenchmarkIT {
       line(
           report,
           "workload: %s",
-          immediate
-              ? "immediate: submitted to running, idle executors, due at once"
-              : "backlog: submitted before any executor started, due together");
+          burst
+              ? "burst: " + burstSize + " Flows every " + burstIntervalMillis + " ms, to running executors, due at once"
+              : immediate
+                  ? "immediate: submitted to running, idle executors, due at once"
+                  : "backlog: submitted before any executor started, due together");
       line(report, "notifications: %s", notifier.describe());
+      if (group != null) {
+        line(
+            report,
+            "preferred segments: rank rotation %d (FLOWER_BENCHMARK_RANK_ROTATION): bench-i has rank (i + %d) mod %d",
+            rankRotation,
+            rankRotation,
+            executorCount);
+      }
       line(report, "poll interval: %d ms", pollMillis);
       line(report, "orphan sweep interval: %d s, the executor's default", SWEEP_INTERVAL.toSeconds());
       line(
@@ -552,6 +645,27 @@ public class ClusterBenchmarkIT {
       if (immediate) {
         line(report, "create() to step a's first run: %s", percentiles(submittedToStarted));
       }
+      List<BurstRow> bursts = List.of();
+      if (burst) {
+        int[] ranBy = new int[flowCount];
+        for (int id = 0; id < flowCount; id++) {
+          ranBy[id] = submissions.ranBy.get(id);
+        }
+        bursts =
+            BurstRow.of(
+                executorCount,
+                burstSize,
+                submissions.startedAt(),
+                TimeUnit.MILLISECONDS.toNanos(burstIntervalMillis),
+                toArray(submissions.calledAt),
+                toArray(submissions.acknowledgedAt),
+                toArray(BenchFlow.startedAt),
+                toArray(BenchFlow.finishedAt),
+                ranBy);
+        for (String burstLine : BurstRow.summary(bursts, executorCount)) {
+          line(report, "%s", burstLine);
+        }
+      }
       line(report, "eligible to step a's first run: %s", percentiles(eligibleToStarted));
       line(report, "eligible to step c's first run: %s", percentiles(eligibleToLastStep));
       line(
@@ -563,6 +677,16 @@ public class ClusterBenchmarkIT {
           OBSERVING
               ? ", of all rounds " + requestedRounds(observedWindows) + " requested, the others polls"
               : "");
+      if (hintsInWindow != null) {
+        line(
+            report,
+            "peer wake-ups received in the window: %d%s",
+            Arrays.stream(hintsInWindow).sum(),
+            OBSERVING
+                ? ", " + BenchmarkObservers.Window.merged(observedWindows).sum("pickup-hint-recipients")
+                    + " observed sent: both over the window, equal but for hints under way as it opened or closed"
+                : "");
+      }
       line(report, "steps run again: %d", replays);
       for (int i = 0; i < pickers.size(); i++) {
         ClusterExecutor picker = pickers.get(i);
@@ -570,10 +694,14 @@ public class ClusterBenchmarkIT {
         boolean rejoined = node == null || !node.nodeId().equals(joinedAs.get(i));
         line(
             report,
-            "  bench-%d: %d acquisitions, %.1f/s%s",
+            "  bench-%d: %d acquisitions, %.1f/s%s%s",
             i,
             picker.acquisitions(),
             picker.acquisitions() / seconds,
+            group == null || node == null
+                ? ""
+                // As the group ranks it now, not as configured: a check of the rotation
+                : ", rank " + group.position(node.nodeId(), List.of()).rank(),
             rejoined ? ", LOST ITS MEMBERSHIP" : "");
         if (OBSERVING) {
           BenchmarkObservers.Window own = observedWindows.get(i);
@@ -583,6 +711,7 @@ public class ClusterBenchmarkIT {
           line(report, "    observed: %s", losses.isEmpty() ? "no loss" : losses);
           line(report, "    health at the window's end: %s", health.get(i));
         }
+        line(report, "    %s", pickUpLine(OBSERVING ? observedWindows.get(i) : null, windowStart, i, notifier, hintsInWindow));
       }
       for (int m = 0; m < members.size(); m++) {
         line(
@@ -668,6 +797,10 @@ public class ClusterBenchmarkIT {
       long stamp = System.currentTimeMillis();
       Files.writeString(
           dir.resolve("cluster-benchmark-" + stamp + ".txt"), report.toString(), StandardCharsets.UTF_8);
+      if (burst) {
+        Files.writeString(
+            dir.resolve("cluster-benchmark-" + stamp + "-bursts.csv"), BurstRow.csv(bursts, executorCount), StandardCharsets.UTF_8);
+      }
       if (OBSERVING) {
         Files.writeString(
             dir.resolve("cluster-benchmark-" + stamp + "-observers.csv"),
@@ -698,6 +831,8 @@ public class ClusterBenchmarkIT {
       @Nullable Pool heartbeatPool,
       @Nullable BenchmarkObservers observed,
       String executorId,
+      @Nullable PickUpPeers peers,
+      double adaptiveOffset,
       int capacity,
       int pageSize,
       boolean shuffle,
@@ -706,7 +841,8 @@ public class ClusterBenchmarkIT {
       int acquisitionLimit,
       int refreshAfter,
       int pollMillis,
-      List<ClusterExecutor> running)
+      List<ClusterExecutor> running,
+      @Nullable Consumer<FlowFuture<?>> onExecution)
       throws Exception {
     ClusterExecutor.Builder builder =
         ClusterExecutor.builder(pool, executorId)
@@ -724,6 +860,9 @@ public class ClusterBenchmarkIT {
     if (acquisitionLimit != ClusterExecutor.Builder.UNLIMITED_ACQUISITIONS) {
       builder.maxConcurrentAcquisitions(acquisitionLimit);
     }
+    if (peers != null) {
+      builder.adaptivePickUp(peers, adaptiveOffset);
+    }
     if (refreshAfter != ClusterExecutor.Builder.NO_REFRESH) {
       builder.refreshCandidatesAfter(refreshAfter);
     }
@@ -732,6 +871,9 @@ public class ClusterBenchmarkIT {
     }
     if (observed != null) {
       observed.observing(builder);
+    }
+    if (onExecution != null) {
+      builder.onExecution(onExecution);
     }
     ClusterExecutor executor = builder.build();
     running.add(executor);
@@ -807,6 +949,264 @@ public class ClusterBenchmarkIT {
       }
     }
     return String.join(", ", parts);
+  }
+
+  /**
+   * One executor's pick-up over the window, to tell how fast work reached it, how it was shared and what it cost: when
+   * it first acquired, from the window's start (the first submission, or when the backlog was due), its attempts, wins
+   * and losses, its empty candidate reads, and the submission notifications and peer wake-ups it received. Without
+   * observers, only what's counted outside them.
+   *
+   * @param peerWakeUps by executor, those received within the window; null without peer hints
+   */
+  static String pickUpLine(
+      @Nullable BenchmarkObservers.Window own,
+      long windowStart,
+      int executor,
+      BenchNotifier notifier,
+      @Nullable long[] peerWakeUps) {
+    String received =
+        notifier.received(executor)
+            + " submission notifications, "
+            + (peerWakeUps == null ? "no peer hints" : peerWakeUps[executor] + " peer wake-ups")
+            + " received";
+    if (own == null) {
+      return "pick-up: " + received;
+    }
+    long first = own.firstAcquired.get();
+    long attempts = own.sumOf("acquisition|");
+    long won = own.sum("acquisition|" + ClusterObserver.Acquisition.Outcome.ACQUIRED);
+    return String.format(
+        Locale.ROOT,
+        "pick-up: first acquisition %s; %d attempts, %d won, %d lost; %d empty candidate reads; %s",
+        first == BenchmarkObservers.NA
+            ? "none"
+            : String.format(Locale.ROOT, "%.1f ms after the window's start", (first - windowStart) / 1e6),
+        attempts,
+        won,
+        attempts - won,
+        own.sumOf("candidate-page-empty|"),
+        received);
+  }
+
+  /**
+   * The bursts of a burst workload, each from its Flows' times on the monotonic clock: Flows {@code b * size} on are
+   * burst {@code b}, scheduled {@code b * interval} after {@code start}.
+   *
+   * <ul>
+   *   <li>{@code lateMs}: from its scheduled time to its first {@code create()}
+   *   <li>{@code submitMs}: from its first {@code create()} to its last acknowledgement
+   *   <li>{@code waitingAtStart}, {@code unfinishedAtStart}: earlier bursts' Flows whose step a hadn't run, or c, as it
+   *       started
+   *   <li>{@code executors}: how many competing executors ran its Flows; {@code unattributed} those not known to have
+   *       run anywhere, which should be none
+   *   <li>{@code firstStepP50Ms}, {@code firstStepP99Ms}: {@code create()} to step a's first run, nearest rank
+   *   <li>{@code drainMs}: from its first {@code create()} until its last Flow ran step c
+   *   <li>{@code joinedMs}: by executor, from its first {@code create()} to that executor's first step a of one of its
+   *       Flows; null if the executor ran none of them
+   * </ul>
+   */
+  record BurstRow(
+      int burst,
+      int flows,
+      double lateMs,
+      double submitMs,
+      int waitingAtStart,
+      int unfinishedAtStart,
+      int executors,
+      int unattributed,
+      double firstStepP50Ms,
+      double firstStepP99Ms,
+      double drainMs,
+      List<Double> joinedMs) {
+
+    static List<BurstRow> of(
+        int executorCount,
+        int size,
+        long start,
+        long interval,
+        long[] calledAt,
+        long[] acknowledgedAt,
+        long[] startedAt,
+        long[] finishedAt,
+        int[] ranBy) {
+      List<BurstRow> rows = new ArrayList<>();
+      for (int first = 0, b = 0; first < calledAt.length; first += size, b++) {
+        int end = Math.min(calledAt.length, first + size);
+        long opened = calledAt[first];
+        long lastAck = opened;
+        long lastFinish = opened;
+        long[] toStep = new long[end - first];
+        Set<Integer> executors = new HashSet<>();
+        int unattributed = 0;
+        Double[] joined = new Double[executorCount];
+        for (int id = first; id < end; id++) {
+          lastAck = Math.max(lastAck, acknowledgedAt[id]);
+          lastFinish = Math.max(lastFinish, finishedAt[id]);
+          toStep[id - first] = startedAt[id] - calledAt[id];
+          if (ranBy[id] < 0) {
+            unattributed++;
+          } else {
+            executors.add(ranBy[id]);
+            double at = (startedAt[id] - opened) / 1e6;
+            if (ranBy[id] < executorCount && (joined[ranBy[id]] == null || at < joined[ranBy[id]])) {
+              joined[ranBy[id]] = at;
+            }
+          }
+        }
+        int waiting = 0;
+        int unfinished = 0;
+        for (int id = 0; id < first; id++) {
+          if (startedAt[id] > opened) {
+            waiting++;
+          }
+          if (finishedAt[id] > opened) {
+            unfinished++;
+          }
+        }
+        Arrays.sort(toStep);
+        rows.add(
+            new BurstRow(
+                b,
+                end - first,
+                (opened - (start + b * interval)) / 1e6,
+                (lastAck - opened) / 1e6,
+                waiting,
+                unfinished,
+                executors.size(),
+                unattributed,
+                nearestRank(toStep, 50) / 1e6,
+                nearestRank(toStep, 99) / 1e6,
+                (lastFinish - opened) / 1e6,
+                Collections.unmodifiableList(Arrays.asList(joined))));
+      }
+      return rows;
+    }
+
+    private static long nearestRank(long[] sorted, int percentile) {
+      int rank = (int) Math.ceil(percentile / 100.0 * sorted.length);
+      return sorted[Math.max(0, rank - 1)];
+    }
+
+    /** One row per burst; {@code joined_ms_i} columns empty for an executor that ran none of its Flows. */
+    static String csv(List<BurstRow> rows, int executorCount) {
+      StringBuilder csv =
+          new StringBuilder(
+              "burst,flows,late_ms,submit_ms,waiting_at_start,unfinished_at_start,executors,unattributed,"
+                  + "first_step_p50_ms,first_step_p99_ms,drain_ms");
+      for (int i = 0; i < executorCount; i++) {
+        csv.append(",joined_ms_").append(i);
+      }
+      csv.append('\n');
+      for (BurstRow row : rows) {
+        csv.append(
+            String.format(
+                Locale.ROOT,
+                "%d,%d,%.1f,%.1f,%d,%d,%d,%d,%.1f,%.1f,%.1f",
+                row.burst,
+                row.flows,
+                row.lateMs,
+                row.submitMs,
+                row.waitingAtStart,
+                row.unfinishedAtStart,
+                row.executors,
+                row.unattributed,
+                row.firstStepP50Ms,
+                row.firstStepP99Ms,
+                row.drainMs));
+        for (Double joined : row.joinedMs) {
+          csv.append(',').append(joined == null ? "" : String.format(Locale.ROOT, "%.1f", joined));
+        }
+        csv.append('\n');
+      }
+      return csv.toString();
+    }
+
+    /** The report's summary of {@code rows}, over {@code executorCount} competing executors. */
+    static List<String> summary(List<BurstRow> rows, int executorCount) {
+      int[] byExecutors = new int[executorCount + 1];
+      double maxLate = 0;
+      int withWaiting = 0;
+      int maxWaiting = 0;
+      int unattributed = 0;
+      long[] drains = new long[rows.size()];
+      // Of bursts every executor took part in: when the last of them joined
+      List<Long> lastJoins = new ArrayList<>();
+      for (int i = 0; i < rows.size(); i++) {
+        BurstRow row = rows.get(i);
+        if (row.joinedMs.stream().allMatch(Objects::nonNull)) {
+          lastJoins.add(Math.round(row.joinedMs.stream().mapToDouble(Double::doubleValue).max().orElse(0) * 1000));
+        }
+        byExecutors[Math.min(executorCount, row.executors)]++;
+        maxLate = Math.max(maxLate, row.lateMs);
+        if (row.waitingAtStart > 0) {
+          withWaiting++;
+        }
+        maxWaiting = Math.max(maxWaiting, row.waitingAtStart);
+        unattributed += row.unattributed;
+        drains[i] = Math.round(row.drainMs * 1000);
+      }
+      Arrays.sort(drains);
+      StringBuilder spread = new StringBuilder();
+      for (int n = 1; n <= executorCount; n++) {
+        spread.append(n == 1 ? "" : ", ").append(n).append(": ").append(byExecutors[n]);
+      }
+      return List.of(
+          String.format(Locale.ROOT, "bursts: %d, latest %.1f ms after its scheduled time", rows.size(), maxLate),
+          "bursts by how many executors ran their Flows: " + spread,
+          String.format(
+              Locale.ROOT,
+              "burst drain, first create() to last step c, ms: p50 %.1f, p99 %.1f, max %.1f",
+              nearestRank(drains, 50) / 1000.0,
+              nearestRank(drains, 99) / 1000.0,
+              drains[drains.length - 1] / 1000.0),
+          String.format(
+              Locale.ROOT,
+              "left waiting by earlier bursts as one started: in %d of %d bursts, at most %d Flows",
+              withWaiting,
+              rows.size(),
+              maxWaiting),
+          lastJoinLine(lastJoins, rows.size()),
+          "Flows not attributed to an executor: " + unattributed + (unattributed == 0 ? "" : ": CHECK onExecution"));
+    }
+  }
+
+  /** When the last executor joined, in bursts all of them took part in; {@code bursts} in all. */
+  private static String lastJoinLine(List<Long> lastJoins, int bursts) {
+    if (lastJoins.isEmpty()) {
+      return "last executor's first step after a burst's start: no burst had every executor take part";
+    }
+    long[] sorted = lastJoins.stream().mapToLong(Long::longValue).sorted().toArray();
+    return String.format(
+        Locale.ROOT,
+        "last executor's first step after a burst's start, ms, in the %d of %d bursts all took part in: p50 %.1f, p99"
+            + " %.1f, max %.1f",
+        sorted.length,
+        bursts,
+        sorted[Math.max(0, (int) Math.ceil(0.5 * sorted.length) - 1)] / 1000.0,
+        sorted[Math.max(0, (int) Math.ceil(0.99 * sorted.length) - 1)] / 1000.0,
+        sorted[sorted.length - 1] / 1000.0);
+  }
+
+  private static long[] toArray(AtomicLongArray values) {
+    long[] array = new long[values.length()];
+    for (int i = 0; i < array.length; i++) {
+      array[i] = values.get(i);
+    }
+    return array;
+  }
+
+  /**
+   * {@code executors} in rank order for a local group, rotated by {@code rotation}: the one at {@code i} gets rank
+   * {@code (i + rotation) mod n}. Unchanged at 0.
+   */
+  static <T> List<T> rotated(List<T> executors, int rotation) {
+    int n = executors.size();
+    List<T> ranked = new ArrayList<>(n);
+    for (int rank = 0; rank < n; rank++) {
+      ranked.add(executors.get(Math.floorMod(rank - rotation, n)));
+    }
+    return ranked;
   }
 
   /** Successful acquisitions so far, by all of {@code pickers}. */
@@ -901,17 +1301,43 @@ public class ClusterBenchmarkIT {
     private final int flowCount;
     private final int concurrency;
     private final int rate;
+    /** Flows a burst, on a schedule of one every {@link #burstInterval} from the start; 0 for no bursts. */
+    private final int burstSize;
+    private final long burstInterval;
     final AtomicLongArray calledAt;
     final AtomicLongArray acknowledgedAt;
+    /** Each Flow's id, to know it by when it runs. */
+    private final Map<String, Integer> byFlowId = new ConcurrentHashMap<>();
+    /** By the Flow's id: the competing executor that ran it, by position; -1 for none yet. */
+    final AtomicIntegerArray ranBy;
     private long startedAt;
     private long endedAt;
 
-    Submissions(int flowCount, int concurrency, int rate) {
+    Submissions(int flowCount, int concurrency, int rate, int burstSize, long burstInterval) {
       this.flowCount = flowCount;
       this.concurrency = concurrency;
       this.rate = rate;
+      this.burstSize = burstSize;
+      this.burstInterval = burstInterval;
       this.calledAt = new AtomicLongArray(flowCount);
       this.acknowledgedAt = new AtomicLongArray(flowCount);
+      this.ranBy = new AtomicIntegerArray(flowCount);
+      for (int i = 0; i < flowCount; i++) {
+        ranBy.set(i, -1);
+      }
+    }
+
+    /** The executor at {@code executor} started running {@code flowId}: the first one that does is kept. */
+    void ran(FlowId flowId, int executor) {
+      Integer flow = byFlowId.get(flowId.toString());
+      if (flow != null) {
+        ranBy.compareAndSet(flow, -1, executor);
+      }
+    }
+
+    /** When the schedule started, in nanoTime. */
+    long startedAt() {
+      return startedAt;
     }
 
     /** Submits every Flow, due at {@code dueAt}, at once if null; returns once all are acknowledged. */
@@ -920,6 +1346,13 @@ public class ClusterBenchmarkIT {
       AtomicReference<Throwable> failure = new AtomicReference<>();
       startedAt = System.nanoTime();
       for (int id = 0; id < flowCount; id++) {
+        if (burstSize > 0 && id % burstSize == 0) {
+          // On schedule, whatever earlier bursts left: late only if submitting the last one took longer
+          long wait = startedAt + (id / burstSize) * burstInterval - System.nanoTime();
+          if (wait > 0) {
+            TimeUnit.NANOSECONDS.sleep(wait);
+          }
+        }
         if (rate > 0) {
           long wait = startedAt + id * 1_000_000_000L / rate - System.nanoTime();
           if (wait > 0) {
@@ -928,11 +1361,14 @@ public class ClusterBenchmarkIT {
         }
         assertTrue(free.tryAcquire(60, TimeUnit.SECONDS), "a submission unanswered for 60 s");
         int flow = id;
+        FlowerId flowerId = new FlowerId();
+        // Known before it's created: an executor may run it before the creator hears of its commit
+        byFlowId.put(flowerId.toString(), flow);
         calledAt.set(flow, System.nanoTime());
         CompletableFuture<?> unused =
             creators
                 .get(flow % creators.size())
-                .create(new FlowerId(), new BenchFlow(flow), dueAt)
+                .create(flowerId, new BenchFlow(flow), dueAt)
                 .whenComplete(
                     (flowId, error) -> {
                       acknowledgedAt.set(flow, System.nanoTime());
@@ -954,37 +1390,110 @@ public class ClusterBenchmarkIT {
     }
   }
 
-  /** Tells executors of this JVM directly: one, in turn, or all. */
-  private static final class BenchNotifier implements FlowSubmissionNotifier {
+  /**
+   * A local group's ranking, with its hints delivered here instead, as {@link LocalPickUpGroup#notifyOthers} does, so
+   * that each executor's received wake-ups are counted: the executor can't count them without production changes.
+   */
+  static final class CountingPeers implements PickUpPeers {
+    private final LocalPickUpGroup group;
+    private volatile List<ClusterExecutor> executors = List.of();
+    private volatile AtomicLongArray received = new AtomicLongArray(0);
+
+    CountingPeers(LocalPickUpGroup group) {
+      this.group = group;
+    }
+
+    void executors(List<ClusterExecutor> members) {
+      received = new AtomicLongArray(members.size());
+      executors = List.copyOf(members);
+    }
+
+    /** The peer wake-ups each executor got so far, by position. */
+    long[] snapshot() {
+      AtomicLongArray counts = received;
+      long[] copy = new long[counts.length()];
+      for (int i = 0; i < copy.length; i++) {
+        copy[i] = counts.get(i);
+      }
+      return copy;
+    }
+
+    @Override
+    public Position position(String nodeId, List<NodeConfig> members) {
+      return group.position(nodeId, members);
+    }
+
+    @Override
+    public int notifyOthers(String nodeId) {
+      List<ClusterExecutor> current = executors;
+      AtomicLongArray counts = received;
+      int asked = 0;
+      for (int i = 0; i < current.size(); i++) {
+        ClusterExecutor executor = current.get(i);
+        ClusterExecutor.Node node = executor.currentNode();
+        if (node != null && !node.nodeId().equals(nodeId)) {
+          if (i < counts.length()) {
+            counts.incrementAndGet(i);
+          }
+          executor.requestPickUp();
+          asked++;
+        }
+      }
+      return asked;
+    }
+  }
+
+  /** Tells executors of this JVM directly: one, in turn; always the first; or all. */
+  static final class BenchNotifier implements FlowSubmissionNotifier {
     private final String mode;
-    /** Those to tell; none until they've started. */
-    volatile List<ClusterExecutor> executors = List.of();
+    /** Those to tell, and how often each was told, by position; none until they've started. */
+    private volatile Recipients recipients = new Recipients(List.of(), new AtomicLongArray(0));
     final AtomicLong notifications = new AtomicLong();
     final AtomicLong requests = new AtomicLong();
+
+    private record Recipients(List<ClusterExecutor> executors, AtomicLongArray received) {}
 
     BenchNotifier(String mode) {
       this.mode = mode;
     }
 
+    void executors(List<ClusterExecutor> executors) {
+      recipients = new Recipients(List.copyOf(executors), new AtomicLongArray(executors.size()));
+    }
+
+    /** The requests the executor at {@code index} got from submissions. */
+    long received(int index) {
+      Recipients current = recipients;
+      return index < current.received.length() ? current.received.get(index) : 0;
+    }
+
     @Override
     public void notifyWorkAvailable() {
-      List<ClusterExecutor> told = executors;
-      if (mode.equals("off") || told.isEmpty()) {
+      Recipients current = recipients;
+      int count = current.executors.size();
+      if (mode.equals("off") || count == 0) {
         return;
       }
       long turn = notifications.getAndIncrement();
+      int from = 0;
+      int to = count;
       if (mode.equals("one")) {
-        told = List.of(told.get((int) (turn % told.size())));
+        from = (int) (turn % count);
+        to = from + 1;
+      } else if (mode.equals("fixed")) {
+        to = 1;
       }
-      for (ClusterExecutor executor : told) {
+      for (int i = from; i < to; i++) {
         requests.incrementAndGet();
-        executor.requestPickUp();
+        current.received.incrementAndGet(i);
+        current.executors.get(i).requestPickUp();
       }
     }
 
     String describe() {
       return switch (mode) {
         case "one" -> "one executor for each submission, in turn, besides polling";
+        case "fixed" -> "the same executor, bench-0, for each submission, besides polling";
         case "all" -> "every executor for each submission, besides polling";
         default -> "none: executors poll";
       };

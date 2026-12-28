@@ -17,6 +17,7 @@ import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.LongAccumulator;
 import java.util.concurrent.atomic.LongAdder;
@@ -223,6 +224,32 @@ final class BenchmarkObservers {
           w.count("candidate-query|" + (event.failure() == null ? "SUCCEEDED" : "FAILED"));
           w.record("candidate-query-latency", event.latency());
           w.record("candidate-query-returned", event.candidates());
+          w.record("candidate-page-latency|" + event.kind(), event.latency());
+          w.record("candidate-page-returned|" + event.kind(), event.candidates());
+          if (event.failure() == null && event.candidates() == 0) {
+            w.count("candidate-page-empty|" + event.kind());
+          }
+        }
+
+        @Override
+        public void onPickUpSignal(PickUpSignal event) {
+          Window w = window;
+          w.count("pickup-signal|" + event.kind());
+          if (event.kind() == PickUpSignal.Kind.HINT_SENT) {
+            // Each a requestPickUp() of one peer
+            w.add("pickup-hint-recipients", event.peers());
+          }
+        }
+
+        @Override
+        public void onPickUpBatch(PickUpBatch event) {
+          Window w = window;
+          // DRAIN: from the page as last read, once the cursor's budget was spent, without reading it again
+          String source = event.read() == null ? "DRAIN" : event.read().toString();
+          w.count("pickup-batch|" + source + "|" + (event.acquired() > 0 ? "WON" : "NONE"));
+          w.add("pickup-batch-attempted|" + source, event.attempted());
+          w.add("pickup-batch-acquired|" + source, event.acquired());
+          w.add("pickup-batch-lost|" + source, event.attempted() - event.acquired());
         }
 
         @Override
@@ -230,6 +257,9 @@ final class BenchmarkObservers {
           Window w = window;
           w.count("acquisition|" + event.outcome());
           w.record("acquisition-latency|" + event.outcome(), event.latency());
+          if (event.outcome() == Acquisition.Outcome.ACQUIRED) {
+            w.firstAcquired.compareAndSet(NA, System.nanoTime());
+          }
           if (event.firstCheckpoint()) {
             // A checkpoint, written by the acquisition: FIX-12C
             w.count("acquisition-first-checkpoint|" + event.outcome());
@@ -370,6 +400,8 @@ final class BenchmarkObservers {
   /** One window's statistics, by key. */
   static final class Window {
     private final Map<String, Stat> stats = new ConcurrentHashMap<>();
+    /** When the window's first ACQUIRED acquisition was told, on the monotonic clock; {@link #NA} for none yet. */
+    final AtomicLong firstAcquired = new AtomicLong(NA);
     /** The heartbeat path's events, unordered; appended without blocking. */
     private final ConcurrentLinkedQueue<TimelineRow> timeline = new ConcurrentLinkedQueue<>();
     private final AtomicInteger timelineRows = new AtomicInteger();

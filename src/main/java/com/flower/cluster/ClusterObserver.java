@@ -37,6 +37,15 @@ public interface ClusterObserver {
   /** A phase of the executor's shutdown, ended. */
   default void onShutdownPhase(ShutdownPhase event) {}
 
+  /**
+   * Adaptive pick-up only: a peer hint sent or held back, or a round deferred for capacity, or requested as it returned.
+   * Nothing about hints if the {@link PickUpPeers} doesn't deliver them.
+   */
+  default void onPickUpSignal(PickUpSignal event) {}
+
+  /** Adaptive pick-up only: one batch of a round, once its acquisitions have all ended. */
+  default void onPickUpBatch(PickUpBatch event) {}
+
   /** Observes nothing: the default. No event is built for it, and no clock read. */
   ClusterObserver NONE = new ClusterObserver() {};
 
@@ -72,12 +81,68 @@ public interface ClusterObserver {
    * One query of pick-up's candidates, a page of them.
    *
    * <ul>
+   *   <li>{@code kind}: first page, next cursor, same-cursor refresh, or unknown for the legacy constructor
    *   <li>{@code latency}: until its rows were here, the wait for a connection included
    *   <li>{@code candidates}: how many it returned; zero if it failed
    *   <li>{@code failure}: why it failed; null if it didn't
    * </ul>
    */
-  record CandidatesRead(Duration latency, int candidates, @Nullable Throwable failure) {}
+  record CandidatesRead(Kind kind, Duration latency, int candidates, @Nullable Throwable failure) {
+    public enum Kind {
+      FIRST,
+      NEXT,
+      REFRESH,
+      UNKNOWN
+    }
+
+    public CandidatesRead(Duration latency, int candidates, @Nullable Throwable failure) {
+      this(Kind.UNKNOWN, latency, candidates, failure);
+    }
+  }
+
+  /**
+   * A signal of adaptive pick-up.
+   *
+   * <ul>
+   *   <li>{@code kind}: what happened
+   *   <li>{@code peers}: for {@link Kind#HINT_SENT}, how many executors {@link PickUpPeers#notifyOthers} says it
+   *       asked, zero if none was eligible; zero otherwise
+   * </ul>
+   */
+  record PickUpSignal(Kind kind, int peers) {
+    public enum Kind {
+      /** A read found candidates, and peers were asked to pick up. */
+      HINT_SENT,
+      /** Held back: no acquisition committed here since the last hint, as on an unclaimable page. */
+      HINT_SKIPPED_NO_WIN,
+      /** Held back: the last hint was less than 100 ms ago. */
+      HINT_SKIPPED_INTERVAL,
+      /** {@link PickUpPeers#notifyOthers} threw. Pick-up went on. */
+      HINT_FAILED,
+      /** A round found the executor full: once capacity returns, another is requested, without a poll. */
+      RESUME_PENDING,
+      /**
+       * Capacity returned and a round was requested for it: a request, not a round. It may share its round with
+       * other requests pending, as any {@link ClusterExecutor#requestPickUp} does.
+       */
+      RESUME_REQUESTED
+    }
+  }
+
+  /**
+   * One batch of an adaptive round: the attempts after one read of candidates, or, once the cursor's budget is spent,
+   * from the page as last read without reading it again.
+   *
+   * <ul>
+   *   <li>{@code read}: the query that started it; null if it was drained from the last read, without one
+   *   <li>{@code visible}: the candidates the query returned; zero if none was made
+   *   <li>{@code planned}: the most attempts the batch may make
+   *   <li>{@code attempted}: the acquisitions it started
+   *   <li>{@code acquired}: those committed; {@code attempted - acquired} were lost or failed
+   * </ul>
+   */
+  record PickUpBatch(
+      @Nullable CandidatesRead.Kind read, int visible, int planned, int attempted, int acquired) {}
 
   /**
    * One acquisition of a Flow by pick-up, its first or a later one: one transaction, never retried, as a Flow not

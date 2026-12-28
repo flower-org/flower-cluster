@@ -58,8 +58,9 @@ creator.create(new OrderFlow(...), Instant.now().plus(Duration.ofHours(1)));  //
   creator a `FlowSubmissionNotifier`: it's called after each successful submission, and is to get some executors'
   `requestPickUp()` called, directly in one process, or through any messaging of yours. It's only a hint. One lost,
   repeated or late changes nothing but how soon a Flow is found, and a notifier's failure never fails the submission. A
-  request runs an ordinary round of pick-up at once. Those made while a round runs share one more after it. One that
-  finds the executor full, shutting down or without a node is dropped: polling remains. Telling one executor is mostly
+  request runs an ordinary round of pick-up at once. Those made while a round runs share one more after it. An adaptive
+  executor whose round, requested or polled, finds it full runs that round once a Flow ends. Other full executors,
+  and those shutting down or without a node, drop the request. Polling remains available. Telling one executor is mostly
   enough. Telling all makes them compete for the same Flows. Keep the poll interval short enough for a lost
   notification, for delayed Flows, which nothing announces when they become due, and for Flows a full executor left.
 - **Acquiring.** Picking a Flow up locks its F-Locker resource with the process's lock, without
@@ -99,6 +100,12 @@ creator.create(new OrderFlow(...), Instant.now().plus(Duration.ofHours(1)));  //
   over all pages; Flows acquired still run concurrently. With a limit, `refreshCandidatesAfter(k)` reads a page again
   once `k` of its candidates were tried, leaving out the Flows taken meanwhile: with a large `pickUpPageSize`,
   processes then choose among many Flows, and seldom the same. It costs more candidate queries.
+- **Adaptive pick-up (opt-in).** For executors in one JVM, share a `LocalPickUpGroup`: it ranks them and wakes
+  peers. `PickUpPeers.EPHEMRA` is restricted: it counts every instance in the last Ephemra snapshot, whatever it
+  serves, stale ones included, and a non-voter has no snapshot and counts itself alone. Use it only for voting
+  executors that all serve the same Flow types. Both modes default to five concurrent claims and offset
+  −0.5. Set `maxConcurrentAcquisitions(n)` to override the limit. Fixed `refreshCandidatesAfter` and adaptive
+  pick-up are mutually exclusive. See [configuration and measurements](docs/pickup-tuning.md).
 - **Starting.** By default the acquisition of a Flow that never started also writes its `BEFORE_FLOW` checkpoint, in
   the same transaction, one transaction less: in the
   [FIX-12C benchmark](docs/fix-12c-design.md#benchmark), throughput rose and database CPU per Flow fell on MariaDB

@@ -23,6 +23,11 @@ attempts at one cursor, the page as last read is used up without another
 refresh, and the round moves on after its last row. It can change how often
 operations 2, 3a and 3b run without changing any transaction boundary.
 
+[Adaptive pick-up](pickup-tuning.md) sets the number of attempts from the visible
+rows and the peer count. Each batch settles before the next read. The same
+cursor budget applies. Peer ranking uses an in-memory snapshot and leaves
+the transaction boundaries and ownership checks above unchanged.
+
 While claims are outstanding, other Flows can save checkpoints, Ephemra can
 heartbeat and a voter can clean up a failed peer. These operations share
 connections and sometimes touch the same rows. The [SQL appendix](#appendix-sql-in-execution-order)

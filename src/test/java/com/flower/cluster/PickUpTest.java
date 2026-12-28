@@ -1,5 +1,7 @@
 package com.flower.cluster;
 
+import static com.flower.cluster.ClusterObserver.CandidatesRead.Kind.FIRST;
+import static com.flower.cluster.ClusterObserver.CandidatesRead.Kind.REFRESH;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -33,6 +35,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -804,6 +807,291 @@ public class PickUpTest {
       assertThrows(IllegalStateException.class, () -> builder(1, 1).refreshCandidatesAfter(1).build());
       for (int after : new int[] {0, -1}) {
         assertThrows(IllegalArgumentException.class, () -> builder(1, 1).refreshCandidatesAfter(after));
+      }
+    }
+
+    @Test
+    void adaptiveWaitsForTheWholeBatchAndUsesTheOriginalSqlCursor() {
+      database.candidates(12, i -> DUE);
+      ClusterExecutor executor = start(builder(100, 8).shufflePickUpPage(shuffle)
+          .adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(1, 4), 0));
+      executor.pickUp(() -> NODE);
+      assertEquals(2, database.checkouts.size());
+      database.failAcquisition(0);
+      assertEquals(1, database.checkouts.size());
+      assertEquals(1, database.pages.size());
+      database.failAcquisition(0);
+      assertEquals(new HashSet<>(flowIds(3, 4)), new HashSet<>(tried()));
+      assertEquals(2, database.pages.size());
+      database.failAcquisitions();
+      assertEquals(12, tried().size());
+      assertEquals(new HashSet<>(flowIds(1, 12)), new HashSet<>(tried()));
+      assertEquals(4, Collections.frequency(database.pages, "first"));
+      assertEquals(4, Collections.frequency(database.pages, "after 8"));
+      List<ClusterObserver.CandidatesRead> reads = observer.of(ClusterObserver.CandidatesRead.class);
+      assertEquals(ClusterObserver.CandidatesRead.Kind.FIRST, reads.get(0).kind());
+      assertEquals(ClusterObserver.CandidatesRead.Kind.REFRESH, reads.get(1).kind());
+      assertEquals(ClusterObserver.CandidatesRead.Kind.NEXT, reads.get(4).kind());
+      assertTrue(executor.peakRemembered() <= 8);
+    }
+
+    @Test
+    void adaptiveDefaultHasFiveSlotsAndTwentyThreeAttemptsOnAFullPage() {
+      database.candidates(100, i -> DUE);
+      ClusterExecutor executor = start(builder(50, 100).shufflePickUpPage(shuffle)
+          .adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(0, 4)));
+      executor.pickUp(() -> NODE);
+      assertEquals(5, database.checkouts.size());
+      failUpTo(22);
+      assertEquals(23, database.attemptedAt.size());
+      assertEquals(1, database.checkouts.size());
+      assertEquals(1, database.pages.size());
+      database.failAcquisition(0);
+      assertEquals(2, database.pages.size());
+      assertEquals(5, database.checkouts.size());
+      database.failAcquisitions();
+      assertEquals(100, tried().size());
+      assertEquals(1, executor.pickUpRounds());
+    }
+
+    @Test
+    void adaptiveDoesNotStarveLaterPagesWhenTheFrontKeepsChanging() {
+      database.candidates(12, i -> DUE.plusSeconds(i));
+      List<Candidate> original = database.candidates;
+      long[] key = {100};
+      database.onPage = () -> {
+        List<Candidate> changing = new ArrayList<>();
+        changing.add(new Candidate(++key[0], DUE.minusSeconds(key[0])));
+        changing.addAll(original);
+        database.candidates = changing;
+      };
+      ClusterExecutor executor = start(builder(50, 4).shufflePickUpPage(shuffle)
+          .maxConcurrentAcquisitions(1).adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(0, 5)));
+      executor.pickUp(() -> NODE);
+      failUpTo(100);
+      assertEquals(1, executor.pickUpRounds());
+      assertTrue(tried().containsAll(flowIds(1, 12)));
+      assertTrue(executor.peakRemembered() <= 4);
+      assertTrue(Collections.frequency(database.pages, "first") <= 4);
+    }
+
+    @Test
+    void adaptiveDoesNotRefreshAfterMembershipLoss() {
+      database.candidates(10, i -> DUE);
+      AtomicReference<ClusterExecutor.Node> current = new AtomicReference<>(NODE);
+      ClusterExecutor executor = start(builder(10, 10).adaptivePickUp((id, view) -> new PickUpPeers.Position(0, 4)));
+      executor.pickUp(current::get);
+      assertEquals(3, database.checkouts.size());
+      current.set(null);
+      database.failAcquisitions();
+      assertEquals(List.of("first"), database.pages);
+      assertEquals(1, executor.pickUpRounds());
+    }
+
+    @Test
+    void adaptiveStillTriesWorkIfPeerCallbacksFail() {
+      database.candidates(6, i -> DUE);
+      PickUpPeers broken = new PickUpPeers() {
+        @Override
+        public Position position(String id, List<com.flower.ephemra.NodeConfig> snapshot) {
+          throw new IllegalStateException("missing peer view");
+        }
+
+        @Override
+        public int notifyOthers(String id) {
+          throw new IllegalStateException("notifier offline");
+        }
+      };
+      ClusterExecutor executor = start(builder(10, 10).adaptivePickUp(broken));
+      executor.pickUp(() -> NODE);
+      database.failAcquisitions();
+      assertEquals(new HashSet<>(flowIds(1, 6)), new HashSet<>(tried()));
+      assertEquals(1, executor.pickUpRounds());
+      // Once failed, it isn't tried again until a win: the later reads are held back
+      List<ClusterObserver.PickUpSignal> signals = observer.of(ClusterObserver.PickUpSignal.class);
+      assertEquals(ClusterObserver.PickUpSignal.Kind.HINT_FAILED, signals.get(0).kind());
+      for (ClusterObserver.PickUpSignal held : signals.subList(1, signals.size())) {
+        assertEquals(ClusterObserver.PickUpSignal.Kind.HINT_SKIPPED_NO_WIN, held.kind());
+      }
+    }
+
+    @Test
+    void adaptiveHintsPeersOnceWithoutAWinAndAgainAfterAPoll() throws Exception {
+      AtomicInteger hints = new AtomicInteger();
+      PickUpPeers peers = new PickUpPeers() {
+        @Override
+        public Position position(String id, List<com.flower.ephemra.NodeConfig> snapshot) {
+          return new Position(0, 4);
+        }
+
+        @Override
+        public int notifyOthers(String id) {
+          hints.incrementAndGet();
+          return 3;
+        }
+      };
+      database.candidates(12, i -> DUE);
+      // Reads further apart than the hint interval: only the lack of a win holds the next hint back
+      database.onPage = () -> {
+        try {
+          Thread.sleep(120);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      };
+      ClusterExecutor executor = start(builder(100, 8).shufflePickUpPage(shuffle).adaptivePickUp(peers, 0));
+      executor.pickUp(() -> NODE);
+      database.failAcquisitions();
+      assertEquals(1, executor.pickUpRounds());
+      // Several nonempty reads, none after a win: one hint, so an unclaimable page can't bounce between peers
+      assertTrue(database.pages.size() > 2, database.pages.toString());
+      assertEquals(1, hints.get());
+      List<ClusterObserver.PickUpSignal> signals = observer.of(ClusterObserver.PickUpSignal.class);
+      assertEquals(new ClusterObserver.PickUpSignal(ClusterObserver.PickUpSignal.Kind.HINT_SENT, 3), signals.get(0));
+      // Every later read was held back for want of a win, none merely for the interval
+      assertEquals(database.pages.size() - 1, signals.size() - 1);
+      for (ClusterObserver.PickUpSignal held : signals.subList(1, signals.size())) {
+        assertEquals(ClusterObserver.PickUpSignal.Kind.HINT_SKIPPED_NO_WIN, held.kind());
+      }
+      // A poll round may hint again
+      executor.pickUp(() -> NODE);
+      database.failAcquisitions();
+      assertEquals(2, executor.pickUpRounds());
+      assertEquals(2, hints.get());
+    }
+
+    /**
+     * Once the cursor's budget is spent, the rest of the last read is tried in batches without another query, and only
+     * then the next page is read. Each batch is reported with what it tried.
+     */
+    @Test
+    void adaptiveDrainsTheLastReadInBatchesOnceTheBudgetIsSpent() {
+      database.candidates(12, i -> DUE.plusSeconds(i));
+      List<Candidate> original = database.candidates;
+      long[] key = {100};
+      // A new, earlier Flow on every read: the page is never used up by reading it again
+      database.onPage = () -> {
+        List<Candidate> changing = new ArrayList<>();
+        changing.add(new Candidate(++key[0], DUE.minusSeconds(key[0])));
+        changing.addAll(original);
+        database.candidates = changing;
+      };
+      ClusterExecutor executor = start(builder(50, 8).shufflePickUpPage(shuffle)
+          .adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(0, 4), 0));
+      executor.pickUp(() -> NODE);
+      // Batches of ceil(8 / 4) = 2: four reads at the cursor make 8 attempts, the page's worth
+      for (int i = 0; i < 8; i++) {
+        database.failAcquisition(0);
+      }
+      assertEquals(List.of("first", "first", "first", "first"), database.pages);
+      // The last read's 3 left, in batches of 2 and 1, still without a query
+      for (int i = 0; i < 2; i++) {
+        database.failAcquisition(0);
+        assertEquals(4, database.pages.size());
+      }
+      // Only as the last of them ends, the page after it
+      database.failAcquisition(0);
+      assertEquals("after 7", database.pages.get(4));
+      List<ClusterObserver.PickUpBatch> batches = observer.of(ClusterObserver.PickUpBatch.class);
+      assertEquals(6, batches.size());
+      List<ClusterObserver.CandidatesRead.Kind> reads = new ArrayList<>();
+      for (ClusterObserver.PickUpBatch batch : batches) {
+        reads.add(batch.read());
+        assertEquals(2, batch.planned());
+        assertEquals(0, batch.acquired());
+      }
+      assertEquals(
+          Arrays.asList(FIRST, REFRESH, REFRESH, REFRESH, null, null), reads);
+      assertEquals(List.of(2, 2, 2, 2, 2, 1), batches.stream().map(ClusterObserver.PickUpBatch::attempted).toList());
+      assertEquals(List.of(8, 8, 8, 8, 0, 0), batches.stream().map(ClusterObserver.PickUpBatch::visible).toList());
+      database.failAcquisitions();
+      assertEquals(1, executor.pickUpRounds());
+    }
+
+    /** A round that stopped full but acquired nothing, as others took the room, doesn't wait to go on. */
+    @Test
+    void adaptiveDoesNotResumeARoundThatAcquiredNothing() {
+      database.candidates(10, i -> DUE);
+      ClusterExecutor executor = start(builder(2, 10)
+          .adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(0, 1)));
+      executor.pickUp(() -> NODE);
+      assertEquals(2, database.checkouts.size());
+      List<Reservations.Reservation> others = new ArrayList<>();
+      for (String flowId : List.of("started-1", "started-2")) {
+        Reservations.Reservation reservation = executor.reservations().tryReserve(flowId);
+        assertNotNull(reservation);
+        others.add(reservation);
+      }
+      database.failAcquisitions();
+      assertEquals(1, executor.pickUpRounds());
+      assertTrue(observer.of(ClusterObserver.PickUpRound.class).get(0).capacityFull());
+      others.forEach(executor::removeReservation);
+      for (ClusterObserver.PickUpSignal signal : observer.of(ClusterObserver.PickUpSignal.class)) {
+        assertNotEquals(ClusterObserver.PickUpSignal.Kind.RESUME_PENDING, signal.kind());
+        assertNotEquals(ClusterObserver.PickUpSignal.Kind.RESUME_REQUESTED, signal.kind());
+      }
+      assertEquals(List.of("first"), database.pages);
+    }
+
+    /** Disabled delivery, the default, is no broadcast: nothing is reported, nor held back. */
+    @Test
+    void adaptiveReportsNoHintsWhenThePeersDeliverNone() {
+      database.candidates(12, i -> DUE);
+      spaceReadsApart();
+      ClusterExecutor executor = start(builder(100, 8).shufflePickUpPage(shuffle)
+          .adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(0, 4), 0));
+      executor.pickUp(() -> NODE);
+      database.failAcquisitions();
+      executor.pickUp(() -> NODE);
+      database.failAcquisitions();
+      assertEquals(2, executor.pickUpRounds());
+      assertTrue(database.pages.size() > 2, database.pages.toString());
+      assertEquals(List.of(), observer.of(ClusterObserver.PickUpSignal.class));
+    }
+
+    /** Unlike disabled delivery, a broadcast that found no eligible peer is one, with nobody asked. */
+    @Test
+    void adaptiveReportsABroadcastToNobody() {
+      AtomicInteger calls = new AtomicInteger();
+      PickUpPeers alone = new PickUpPeers() {
+        @Override
+        public Position position(String id, List<com.flower.ephemra.NodeConfig> snapshot) {
+          return new Position(0, 1);
+        }
+
+        @Override
+        public int notifyOthers(String id) {
+          calls.incrementAndGet();
+          return 0;
+        }
+      };
+      database.candidates(3, i -> DUE);
+      ClusterExecutor executor = start(builder(100, 8).adaptivePickUp(alone));
+      executor.pickUp(() -> NODE);
+      database.failAcquisitions();
+      assertEquals(1, calls.get());
+      assertEquals(
+          new ClusterObserver.PickUpSignal(ClusterObserver.PickUpSignal.Kind.HINT_SENT, 0),
+          observer.of(ClusterObserver.PickUpSignal.class).get(0));
+    }
+
+    /** Reads further apart than the hint interval: only what the rule under test holds a hint back. */
+    private void spaceReadsApart() {
+      database.onPage = () -> {
+        try {
+          Thread.sleep(120);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      };
+    }
+
+    @Test
+    void adaptiveRejectsAmbiguousRefreshAndInvalidOffsets() {
+      assertThrows(IllegalStateException.class, () -> builder(10, 5).maxConcurrentAcquisitions(1)
+          .refreshCandidatesAfter(2).adaptivePickUp(PickUpPeers.EPHEMRA).build());
+      for (double k : new double[] {1, Double.NaN, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY}) {
+        assertThrows(IllegalArgumentException.class, () -> builder(10, 5).adaptivePickUp(PickUpPeers.EPHEMRA, k));
       }
     }
 

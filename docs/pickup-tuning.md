@@ -1,8 +1,29 @@
 # Choosing pick-up settings
 
+## Using adaptive pick-up
+
+This is opt-in. With no adaptive setting, unrestricted, limited and fixed-refresh configurations keep their existing behavior. To share hints in one JVM, create a group per queue of compatible Flow types.
+
+```java
+LocalPickUpGroup group = new LocalPickUpGroup();
+// Pass the same group to each builder before building and starting the executors.
+builder.adaptivePickUp(group);  // offset −0.5, five outstanding claims per executor
+// After starting the workers, publish the group in stable order.
+group.setExecutors(List.of(first, second));
+creatorBuilder.notifier(group);
+```
+
+Call `setExecutors` again when the roster changes. The group skips instances that are no longer current. For local ranking without peer broadcasts, use `builder.adaptivePickUp(group::position)`. Submission notifications are configured separately. Use `builder.adaptivePickUp(group, 0.0).maxConcurrentAcquisitions(4)` to change the offset and limit. A fixed `refreshCandidatesAfter` setting cannot be combined with adaptive mode.
+
+Across JVMs, `PickUpPeers.EPHEMRA` ranks the current instance among all node IDs in the last voter snapshot. It is a restricted implementation: it counts instances serving other Flow types, and stale instances until they are deleted, which shrinks batches. A missing snapshot, including on every non-voter, gives a single participant, which tries up to 67 of 100 rows from the front. Use it only for voting executors serving the same Flow types. Use `LocalPickUpGroup` for benchmarks. Explicit acquisition groups, counting the executors that compete for the same work whether or not they vote, are a separate task. For mixed groups supply a nonblocking `PickUpPeers` that returns a position among eligible executors. The Ephemra adapter does not deliver network notifications. A custom transport can implement `notifyOthers` and call `requestPickUp()` at the receiver.
+
+Each page uses one position for both segment order and batch size. With shuffling off, the preferred segment still goes first, with SQL order preserved within it and the remainder. The cursor always uses the original SQL order. A worker waits for all outstanding attempts before refreshing, and drains the current page without refreshing once the FIX-09 budget runs out. The budget is checked between batches, so a cursor can take up to a page plus one batch of attempts before that. A round that acquired something and ended at capacity requests another round as capacity returns, even without an observer. So does any round that finds the executor full. A worker can drain the queue alone.
+
+The first measurements below used a scratch build. The port uses a membership view instead of hard-coded ranks, and guards against repeated hints on unclaimable pages. That guard was not part of the scratch build. Measurements from [the integrated build](#integrated-adaptive-pick-up-27-december-2026) on used the port. With `FLOWER_BENCHMARK_ADAPTIVE_OFFSET` set, the benchmark notifies all executors on submission by default, so set `FLOWER_BENCHMARK_NOTIFY` explicitly in control runs. A nonempty read can notify peers at most every 100 ms. Another notification requires a local win since the last one, a poll round, or a round whose first page was empty. The database still decides ownership.
+
 ## Live submissions
 
-For live traffic use running executors and a 1,000 ms fallback poll. The proposed adaptive profile wakes all eligible executors by default. Use the existing one-recipient profile below as the control. The executor already defaults to a 1,000 ms poll. The benchmark still defaults to a backlog and 100 ms polling.
+For live traffic use running executors and a 1,000 ms fallback poll. The adaptive in-process benchmark profile wakes all eligible executors by default. Use the existing one-recipient profile below as the control. The executor already defaults to a 1,000 ms poll. The benchmark still defaults to a backlog and 100 ms polling.
 
 ```sh
 export FLOWER_BENCHMARK_WORKLOAD=immediate FLOWER_BENCHMARK_NOTIFY=one
@@ -17,7 +38,7 @@ The benchmark already calls `requestPickUp()` in rotation. Concurrent hints coal
 
 ### Bursts after idle
 
-Use a burst test alongside steady arrivals. The current benchmark supports paced or unthrottled submissions. Repeated bursts need a submission schedule. Keep total work, average offered load and creator concurrency equal. For example, submit 3,000 Flows over a 60-second schedule.
+Use a burst test alongside steady arrivals. `FLOWER_BENCHMARK_WORKLOAD=burst` submits on a fixed schedule: see the [benchmark setup](benchmark.md). Keep total work, average offered load and creator concurrency equal. For example, submit 3,000 Flows over a 60-second schedule.
 
 | Arrival pattern | Flows released together | Interval | Mean offered Flows/s |
 |---|---:|---:|---:|
@@ -26,13 +47,13 @@ Use a burst test alongside steady arrivals. The current benchmark supports paced
 | Medium bursts | 100 | 2 s | 50 |
 | Large bursts | 500 | 10 s | 50 |
 
-Start with idle executors. Vary the initial phase relative to polling and replay the same schedule for every policy. Record actual submission and commit times so a slow creator cannot hide the burst. Compare polling, one recipient, all recipients and bounded gossip. For four known executors, use the existing in-process `all` mode as a direct fan-out control. Hold acquisition settings fixed across delivery policies, then repeat with adaptive batching at offset 0.5.
+Start with idle executors. Vary the initial phase relative to polling and replay the same schedule for every policy. Record actual submission and commit times so a slow creator cannot hide the burst. Compare polling, one recipient, all recipients and bounded gossip. [Results](#short-bursts-after-idle-27-december-2026). For four known executors, use the existing in-process `all` mode as a direct fan-out control. Hold acquisition settings fixed across delivery policies: adaptive pick-up with k = −0.5 and five simultaneous claims.
 
 Measure time to first start on each executor, how quickly available workers join, p50/p99 time to first step, peak backlog, time to finish each burst and work left at the next burst. Track redundant reads, stale claims and CPU per Flow. Judge the extra work against the reduction in burst latency. A few redundant claims on an otherwise idle cluster may be inexpensive. Repeat with irregular arrival times or a representative recorded arrival trace when available.
 
 ### Should executors forward hints?
 
-**Proposed adaptive default: bounded gossip enabled, with an opt-out.** For the in-process wake-up comparison use `FLOWER_BENCHMARK_NOTIFY=all`. This models the initial fan-out only. Repeated gossip during draining and the UDP transport still need implementation. Enabling the policy does not provision network endpoints. With no transport, retain polling.
+For adaptive benchmarks, `FLOWER_BENCHMARK_NOTIFY=all` controls the initial fan-out from the creator. A local peer group separately issues hints during draining. UDP remains a follow-up. Keep polling as a fallback.
 
 When adaptive sizing counts all eligible executors in E, aim to wake all of them. In process, call each executor directly. Across processes, try sending to one executor which immediately forwards to all other known eligible peers in one hop while beginning its own pickup. Forwarded hints terminate there. Count distinct recipients, workers starting pickup and workers acquiring Flows separately. Delivery and available capacity remain uncertain, so maintain polling and allow an active executor to drain the backlog alone.
 
@@ -71,7 +92,7 @@ The unrestricted path (`pickUpAtOnce`) spends the round's free slots once, then 
 
 The pause in replacements may give peers time to acquire work. The next round also gets a fresher page. Measure distribution directly using each executor's wins, the busiest-to-quietest gap and the split over short intervals. A low fraction of wins can simply mean attempts against already finished Flows. Compare an explicit limit of 50 with unrestricted at 50 running slots, then isolate the effect of re-reading a page from the effect of pausing. Record actual peak claims, time between rounds, attempts per round and the age of candidates. Check whether continuous draining weakens this effect.
 
-For an experimental batch, let F be the visible page size, E the number of eligible live executors including this one, and R the remaining capacity. Try at most `min(R, F, ceil(F / (max(1, E) - offset)))` eligible candidates. Keep the offset at **0.5** in comparisons. Call the tunable offset k. Keep k below 1 so the denominator stays positive for one executor. Negative values deliberately reduce the batch size. With four executors and room for 50, a full page of 100 gives 29 attempts before reconsidering the page. A separate limit of four would allow only four outstanding at once. Keep the FIX-09 cursor budget. The earlier scratch trial used a known E of four and allowed the full batch concurrently. It did not test live membership estimates, the best offset or serial batches.
+For an experimental batch, let F be the visible page size, E the number of eligible live executors including this one, and R the remaining capacity. Try at most `min(R, F, ceil(F / (max(1, E) - offset)))` eligible candidates. The original trial used **+0.5**. The opt-in implementation uses **−0.5** after the offset comparison below. Call the tunable offset k. Keep k below 1 so the denominator stays positive for one executor. Negative values deliberately reduce the batch size. With four executors and room for 50, a full page of 100 gives 29 attempts before reconsidering the page. A separate limit of four would allow only four outstanding at once. Keep the FIX-09 cursor budget. The earlier scratch trial used a known E of four and allowed the full batch concurrently. It did not test live membership estimates, the best offset or serial batches.
 
 For a separate sensitivity test sweep k through −0.5, 0 and +0.5 with the same participant count, concurrency and page policy. Disable the proposed minimum batch size for this test. With E = 4 and F = 100 the respective batches are 23, 25 and 29. Even with disjoint choices, four batches of 23 leave at least eight rows for another iteration. Check whether smaller batches improve responsiveness enough to justify extra reads. A single visible candidate still gets one attempt at negative k.
 
@@ -90,6 +111,18 @@ Test a floor of **10 attempts per batch** before refreshing. Keep the number of 
 Stop earlier if eligible candidates run out. Respect shutdown, membership loss and the FIX-09 cursor budget. With the same stale count of three and offset 0.5, a floor of 10 reduces nine ideal batches to six, leaving 60, 36, 21, 11, 1 and 0. With four active executors and 20 visible Flows it also raises the attempts per worker from 6 to 10, potentially duplicating work.
 
 Compare no floor, a fixed floor of 10 and a conditional floor after a refresh suggests peers are making little progress. For the conditional variant, compare previously visible unclaimed keys across reads after accounting for local wins. Treat that signal as a heuristic because pages shift. Hold concurrency and offset constant. Measure reads, stale claims, save waits and time to finish the last few Flows with healthy peers and stale membership.
+
+### After the cursor budget is spent
+
+The current adaptive build keeps FIX-09's rule: once a cursor has had a page's worth of attempts, the rest of the last read is tried without another query. In adaptive order that rest is mostly other executors' preferred segments, which they may be claiming at the same time. Lost claims return capacity, so this can happen even when a page is larger than an executor's capacity. Keep the current behavior until measured. Compare:
+
+| Strategy | After the budget is spent |
+|---|---|
+| A, current | Try the rest of the last read |
+| B | Move to the next page, skipping the rest |
+| C | Read the page once more, then try it without further reads |
+
+Skipping can starve Flows: under continuous load a new round starting from the front doesn't guarantee that skipped Flows get another chance. Test capacities of 50, 200 and 1,000 per executor, with a fixed backlog and a continuously replenished one. Measure losses per win, acquisition latency, the age of the oldest waiting Flow and throughput. `DRAIN` batches count the attempts made under the current fallback and what they win. They do not count a budget reached with nothing left to try, or reached as the round ended at capacity, so zero `DRAIN` batches show that the fallback made no attempts, not that the budget was never reached. The [integrated run at capacity 50](#integrated-adaptive-pick-up-27-december-2026) had none. Larger capacities remain untested. Strategies B and C need code changes, which wait for this comparison's design.
 
 ## Proposed local tuning tool
 
@@ -123,3 +156,319 @@ All 90,000 Flows finished with 270,000 committed Transitions and 360,000 checkpo
 Unrestricted led on median throughput and evenness of the work split. It made about 19 attempts per round that read candidates, compared with 76 at limit 7. Unrestricted recorded zero claims against finished Flows in every run. Serial acquisition had the shortest checkpoint writes. Distribution and win rate are separate measures.
 
 Limit 7 reached 97.5% of unrestricted throughput with much shorter mean save waits, but its median per-run p99 save checkout bucket was 83.9 ms. Its three runs came last. Estimated CPU activity outside the database and benchmark JVM averaged 2.88 logical cores during those runs versus 3.42 across the first 26. The final rotated run at 20 also saw lower outside activity. Repeat 7 in rotation with controls before choosing a default. None of these measurements tested adaptive sizing, notifications or gossip.
+
+## Adaptive batches with in-process peer notifications, 27 December 2026
+
+This scratch experiment varied **only k** across three rotated passes. It ran on the same MariaDB host as the fixed sweep. A creator submitted 3,000 immediate Flows with 16 submissions in flight to four running executors. Each had 50 slots, 20 shared connections and a limit of four outstanding claims. The timer includes submission and final drain. The workload creates a sustained burst, so time to first step includes time in the queue.
+
+Each worker preferred its quarter of a page of up to 100 rows in SQL order. Each shuffled its own segment and the remaining keys separately. The executor ranks and count were known. A batch attempted up to `min(R, F, ceil(F / (4 − k)))`, waited for outstanding claims and refreshed when candidates remained within the FIX-09 budget. There was no floor of ten. A productive round that used its capacity requested another as space became available. The fallback poll was one second.
+
+Each confirmed submission requested pickup on all four executors. A fresh nonempty page also let the reader wake its three peers, at most once per 100 ms per sender. Receivers coalesced requests. All calls were in process. This tested neither UDP nor changing membership. The instrumented build checked the preferred slice on each read and recorded attempts and peer requests. A 500-Flow validation run is excluded.
+
+### Throughput and latency
+
+These are medians of three trials. Lost attempts count all unsuccessful claims per 1,000 wins. Claim time includes checkout and covers successful acquisitions. Save wait is checkout alone. The earlier controls used a preloaded backlog with no notifications and 100 ms polling. Compare k values within the live rows. A live fixed-refresh control is needed to quantify any gain over that policy.
+
+| Workload | Policy | Win % | Lost per 1,000 | Wins/s | Transitions/s | Claim mean ms | Save wait ms |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Backlog | 4, refresh off | 40.74 | 1454 | 96.7 | 290.2 | 81.5 | 0.814 |
+| Backlog | 7, refresh off | 43.25 | 1312 | 111.9 | 335.6 | 106.8 | 4.194 |
+| Backlog | Unrestricted | 72.41 | 381 | 114.7 | 344.1 | 288.6 | 119.971 |
+| Backlog | 4, refresh after 5 | 87.67 | 141 | 109.7 | 329.1 | 116.3 | 0.793 |
+| Live | 4, k = −0.5 | 87.64 | 141 | 100.7 | 302.0 | 125.1 | 1.132 |
+| Live | 4, k = 0 | 85.23 | 173 | 99.0 | 297.1 | 124.9 | 1.182 |
+| Live | 4, k = +0.5 | 81.74 | 223 | 98.3 | 294.9 | 124.7 | 1.158 |
+
+### Live workload detail
+
+Gap is the difference in win counts between busiest and quietest workers. Start p99 is seconds from create to first step. CPU is milliseconds per Flow for the database and the whole benchmark JVM. A broadcast requests three peer pickups. Early and late count the percentage of attempts on a previously attempted key in the first and last quarter of elapsed time. A duplicate may still win.
+
+| k | Gap | Reads | Broadcasts | Drain s | Start p99 s | DB CPU | JVM CPU | Early % | Late % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| -0.5 | 79.0 | 227.0 | 217.0 | 29.8 | 18.726 | 5.04 | 14.413 | 8.83 | 12.55 |
+| 0.0 | 75.0 | 224.0 | 216.0 | 30.3 | 19.26 | 5.087 | 14.537 | 11.28 | 14.81 |
+| 0.5 | 74.0 | 219.0 | 206.0 | 30.52 | 19.319 | 5.07 | 14.743 | 12.58 | 21.2 |
+
+**Finding.** At −0.5, a cap of 23 attempts per full page before refreshing gave the highest median win rate and throughput. Compared with zero, the median was 32 fewer losses per 1,000 wins, with three extra candidate reads per 3,000 Flows. It beat zero on both win rate and throughput in two of three passes. The median throughput difference was 1.6%. CPU differences were small. A higher win rate does not guarantee higher throughput, since winning claims per second also depend on attempts per second. The results support taking −0.5 into a matched comparison with fixed refresh after five. They do not establish a production default or isolate the value of gossip.
+
+The early duplicate share was lower at −0.5, but contention occurred throughout the burst. All 27,000 Flows completed with 81,000 committed Transitions, 108,000 checkpoints and no observed replays, membership losses, discarded connections or unknown outcomes.
+
+## Concurrent claims with adaptive batches, 27 December 2026
+
+We held k at −0.5 and varied only the per-executor limit on simultaneous claims. The immediate workload, preferred slices, continuous draining and in-process fan-out above stayed the same. Each batch can try up to 23 candidates, fewer on short pages or when there are fewer free slots. Each claim uses its own guarded transaction. Two preliminary k = 0 runs are excluded.
+
+Three rotated passes started at 15, 5 and 7 respectively. Each limit appeared once in each third of the order. Times and rates are medians of three run values. Gap is the busiest executor's win count minus the quietest one's. Wasted claims are per 1,000 wins. Claim and update are mean times in ms for successful acquisitions and intermediate checkpoint writes. Wait is the mean connection checkout for saves, already included in the observed write time.
+
+| Limit | Win % | Wasted | Wins/s | Transitions/s | Gap | Claim ms | Wait ms | Update ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 86.58 | 155 | 97.5 | 292.5 | 88 | 129.3 | 1.08 | 109.8 |
+| 5 | 88.21 | 134 | 101.8 | 305.5 | 84 | 147.0 | 1.31 | 125.4 |
+| 7 | 87.23 | 146 | 99.2 | 297.6 | 83 | 190.8 | 5.84 | 163.9 |
+| 10 | 90.50 | 105 | 102.9 | 308.6 | 42 | 226.4 | 30.53 | 195.6 |
+| 15 | 91.32 | 95 | 102.2 | 306.7 | 42 | 265.5 | 70.49 | 238.6 |
+| 20 | 94.04 | 63 | 103.4 | 310.2 | 28 | 309.5 | 102.14 | 273.0 |
+
+The creator keeps 16 submissions in flight. Slower submission spreads arrivals out and shortens the queue seen by later create calls. Compare create-to-first-step p99 with the time to submit the burst and the time to confirm all Flows finished. Save checkout and update p99 are histogram bucket upper bounds. CPU is milliseconds per Flow.
+
+| Limit | Submit all s | Start p99 s | Finish all s | Save wait p99 ms | Update p99 ms | DB CPU | JVM CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 11.10 | 19.49 | 30.77 | 5.24 | 335.54 | 5.21 | 15.11 |
+| 5 | 11.83 | 17.66 | 29.46 | 20.97 | 335.54 | 5.03 | 14.88 |
+| 7 | 13.70 | 16.19 | 30.24 | 117.44 | 402.65 | 5.17 | 15.82 |
+| 10 | 14.30 | 14.73 | 29.17 | 167.77 | 469.76 | 5.04 | 15.36 |
+| 15 | 14.72 | 14.33 | 29.35 | 268.44 | 536.87 | 5.15 | 15.97 |
+| 20 | 14.85 | 14.00 | 29.01 | 335.54 | 671.09 | 5.10 | 15.37 |
+
+**Recommendation for this workload.** Start with five concurrent claims per executor when checkpoint latency matters. Five delivered 98.5% of the best median throughput, with 1.31 ms mean save checkout versus 102.14 ms at 20. Five had the lowest median database and JVM CPU per Flow, although the CPU differences were small. Four had the shortest mean checkpoint writes. Twenty had the best win rate, most even work split and shortest create-to-first-step p99, with slower submissions. A fixed arrival schedule would help separate creator backpressure from pickup latency.
+
+The traces show why lowering concurrency can increase duplicate attempts. Among batches planning 23 attempts, positions 20–23 started a median 479 ms after the batch began at limit 5 versus 178 ms at 20. The median percentage of those attempts targeting a key already tried in the run was 21.5% at 5 and 9.0% at 20. These observations are consistent with later candidates going stale. They do not establish a unique cause.
+
+All 54,000 Flows finished, with 162,000 committed Transitions and 216,000 checkpoints. No replays, membership losses, abandoned heartbeats, unknown transaction outcomes or discarded connections were observed. These results cover a single MariaDB instance on the shared host and an experimental in-process implementation.
+
+## Integrated adaptive pick-up, 27 December 2026
+
+This run checked whether the integrated, opt-in implementation reproduces the scratch results above, and varied only peer gossip (`FLOWER_BENCHMARK_PEER_HINTS`). Artifacts: `build/benchmark/fix10b-integrated/` holds `report.md`, `details.csv` with per-run metrics, and `m/` with raw reports and observer CSVs. These files are local, not committed.
+
+The setup matched the concurrency sweep: MariaDB 11.4.5 in Podman on the same host, an SSD bind mount, a 128 MiB buffer pool, flush at commit and `sync_binlog` set to 1. Each run started a fresh JVM after a four-second sample above 80% idle, with other applications present. Each submitted 3,000 immediate three-step Flows to four executors with 50 slots, 20 shared connections, shuffled pages of 100, k = −0.5, five simultaneous claims and a one-second poll. Every submission notified all four executors, 12,000 requests a run. Three pairs ran in the order 1 on, 1 off, 2 off, 2 on, 3 on, 3 off. The scratch column is the limit-5 row of the concurrency sweep, from another session.
+
+| Median of three | Scratch | Gossip on | Gossip off |
+|---|---:|---:|---:|
+| Transitions/s | 305.5 | 301.7 | 292.6 |
+| Flows/s | 101.8 | 100.6 | 97.5 |
+| Win % | 88.21 | 87.08 | 88.92 |
+| Wasted claims per 1,000 wins | 134 | 148 | 125 |
+| Claim ms, mean | 147.0 | 147.7 | 154.4 |
+| Save checkout ms, mean | 1.31 | 1.26 | 1.27 |
+| Update ms, mean | 125.4 | 123.9 | 131.0 |
+| Start p99 s | 17.66 | 18.22 | 18.66 |
+| DB CPU ms/Flow | 5.03 | 5.11 | 5.16 |
+| JVM CPU ms/Flow | 14.88 | 14.48 | 15.16 |
+
+The integrated build shows no clear regression against the scratch prototype: throughput is 1.2% lower and the win rate 1.1 points lower with gossip on, within the spread between runs.
+
+| Pair | Gossip on, Transitions/s | Gossip off, Transitions/s | Difference |
+|---|---:|---:|---:|
+| 1 | 318.9 | 292.6 | +9.0% |
+| 2 | 298.3 | 283.2 | +5.3% |
+| 3 | 301.7 | 306.7 | −1.6% |
+
+Gossip won two of three pairs and added 137 lost claims over 9,000 wins. The gossip-off run of pair 2 recorded a 743 ms maximum heartbeat query, against 82–176 ms in the other runs, which suggests host interference in one of the two winning pairs. Every submission already woke all four executors, so hints mostly repeated a wake-up that had already arrived. This run does not establish whether gossip helps.
+
+Counters are totals over three runs.
+
+| Counter | Gossip on | Gossip off |
+|---|---:|---:|
+| Broadcasts (`HINT_SENT`) | 672 | 0 |
+| Peer wake-up requests | 2,016 | 0 |
+| Held back without a win | 9 | 0 |
+| Held back by the 100 ms cooldown | 9 | 0 |
+| Capacity-triggered requests (`RESUME_REQUESTED`) | 213 | 214 |
+| FIRST batches | 237 | 229 |
+| REFRESH batches | 470 | 458 |
+| NEXT and DRAIN batches | 0 | 0 |
+| Empty reads | 17 | 14 |
+
+Each broadcast reached the three other executors. Hints were rarely held back while work remained. Capacity-triggered requests differed by under 1% between arms; FIRST batches differed by 3.5% and REFRESH batches by 2.6%. Requests coalesce, so `RESUME_REQUESTED` is an upper bound on the rounds they started. No round moved to a second page, and the fallback made no attempts: zero `DRAIN` batches don't show that a cursor budget was never reached.
+
+All 18,000 Flows completed with 54,000 committed Transitions and 72,000 checkpoints. There were no replays, membership losses, abandoned heartbeats, discarded connections, unknown outcomes or failed acquisitions. Batch attempts and wins reconciled with acquisition events in every run.
+
+**Decision.** Keep five simultaneous claims and k = −0.5 as the preferred adaptive configuration. Adaptive pick-up stays opt-in, and the implementation is unchanged.
+
+### Next: does gossip propagate work?
+
+With round-robin notification (`FLOWER_BENCHMARK_NOTIFY=one`), 3,000 submissions still reach each of four executors about 750 times, so rotation alone wakes every executor. A fixed single recipient leaves the other three to polling or gossip.
+
+| Arm | Creator notifies | Gossip | Poll |
+|---|---|---|---:|
+| A | All | Off | 1 s |
+| B | One, round-robin | Off | 1 s |
+| C | One, round-robin | On | 1 s |
+| D | One, fixed | Off | 1 s |
+| E | One, fixed | On | 1 s |
+
+D against E isolates gossip's ability to bring sleeping executors into the work. B against C shows what remains when rotation already spreads the wake-ups, and A is the current reference. Keep all other settings as above, rotate arm order across blocks and record per-executor time to first acquisition alongside throughput, losses, start p99, checkout waits and CPU. Arms D and E use `FLOWER_BENCHMARK_NOTIFY=fixed`, which notifies bench-0 on every submission. Set `FLOWER_BENCHMARK_PEER_HINTS` to `0` or `1` per arm, and use k = −0.5, five simultaneous claims and `FLOWER_BENCHMARK_POLL_MILLIS=1000` throughout. Each executor's `pick-up:` line reports its first acquisition after the window's start, attempts, wins and losses, empty reads, and the submission notifications and peer wake-ups it received. Together these separate propagation speed, distribution of work and contention.
+
+The [large-capacity comparison](#after-the-cursor-budget-is-spent) of strategies A, B and C after a spent cursor budget follows separately.
+
+### Gossip and notification recipients, 27 December 2026
+
+Artifacts: `build/benchmark/fix10b-gossip/` holds `report.md`, `details.csv` with per-run and per-executor columns, and `m/` with raw reports. These files are local, not committed. The setup was the integrated run's above: MariaDB 11.4.5 in Podman on the same host, 3,000 immediate three-step Flows with 16 submissions in flight, four executors with 50 slots and 20 connections each, shuffled pages of 100, k = −0.5, five simultaneous claims and a one-second poll. Each run used a fresh JVM. Pre-run CPU idle ranged from 81.3% to 86.9%. The passes ran in the orders ABCDE, EDCBA and CDEAB.
+
+"All active" is the time from the window's start, the first submission, until every executor had acquired at least one Flow. It includes discovery, connection waits and the acquisition's commit. Gap is the busiest executor's wins minus the quietest one's.
+
+| Arm | Creator notifies | Gossip | All active, ms by pass | Transitions/s by pass |
+|---|---|---|---|---|
+| A | All | Off | 304.5 / 341.6 / 221.6 | 330.7 / 297.9 / 300.2 |
+| B | One, round-robin | Off | 279.5 / 328.9 / 322.6 | 304.4 / 302.5 / 308.4 |
+| C | One, round-robin | On | 278.8 / 312.9 / 295.6 | 300.3 / 304.3 / 297.1 |
+| D | One, fixed (bench-0) | Off | 1,287.6 / 1,201.6 / 1,303.2 | 299.4 / 303.4 / 305.9 |
+| E | One, fixed (bench-0) | On | 318.4 / 598.7 / 386.4 | 300.3 / 296.0 / 309.3 |
+
+| Median of three | Transitions/s | Win % | Gap | Start p99 s | Claim checkout ms | Save checkout ms | DB CPU ms/Flow | JVM CPU ms/Flow |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A | 300.2 | 86.66 | 106 | 18.33 | 0.53 | 1.22 | 5.19 | 15.09 |
+| B | 304.4 | 86.38 | 106 | 17.56 | 0.69 | 1.33 | 5.07 | 14.71 |
+| C | 300.3 | 87.18 | 80 | 17.96 | 0.49 | 1.33 | 5.16 | 14.88 |
+| D | 303.4 | 87.13 | 88 | 18.57 | 0.60 | 1.26 | 5.14 | 15.30 |
+| E | 300.3 | 86.26 | 77 | 18.07 | 0.62 | 1.33 | 5.24 | 14.52 |
+
+**Gossip propagates work.** With a fixed recipient, gossip cut the time to involve all four executors by 969, 603 and 917 ms in the three passes (75%, 50% and 70%), and the median from 1,288 to 386 ms. Without gossip, bench-1 to bench-3 first acquired after 1.0 to 1.3 s: they found the work by polling. With gossip they started within 230 to 600 ms. Bench-0's own first acquisition came 4 to 70 ms later with gossip, as its peers competed from the start. With round-robin notification, which already wakes every executor, gossip saved only 1, 16 and 27 ms.
+
+**Gossip evened out the work.** The gap was smaller with gossip in every pass of both comparisons: C against B 45, 92 and 80 against 71, 109 and 106; E against D 51, 78 and 77 against 61, 100 and 88. In all 15 runs, including arm A, bench-0 and bench-3 won the most Flows. These are the first and last ranks, so part of the gap appears to follow segment position rather than notification. See [the position effect](#position-effect) below.
+
+**Throughput did not distinguish the arms.** Medians ranged from 300.2 to 304.4 Transitions/s, within the spread between passes. Win rate, checkout waits and CPU differed little.
+
+Each A run delivered 12,000 creator requests, B and C 750 per executor, and D and E 3,000 to bench-0 alone. The 1,341 broadcasts across the six C and E runs each reached three peers. The 4,023 wake-ups received matched the observers' totals in every run. Batch attempts and wins reconciled. No NEXT batches or DRAIN attempts occurred. All 45,000 Flows completed with 135,000 committed Transitions and 180,000 checkpoints. There were no replays, membership losses, abandoned heartbeats, unknown outcomes, discarded connections or acquisition errors. These were in-process calls: UDP delivery delay was not measured.
+
+**Conclusions.** For a sustained burst like this one, with a creator that can rotate recipients, round-robin without gossip (B) is the preferred configuration. When a creator can reach only one executor, as in a distributed deployment, gossip (E) brings the others in about 0.9 s sooner than polling at a one-second interval. The burst lasted about 30 seconds, so that second mattered little to throughput.
+
+<a id="position-effect"></a>**Position effect.** Totals over all 15 runs:
+
+| Executor (rank) | Attempts | Wins | Win % |
+|---|---:|---:|---:|
+| bench-0 (first segment) | 12,958 | 11,495 | 88.71 |
+| bench-1 | 13,051 | 10,824 | 82.94 |
+| bench-2 | 13,221 | 10,801 | 81.70 |
+| bench-3 (last segment) | 12,778 | 11,880 | 92.97 |
+
+Bench-3 attempted the fewest acquisitions and won the most. It had the highest win rate in every run, 90.7% to 94.6%. Bench-0 was second in 14 of 15 runs, and the middle ranks lost the most claims. One hypothesis: executors read slightly different versions of a moving page, so segment boundaries shift between their reads. An outer segment can then overlap only one neighbor, and a middle segment overlaps both. The last segment may also hold the newest rows, which fewer executors have seen yet. Neither explanation has been tested.
+
+To separate position from identity, rotate the ranks between runs while keeping executor identities and notification recipients unchanged: the local group's order changes, nothing else. If the effect follows the rank, it comes from segment layout. If it follows executor identity, look at scheduling and connection-pool differences instead. Possible remedies, such as rotating ranks over time or weighting segment sizes, wait until that is established.
+
+`FLOWER_BENCHMARK_RANK_ROTATION=r` gives bench-i rank (i + r) mod the executor count in the local group. Identities, connection pools, start order and notification recipients stay unchanged, and the report gives each executor's rank as the group sees it. Run the sustained immediate workload with notify-all, gossip off, five simultaneous claims and k = −0.5:
+
+| Rotation | bench-0 | bench-1 | bench-2 | bench-3 |
+|---|---:|---:|---:|---:|
+| 0 | 0 | 1 | 2 | 3 |
+| 1 | 1 | 2 | 3 | 0 |
+| 2 | 2 | 3 | 0 | 1 |
+| 3 | 3 | 0 | 1 | 2 |
+
+Compare each rank's win rate across the executors that held it, and each executor's across its ranks. [Results](#rank-rotation-27-december-2026): the advantage follows the segment, not the executor.
+
+### Short bursts after idle, 27 December 2026
+
+Artifacts: `build/benchmark/fix10b-bursts-ranks/` holds `report.md`, `details.csv` with per-run and per-executor columns, `uniformity.csv` by configuration, `rotations.csv` for the [rank rotation](#rank-rotation-27-december-2026) below, and `m/` with raw reports and per-burst CSVs including join times. These files are local, not committed. The setup was the earlier runs': MariaDB 11.4.5 in Podman on the same host, four executors with 50 slots and 20 connections each, shuffled pages of 100, k = −0.5, five simultaneous claims and a one-second poll. Each run used a fresh JVM and fresh tables, and started after a four-second sample showed the host over 80% idle. Other applications were running on the host.
+
+Each run submitted 3,000 three-step Flows on a fixed schedule offering 50 Flows/s: bursts of 10 every 200 ms (300 bursts), 100 every 2 s (30) or 500 every 10 s (6). Three passes covered four arms at each size, 36 runs in all, with the run order rotated:
+
+| Arm | Creator notifies | Gossip |
+|---|---|---|
+| B | One, round-robin | Off |
+| C | One, round-robin | On |
+| D | One, fixed (bench-0) | Off |
+| E | One, fixed (bench-0) | On |
+
+**Distribution.** Shares pool each configuration's 9,000 wins. Moves is the mean, over the three runs, of the fewest Flows that would have to change executor for a 750/750/750/750 split. A per-run measure keeps imbalances that reverse between runs from cancelling out. Lower is better.
+
+| Size | Arm | bench-0 | bench-1 | bench-2 | bench-3 | Moves |
+|---:|---|---:|---:|---:|---:|---:|
+| 10 | B | 24.90% | 25.72% | 24.86% | 24.52% | 37.0 |
+| 10 | C | 24.67% | 24.96% | 24.99% | 25.39% | 25.0 |
+| 10 | D | 93.12% | 5.37% | 1.40% | 0.11% | 2,043.7 |
+| 10 | E | 29.37% | 24.98% | 20.73% | 24.92% | 135.0 |
+| 100 | B | 23.79% | 24.94% | 25.37% | 25.90% | 39.7 |
+| 100 | C | 24.06% | 25.09% | 25.19% | 25.67% | 29.7 |
+| 100 | D | 94.14% | 3.54% | 1.40% | 0.91% | 2,074.3 |
+| 100 | E | 23.03% | 25.54% | 25.53% | 25.89% | 59.0 |
+| 500 | B | 24.87% | 24.73% | 24.72% | 25.68% | 27.3 |
+| 500 | C | 24.43% | 24.72% | 25.33% | 25.51% | 25.3 |
+| 500 | D | 32.73% | 21.61% | 22.71% | 22.94% | 232.0 |
+| 500 | E | 24.29% | 24.81% | 25.07% | 25.83% | 34.0 |
+
+**Participation and latency.** An executor joins a burst with its first step a on one of the burst's Flows. Drain runs from the burst's first `create()` to its last Flow's step c. "Last join" is when the fourth executor joined, over the bursts all four took part in. Times and win rates are medians of the three run values.
+
+| Size | Arm | All four joined | Last join p50 | Drain p50 | Drain p99 | Win rate |
+|---:|---|---:|---:|---:|---:|---:|
+| 10 | B | 898/900 | 39.8 ms | 88.9 ms | 425.8 ms | 83.31% |
+| 10 | C | 900/900 | 36.4 ms | 86.9 ms | 400.1 ms | 82.64% |
+| 10 | D | 2/900 | — | 103.7 ms | 271.8 ms | 95.39% |
+| 10 | E | 900/900 | 37.1 ms | 87.2 ms | 367.0 ms | 82.58% |
+| 100 | B | 90/90 | 127.9 ms | 869 ms | 1,754 ms | 96.65% |
+| 100 | C | 90/90 | 126.1 ms | 882 ms | 1,676 ms | 96.22% |
+| 100 | D | 20/90 | 1,030.8 ms | 882 ms | 1,755 ms | 97.47% |
+| 100 | E | 90/90 | 134.4 ms | 837 ms | 1,725 ms | 96.37% |
+| 500 | B | 18/18 | 130.0 ms | 4,551 ms | 6,221 ms | 93.05% |
+| 500 | C | 18/18 | 138.6 ms | 4,401 ms | 6,189 ms | 96.31% |
+| 500 | D | 18/18 | 1,056.7 ms | 4,442 ms | 6,187 ms | 91.30% |
+| 500 | E | 18/18 | 149.5 ms | 4,480 ms | 6,293 ms | 93.96% |
+
+Two of the size-10 D runs had a single burst that all four joined, and the third had none, so no median is given.
+
+| Median ms of CPU per Flow | B | C | D | E |
+|---|---:|---:|---:|---:|
+| MariaDB, size 10 | 5.40 | 5.27 | 5.12 | 5.46 |
+| MariaDB, size 100 | 4.85 | 4.73 | 4.65 | 4.80 |
+| MariaDB, size 500 | 5.07 | 5.02 | 4.99 | 5.09 |
+| JVM, size 10 | 13.13 | 12.56 | 13.27 | 13.46 |
+| JVM, size 100 | 15.23 | 14.43 | 14.14 | 13.60 |
+| JVM, size 500 | 14.74 | 14.93 | 14.92 | 14.33 |
+
+**Gossip brought every executor into every burst.** With gossip, all four executors joined every burst at every size. With a fixed recipient and no gossip, bench-0 took 93–94% of the Flows in small and medium bursts. Its peers joined only by polling, about one second after a burst's start, by which time a ten-Flow burst was over. Gossip cut that last join to 134–150 ms in medium and large bursts. At size 500, D's split was 32.73% against at most 25.83% with gossip, and E needed 34 moves against D's 232.
+
+**With round-robin, gossip added little.** The creator already wakes each executor in turn, so C's last join was within 4 ms of B's at sizes 10 and 100, and 9 ms later at size 500. C had the fewest moves of the four arms at every size, but its margin over B was 12, 10 and 2 moves. Drain medians differed by less than 4% between B and C.
+
+**Win rate alone is the wrong target.** D had the best win rate for sizes 10 and 100 because one executor did nearly all the work, with few competitors. Read win rate alongside the split and participation.
+
+**Gossip has a tail cost for small bursts with a single recipient.** At size 10, E's median drain was 87.2 ms against D's 103.7 ms, but its median per-run p99 was 367.0 ms against 271.8 ms. More executors competed for ten Flows, and the win rate fell from 95.39% to 82.58%.
+
+**Cost.** CPU per Flow showed no systematic difference with gossip. Gossip did add notifications: across the three size-10 round-robin runs, 9,000 creator notifications were followed by 3,599 broadcasts that sent 10,797 wake-ups to peers, about 1.2 extra wake-ups per Flow. These were in-process calls. UDP delivery cost, packet loss and partitions were not measured.
+
+**Caveats.** With only 30 or six bursts per run, a run's p99 at sizes 100 and 500 is its slowest burst, usually the first. `uniformity.csv` gives first-burst and later-burst drains separately: at size 100 the first burst took 1.68–1.76 s and later ones about 0.85–0.88 s. Throughput reported over a whole run can exceed 50 Flows/s, because the last burst ends before its interval would. The arrival schedule is regular: irregular arrivals and recorded traces remain to test.
+
+**Correctness.** With the rank rotation below, 48 runs completed 144,000 Flows with 432,000 committed Transitions and 576,000 checkpoints. Every Flow of the 4,032 bursts was attributed to an executor. The 10,657 broadcasts and their 31,971 wake-ups reconciled with the observers' totals, and every run's batch attempts and wins with its acquisitions. There were no replays, membership losses, abandoned heartbeats, unknown outcomes, discarded connections or acquisition errors. No NEXT reads or DRAIN attempts occurred, so the [cursor-budget question](#after-the-cursor-budget-is-spent) is still open.
+
+### Rank rotation, 27 December 2026
+
+Twelve runs of the sustained immediate workload from the [gossip experiment](#gossip-and-notification-recipients-27-december-2026), with the creator notifying all executors and gossip off. Rotations 0 to 3 in each of three passes put every executor in every preferred segment three times. Each rank's figures pool its holders' attempts and wins.
+
+| Rank | Preferred rows of a full page | Attempts | Wins | Losses | Win rate | Runs led |
+|---:|---|---:|---:|---:|---:|---:|
+| 0 | 1–25 | 10,157 | 9,100 | 1,057 | 89.59% | 0 |
+| 1 | 26–50 | 10,423 | 8,653 | 1,770 | 83.02% | 0 |
+| 2 | 51–75 | 10,389 | 8,685 | 1,704 | 83.60% | 0 |
+| 3 | 76–100 | 10,223 | 9,562 | 661 | 93.53% | 12 |
+
+| Executor | Attempts | Wins | Win rate |
+|---|---:|---:|---:|
+| bench-0 | 10,310 | 9,069 | 87.96% |
+| bench-1 | 10,314 | 8,893 | 86.22% |
+| bench-2 | 10,295 | 8,962 | 87.05% |
+| bench-3 | 10,273 | 9,076 | 88.35% |
+
+**The advantage follows the segment.** Rank 3 led all 12 runs in both win rate and wins, and each executor led exactly the three runs in which it held rank 3. Win rates differed by 10.51 percentage points between ranks and by 2.13 between executors. The U shape of the [earlier totals](#position-effect) remains: the outer segments won most, the last segment more than the first.
+
+A rank prefers a quarter of the page but may attempt other rows, so these rates belong to the executor holding the rank, not to the rows themselves. Two hypotheses could explain the shape, and neither has been tested:
+
+1. **Boundary overlap.** The candidate set changes continuously, so executors reading at different moments see shifted page boundaries. A middle segment can then overlap neighbors on both sides, an outer one on one side only.
+2. **Candidate freshness.** The candidate query orders by due time and then by ascending `flow_key`. In this workload the last segment holds the newest candidates on the page, which competitors have had less time to see and claim.
+
+Together they would explain why both outer ranks beat the middle ones and the last beats the first. Confirming them needs per-read page boundaries and candidate ages. No production change is proposed: rotating ranks over time would need either coordination or synchronized clocks, and the executors don't depend on synchronized clocks. Distribution between executors stayed close under all configurations with notifications reaching everyone.
+
+### Recommendation
+
+Given the preference for uniform distribution and for resilience when a creator reaches only some executors:
+
+| Setting | Recommendation |
+|---|---|
+| Adaptive pick-up | Opt-in |
+| Simultaneous claims | 5 |
+| Offset k | −0.5 |
+| Fallback poll | 1 s |
+| Gossip | On wherever peer delivery is available |
+| Gossip setting | Chosen when the executor is built: `adaptivePickUp(group)` with gossip, `adaptivePickUp(group::position)` without. No runtime switch. |
+| In process | The creator notifies all executors, `creatorBuilder.notifier(group)`, pending the burst comparison below |
+| Across JVMs | One recipient plus gossip, pending UDP measurements |
+
+Gossip matters most when notifications reach only some executors: it replaced a one-second polling delay with about 140 ms. When the creator already reaches every executor, it changed little. It stays on as insurance against uneven delivery. Its resilience to lost or partitioned UDP delivery still needs testing once that transport exists. Recipient caps and other network optimizations wait for those measurements.
+
+Round-robin creator notification is possible through `FlowSubmissionNotifier`, but there is no production implementation and none is planned yet: `LocalPickUpGroup` as a notifier wakes all executors. Notify-all with gossip has not been run with bursts. To complete the comparison, run it at the three burst sizes, three passes each:
+
+```sh
+export FLOWER_BENCHMARK_WORKLOAD=burst FLOWER_BENCHMARK_NOTIFY=all FLOWER_BENCHMARK_PEER_HINTS=1
+# FLOWER_BENCHMARK_BURST_SIZE / FLOWER_BENCHMARK_BURST_INTERVAL_MILLIS: 10/200, 100/2000, 500/10000
+```
+
+Rotating ranks in production, a runtime gossip switch and synchronized clocks are not needed.
+
+Next: that burst arm, then the [large-capacity cursor-budget comparison](#after-the-cursor-budget-is-spent).

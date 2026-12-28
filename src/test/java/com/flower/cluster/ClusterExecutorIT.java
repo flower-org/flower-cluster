@@ -2330,6 +2330,117 @@ public class ClusterExecutorIT {
     manyFlowsUnderContention(true);
   }
 
+  /** No metrics observer and no poll during the test. A single request must drain more than one round. */
+  @Test
+  @Timeout(60)
+  void adaptivePickUpResumesWhenCapacityReturns() throws Exception {
+    ClusterExecutor worker =
+        started("adaptive-alone", b -> b.flowTypes(ClusterItLoadFlow.class)
+            .maxRunning(1).pollInterval(Duration.ofMinutes(5))
+            .adaptivePickUp((id, members) -> new PickUpPeers.Position(2, 3)));
+    List<String> ids = new ArrayList<>();
+    for (int i = 0; i < 6; i++) {
+      ids.add(submitted(new ClusterItLoadFlow(i, 0, 20)));
+    }
+    worker.requestPickUp();
+    for (String id : ids) {
+      awaitTrue(() -> status(worker, id) == FlowStatus.FINISHED, "drained with two absent peers");
+    }
+    assertEquals(ids.size(), worker.acquisitions());
+    assertEquals(1, worker.peakAcquiring());
+  }
+
+  @Test
+  @Timeout(60)
+  void adaptivePickUpWakesTheOtherExecutorAndFollowsMembership() throws Exception {
+    LocalPickUpGroup group = new LocalPickUpGroup();
+    Consumer<ClusterExecutor.Builder> configure =
+        b -> b.flowTypes(ClusterItLoadFlow.class).maxRunning(2).pickUpPageSize(8)
+            .pollInterval(Duration.ofMinutes(5)).adaptivePickUp(group);
+    ClusterExecutor first = started("adaptive-first", configure);
+    ClusterExecutor second = started("adaptive-second", configure);
+    group.setExecutors(List.of(first, second));
+    String id = Objects.requireNonNull(first.currentNode()).nodeId();
+    assertEquals(new PickUpPeers.Position(0, 2), group.position(id, List.of()));
+    List<String> ids = new ArrayList<>();
+    for (int i = 0; i < 16; i++) {
+      ids.add(submitted(new ClusterItLoadFlow(i, 0, 50)));
+    }
+    // Neither the creator nor polling wakes the second executor.
+    first.requestPickUp();
+    for (String flow : ids) {
+      awaitTrue(() -> status(first, flow) == FlowStatus.FINISHED, "both executors draining");
+    }
+    assertTrue(first.acquisitions() > 0);
+    assertTrue(second.acquisitions() > 0);
+    assertEquals(ids.size(), first.acquisitions() + second.acquisitions());
+    second.shutdown().get(30, TimeUnit.SECONDS);
+    assertEquals(new PickUpPeers.Position(0, 1), group.position(id, List.of()));
+    String last = creator().notifier(group).build().create(new ClusterItLoadFlow(16, 0, 1))
+        .get(10, TimeUnit.SECONDS).toString();
+    awaitTrue(() -> status(first, last) == FlowStatus.FINISHED, "submission after a peer left");
+  }
+
+  /**
+   * With observers, as a benchmark runs: what each executor's batches report reconciles with its acquisitions, two
+   * competing so that some are lost. Hints reach the one other executor.
+   */
+  @Test
+  @Timeout(120)
+  void adaptiveBatchesReconcileWithAcquisitions() throws Exception {
+    LocalPickUpGroup group = new LocalPickUpGroup();
+    RecordingClusterObserver firstSeen = new RecordingClusterObserver();
+    RecordingClusterObserver secondSeen = new RecordingClusterObserver();
+    ClusterExecutor first =
+        started("adaptive-observed-1", b -> b.flowTypes(ClusterItLoadFlow.class).maxRunning(3).pickUpPageSize(8)
+            .pollInterval(Duration.ofMinutes(5)).adaptivePickUp(group).clusterObserver(firstSeen));
+    ClusterExecutor second =
+        started("adaptive-observed-2", b -> b.flowTypes(ClusterItLoadFlow.class).maxRunning(3).pickUpPageSize(8)
+            .pollInterval(Duration.ofMinutes(5)).adaptivePickUp(group).clusterObserver(secondSeen));
+    group.setExecutors(List.of(first, second));
+    List<String> ids = new ArrayList<>();
+    for (int i = 0; i < 24; i++) {
+      ids.add(submitted(new ClusterItLoadFlow(i, 0, 20)));
+    }
+    first.requestPickUp();
+    second.requestPickUp();
+    for (String id : ids) {
+      awaitTrue(() -> status(first, id) == FlowStatus.FINISHED, "both executors draining");
+    }
+    assertEquals(ids.size(), first.acquisitions() + second.acquisitions());
+    // A batch is reported once its round has moved on, or ended: maybe after the last Flow finished
+    awaitTrue(() -> reconciles(firstSeen, first) && reconciles(secondSeen, second), "batches match acquisitions");
+    List<ClusterObserver.PickUpSignal> hints = new ArrayList<>();
+    for (RecordingClusterObserver seen : List.of(firstSeen, secondSeen)) {
+      for (ClusterObserver.PickUpSignal signal : seen.of(ClusterObserver.PickUpSignal.class)) {
+        if (signal.kind() == ClusterObserver.PickUpSignal.Kind.HINT_SENT) {
+          hints.add(signal);
+        }
+      }
+    }
+    assertFalse(hints.isEmpty());
+    for (ClusterObserver.PickUpSignal hint : hints) {
+      assertEquals(1, hint.peers());
+    }
+  }
+
+  /** Batches' attempts, wins and losses are its acquisitions', as reported one by one, and as counted. */
+  private static boolean reconciles(RecordingClusterObserver seen, ClusterExecutor executor) {
+    int attempted = 0;
+    int acquired = 0;
+    for (ClusterObserver.PickUpBatch batch : seen.of(ClusterObserver.PickUpBatch.class)) {
+      attempted += batch.attempted();
+      acquired += batch.acquired();
+    }
+    List<ClusterObserver.Acquisition> acquisitions = seen.of(ClusterObserver.Acquisition.class);
+    long won =
+        acquisitions.stream().filter(a -> a.outcome() == ClusterObserver.Acquisition.Outcome.ACQUIRED).count();
+    return attempted == acquisitions.size()
+        && acquired == won
+        && won == executor.acquisitions()
+        && attempted - acquired == acquisitions.size() - won;
+  }
+
   /** @param early whether acquisitions write a submitted Flow's BEFORE_FLOW checkpoint */
   private void manyFlowsUnderContention(boolean early) throws Exception {
     int flowCount = 200;

@@ -383,6 +383,8 @@ public interface ClusterObserver {
   default void onRelease(Release event) {}
   default void onOwnershipLost(OwnershipLost event) {}   // a stale write refused: the Flow was taken away
   default void onShutdownPhase(ShutdownPhase event) {}
+  default void onPickUpSignal(PickUpSignal event) {}     // adaptive pick-up only
+  default void onPickUpBatch(PickUpBatch event) {}       // adaptive pick-up only
 
   ClusterObserver NONE = new ClusterObserver() {};
 
@@ -398,6 +400,7 @@ public interface ClusterObserver {
 
   /** One candidate query: a page read, for the first time or again. */
   record CandidatesRead(
+      Kind kind,                      // FIRST, NEXT, REFRESH or UNKNOWN for the old constructor
       Duration latency,               // the wait for a connection included
       int candidates,                 // returned; zero if it failed
       @Nullable Throwable failure) {}
@@ -423,6 +426,21 @@ public interface ClusterObserver {
 
   record OwnershipLost(String flowId, HookedWrite.Kind kind, Throwable failure) {}  // UPDATE or FINAL
 
+  /** A peer hint sent or held back, or a round deferred or resumed for capacity. */
+  record PickUpSignal(
+      Kind kind,                      // HINT_SENT, HINT_SKIPPED_NO_WIN, HINT_SKIPPED_INTERVAL, HINT_FAILED,
+                                      // RESUME_PENDING, RESUME_REQUESTED (a request, not a round)
+      int peers) {}                   // HINT_SENT: executors PickUpPeers.notifyOthers says it asked, maybe zero;
+                                      // no hint signals at all if it answers NO_DELIVERY, as by default
+
+  /** One adaptive batch, once its acquisitions have all ended. */
+  record PickUpBatch(
+      @Nullable CandidatesRead.Kind read,  // the query that started it; null if drained after the cursor's budget
+      int visible,                    // rows that query returned; zero without one
+      int planned,                    // most attempts allowed
+      int attempted,
+      int acquired) {}                // committed; attempted - acquired were lost
+
   record ShutdownPhase(
       Phase phase,                    // SCHEDULER_STOPPED, DRAINED, NODE_CLOSED, in order
       boolean completed,              // within its bound: terminated, all settled, or closed
@@ -437,11 +455,13 @@ As implemented, differing from the first sketch:
 - **Submissions aren't the executor's.** A `ClusterFlowCreator` has a `FlowStoreObserver` of its own
   (`flowStoreObserver(...)`), told of each submission as a `SUBMIT` write. Its executor-side counterpart is the Flow's
   first `ACQUIRED` acquisition. Notifications aren't reported: a notifier can count them itself, and
-  `PickUpRound.requested` tells which rounds they led to. A request while the executor is full is reported as a round
+  `PickUpRound.requested` includes calls from adaptive draining as well as notification requests: tell them apart
+  with `PickUpSignal`'s `RESUME_REQUESTED`, one for each request made as capacity returned. Requests coalesce, so
+  that's an upper bound on the rounds they led to, not a count of them. A request while the executor is full is reported as a round
   that read nothing, `capacityFull`; one without an established node isn't.
-- **Acquisitions are pick-ups,** the first of a submitted Flow included. Pick-up never retries an
-  acquisition, as a Flow not acquired is left to the next round, so the event has no attempts or retries: a
-  conflict is the outcome `CONFLICT`.
+- **Acquisitions are pick-ups,** the first of a submitted Flow included. Each acquisition has one outcome.
+  A conflict reports `CONFLICT`. If a key disappears from a refreshed page and returns, another
+  acquisition of the same Flow can occur in that round.
 - **Typed outcomes.** `TAKEN_BY_ANOTHER` is an empty `tryLockLeaf` of F-Locker's: the Flow's resource is locked, or
   gone, as another executor finished the Flow already. Which of the two isn't read. For a submitted Flow's first
   acquisition it's an empty `createLockedLeaf`: another executor created the resource. `LOCK_GONE` is its

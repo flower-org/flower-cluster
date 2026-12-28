@@ -8,6 +8,7 @@ import java.util.Iterator;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.IntFunction;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
@@ -29,7 +30,8 @@ final class AcquisitionWindow<C> {
   private final int capacity;
   private final BooleanSupplier stopped;
   private final BooleanSupplier full;
-  private final Supplier<Future<Iterator<C>>> nextPage;
+  private final IntFunction<Future<Iterator<C>>> nextPage;
+  private final boolean settleBeforeRead;
   private final Function<C, Future<Outcome>> acquire;
 
   private final Promise<Boolean> ended = Promise.promise();
@@ -59,6 +61,19 @@ final class AcquisitionWindow<C> {
       BooleanSupplier full,
       Supplier<Future<Iterator<C>>> nextPage,
       Function<C, Future<Outcome>> acquire) {
+    this(limit, capacity, stopped, full, false, remaining -> nextPage.get(), acquire);
+  }
+
+  /** An adaptive batch starts with the remaining capacity after all previous attempts have settled. */
+  AcquisitionWindow(
+      int limit,
+      int capacity,
+      BooleanSupplier stopped,
+      BooleanSupplier full,
+      boolean settleBeforeRead,
+      IntFunction<Future<Iterator<C>>> nextPage,
+      Function<C, Future<Outcome>> acquire) {
+    this.settleBeforeRead = settleBeforeRead;
     this.limit = limit;
     this.capacity = capacity;
     this.stopped = stopped;
@@ -119,6 +134,9 @@ final class AcquisitionWindow<C> {
     if (candidates.hasNext()) {
       tryNext(candidates.next());
     } else {
+      if (settleBeforeRead && inFlight != 0) {
+        return false;
+      }
       read();
     }
     return true;
@@ -149,7 +167,7 @@ final class AcquisitionWindow<C> {
   }
 
   private void read() {
-    Future<Iterator<C>> next = nextPage.get();
+    Future<Iterator<C>> next = nextPage.apply(capacity - taken.get());
     if (next == null) {
       page = null;
       return;

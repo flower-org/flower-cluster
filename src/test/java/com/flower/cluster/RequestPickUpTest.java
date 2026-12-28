@@ -140,6 +140,55 @@ class RequestPickUpTest {
     awaitRounds(1);
   }
 
+  /** Unlike a plain one, an adaptive executor runs the round it had no room for once a Flow ends: no poll needed. */
+  @Test
+  void aFullAdaptiveExecutorResumesOnceCapacityReturns() throws Exception {
+    ClusterExecutor adaptive = adaptive();
+    try {
+      Reservations.Reservation held = adaptive.reservations().tryReserve("held");
+      assertNotNull(held);
+      adaptive.requestPickUp();
+      awaitSignal(ClusterObserver.PickUpSignal.Kind.RESUME_PENDING);
+      assertNoQuery();
+      assertEquals(List.of(), signals(ClusterObserver.PickUpSignal.Kind.RESUME_REQUESTED));
+
+      adaptive.removeReservation(held);
+      assertEquals(1, signals(ClusterObserver.PickUpSignal.Kind.RESUME_REQUESTED).size());
+      answer(query());
+      while (adaptive.pickUpRounds() < 1) {
+        Thread.sleep(5);
+      }
+      assertTrue(rounds().get(rounds().size() - 1).requested());
+      // An empty round acquired nothing: it doesn't go on by itself
+      assertNoQuery();
+    } finally {
+      adaptive.shutdown().get(30, TimeUnit.SECONDS);
+    }
+  }
+
+  /** A round deferred for capacity belongs to its node: once that's gone, capacity returning starts nothing. */
+  @Test
+  void aDeferredAdaptiveRoundIsDroppedWithItsNode() throws Exception {
+    ClusterExecutor adaptive = adaptive();
+    try {
+      Reservations.Reservation held = adaptive.reservations().tryReserve("held");
+      assertNotNull(held);
+      adaptive.requestPickUp();
+      awaitSignal(ClusterObserver.PickUpSignal.Kind.RESUME_PENDING);
+      node.set(new ClusterExecutor.Node("successor", 8));
+      adaptive.removeReservation(held);
+      assertNoQuery();
+      assertEquals(List.of(), signals(ClusterObserver.PickUpSignal.Kind.RESUME_REQUESTED));
+      // Nor later, by the successor's next completion
+      Reservations.Reservation again = adaptive.reservations().tryReserve("again");
+      assertNotNull(again);
+      adaptive.removeReservation(again);
+      assertNoQuery();
+    } finally {
+      adaptive.shutdown().get(30, TimeUnit.SECONDS);
+    }
+  }
+
   @Test
   void aRequestAfterShutdownIsHarmless() throws Exception {
     executor.shutdown().get(30, TimeUnit.SECONDS);
@@ -204,6 +253,35 @@ class RequestPickUpTest {
     int settled = sent.get();
     Thread.sleep(200);
     assertEquals(settled, sent.get());
+  }
+
+  private ClusterExecutor adaptive() {
+    ClusterExecutor adaptive =
+        ClusterExecutor.builder(pool(), "unit-adaptive")
+            .flowTypes(ClusterItFlow.class)
+            .drainTimeout(Duration.ofSeconds(5))
+            .maxRunning(1)
+            .clusterObserver(observer)
+            .adaptivePickUp((id, members) -> new PickUpPeers.Position(0, 1))
+            .build();
+    adaptive.requestedAs(node::get);
+    return adaptive;
+  }
+
+  private List<ClusterObserver.PickUpSignal> signals(ClusterObserver.PickUpSignal.Kind kind) {
+    List<ClusterObserver.PickUpSignal> found = new ArrayList<>();
+    for (ClusterObserver.PickUpSignal signal : observer.of(ClusterObserver.PickUpSignal.class)) {
+      if (signal.kind() == kind) {
+        found.add(signal);
+      }
+    }
+    return found;
+  }
+
+  private void awaitSignal(ClusterObserver.PickUpSignal.Kind kind) throws InterruptedException {
+    while (signals(kind).isEmpty()) {
+      Thread.sleep(5);
+    }
   }
 
   private List<ClusterObserver.PickUpRound> rounds() {

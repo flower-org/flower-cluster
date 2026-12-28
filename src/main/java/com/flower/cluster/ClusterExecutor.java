@@ -3,6 +3,7 @@ package com.flower.cluster;
 import com.flocker.mysql.LockNotFoundException;
 import com.flocker.mysql.MySqlFLockerEngine;
 import com.flocker.mysql.ResourceJoin;
+import com.flower.cluster.ClusterObserver.CandidatesRead.Kind;
 import com.flower.conf.FlowAlreadyRunningException;
 import com.flower.conf.FlowFuture;
 import com.flower.engine.Flower;
@@ -170,6 +171,15 @@ public final class ClusterExecutor {
   private final int maxConcurrentAcquisitions;
   /** After how many of a page's candidates it's read again; {@link Builder#NO_REFRESH} for never. */
   private final int refreshCandidatesAfter;
+  @Nullable private final PickUpPeers adaptivePeers;
+  private final double adaptiveOffset;
+  private final AtomicReference<Node> pendingDrain = new AtomicReference<>();
+  // Only the current pick-up round sends hints, and its reads are sequential.
+  private static final long HINT_INTERVAL_NANOS = MILLIS.toNanos(100);
+  private long lastHintNanos = System.nanoTime() - HINT_INTERVAL_NANOS;
+  private long winsAtHint = -1;
+  /** Set once {@link PickUpPeers#notifyOthers} answered {@link PickUpPeers#NO_DELIVERY}: no more hints, nor reports. */
+  private volatile boolean hintsDelivered = true;
   private final CandidateQuery candidateQuery;
   private final String sweepSql;
   private final String insertNodeSql;
@@ -285,7 +295,12 @@ public final class ClusterExecutor {
     flowTypeNames = Collections.unmodifiableList(names);
     pickUpPageSize = builder.pickUpPageSize;
     pageShuffle = builder.shufflePickUpPage ? builder.pageRandom : null;
-    maxConcurrentAcquisitions = builder.maxConcurrentAcquisitions;
+    adaptivePeers = builder.adaptivePeers;
+    adaptiveOffset = builder.adaptiveOffset;
+    maxConcurrentAcquisitions =
+        adaptivePeers != null && builder.maxConcurrentAcquisitions == Builder.UNLIMITED_ACQUISITIONS
+            ? Builder.ADAPTIVE_CONCURRENCY
+            : builder.maxConcurrentAcquisitions;
     refreshCandidatesAfter = builder.refreshCandidatesAfter;
 
     // Due candidates nobody owns, in a total order (due time, then flow_key), read a page at a time from where
@@ -412,10 +427,10 @@ public final class ClusterExecutor {
    * <p>A hint, not a command: the round is an ordinary one, within the executor's capacity and limits, and what it may
    * acquire is decided in the database alone. Rounds never overlap, so requests are coalesced: those made before a
    * round starts share it, and those made while one runs share one more after it, since the running one may have read
-   * its candidates before what they're about. Only a request starts another round, so none run in a loop.
+   * its candidates before what they're about. Adaptive pick-up also continues after a productive round fills its capacity.
    *
-   * <p>Dropped, and left to the next poll, if the executor isn't started or established, is shutting down, or holds
-   * {@code maxRunning} Flows when its round would start.
+   * <p>Dropped, and left to the next poll, if the executor isn't started or established, is shutting down, or is full.
+   * An adaptive executor whose round, requested or polled, finds it full runs that round once a Flow ends here.
    */
   public void requestPickUp() {
     if (pickUpRequested.compareAndSet(false, true)) {
@@ -569,6 +584,7 @@ public final class ClusterExecutor {
       Node current = node.get();
       if (current != null && current.nodeId().equals(nodeId)) {
         node.compareAndSet(current, null);
+        pendingDrain.compareAndSet(current, null);
       }
       insertedLocks.remove(nodeId);
       return CompletableFuture.completedFuture(null);
@@ -614,9 +630,44 @@ public final class ClusterExecutor {
             : reason;
     OwnershipToken token = release ? reservations.startRelease(reservation) : null;
     if (token != null) {
-      release(reservation.flowId, token, why).onComplete(done -> reservations.remove(reservation));
+      release(reservation.flowId, token, why).onComplete(done -> removeReservation(reservation));
     } else if (!reservations.isReleasing(reservation)) {
-      reservations.remove(reservation);
+      removeReservation(reservation);
+    }
+  }
+
+  /** Removes an ended reservation, resuming adaptive pick-up if it waited for room. Package visible for tests. */
+  void removeReservation(Reservations.Reservation reservation) {
+    reservations.remove(reservation);
+    if (adaptivePeers != null) {
+      resumeDrain();
+    }
+  }
+
+  private void continueWhenFree(Node current) {
+    pendingDrain.set(current);
+    signal(ClusterObserver.PickUpSignal.Kind.RESUME_PENDING, 0);
+    // Also covers a completion that raced with setting the flag.
+    resumeDrain();
+  }
+
+  private void resumeDrain() {
+    Node pending = pendingDrain.get();
+    if (pending != null
+        && reservations.size() < maxRunning
+        && pendingDrain.compareAndSet(pending, null)
+        && !reservations.isClosed()
+        // As the round would run: currentNode(), but for tests
+        && pending.equals(requestedAs.get())) {
+      signal(ClusterObserver.PickUpSignal.Kind.RESUME_REQUESTED, 0);
+      requestPickUp();
+    }
+  }
+
+  private void signal(ClusterObserver.PickUpSignal.Kind kind, int peers) {
+    if (observer.enabled()) {
+      ClusterObserver.PickUpSignal event = new ClusterObserver.PickUpSignal(kind, peers);
+      observer.call("onPickUpSignal", o -> o.onPickUpSignal(event));
     }
   }
 
@@ -858,12 +909,18 @@ public final class ClusterExecutor {
     }
     int capacity = maxRunning - reservations.size();
     if (capacity <= 0) {
+      if (adaptivePeers != null) {
+        continueWhenFree(current);
+      }
       if (observer.enabled()) {
         ClusterObserver.PickUpRound full =
             new ClusterObserver.PickUpRound(Duration.ZERO, requested, 0, 0, 0, 0, true, null);
         observer.call("onPickUpRound", o -> o.onPickUpRound(full));
       }
       return false;
+    }
+    if (adaptivePeers != null && !requested) {
+      winsAtHint = -1;
     }
     RoundTracking round = observer.enabled() ? new RoundTracking() : null;
     // Its acquisitions always end with it, also after a page's read failed, which is then the round's failure
@@ -940,12 +997,14 @@ public final class ClusterExecutor {
    */
   private Future<Void> pickUpWithin(
       int limit, Node current, Supplier<Node> nodes, int capacity, @Nullable RoundTracking round) {
-    RoundCandidates candidates = new RoundCandidates(round);
+    RoundCandidates candidates = new RoundCandidates(round, current);
+    long winsBefore = adaptivePeers == null ? 0 : acquisitions.get();
     return new AcquisitionWindow<Row>(
             limit,
             capacity,
             () -> reservations.isClosed() || !current.equals(nodes.get()),
             () -> reservations.size() >= maxRunning,
+            adaptivePeers != null,
             candidates::nextPage,
             row -> {
               Reservations.Reservation reservation = reserve(row, Instant.now());
@@ -959,8 +1018,13 @@ public final class ClusterExecutor {
               return acquire(current, reservation, row, round);
             })
         .run()
+        .onComplete(done -> candidates.endBatch())
         .map(
             capacityFull -> {
+              if (adaptivePeers != null && capacityFull && acquisitions.get() > winsBefore
+                  && current.equals(nodes.get()) && !reservations.isClosed()) {
+                continueWhenFree(current);
+              }
               if (round != null) {
                 round.capacityFull = capacityFull;
               }
@@ -1002,13 +1066,25 @@ public final class ClusterExecutor {
      */
     private Set<Long> tried = new HashSet<>();
 
-    RoundCandidates(@Nullable RoundTracking round) {
+    private final Node owner;
+    /**
+     * Adaptive, with an observer: the batch since the last read, reported once it has settled, as the next read
+     * starts or the round ends. Null before the first read and once reported.
+     */
+    @Nullable private BatchTracking batch;
+    /** Attempts per read before reading again: unbounded without refresh; zero for an empty adaptive page. */
+    private int batchLimit =
+        refreshCandidatesAfter == Builder.NO_REFRESH ? Integer.MAX_VALUE : refreshCandidatesAfter;
+
+    RoundCandidates(@Nullable RoundTracking round, Node owner) {
+      this.owner = owner;
       this.round = round;
     }
 
     /** Reads the page again if it has candidates left, or else the next; null if there's none. */
     @Nullable
-    Future<Iterator<Row>> nextPage() {
+    Future<Iterator<Row>> nextPage(int remaining) {
+      endBatch();
       Page current = page;
       if (current != null && !hasLeft()) {
         if (!current.mayHaveNext()) {
@@ -1017,12 +1093,30 @@ public final class ClusterExecutor {
         before = current;
         attemptsAtCursor = 0;
       }
-      return readPage(before)
+      Kind kind = current == null ? Kind.FIRST : before == current ? Kind.NEXT : Kind.REFRESH;
+      if (adaptivePeers != null && kind == Kind.REFRESH && attemptsAtCursor >= pickUpPageSize) {
+        // FIX-09: drain the last result without another query, still settling between batches.
+        attempts = 0;
+        batchLimit = Math.min(batchLimit, remaining);
+        startBatch(null, 0);
+        return Future.succeededFuture(this);
+      }
+      PickUpPeers.Position position = adaptivePeers == null ? null : position(adaptivePeers);
+      return readPage(before, kind, position)
           .map(
               read -> {
                 forgetAllBut(read);
                 page = read;
                 rest = read.candidates.iterator();
+                if (position != null && adaptivePeers != null) {
+                  batchLimit = position.batchSize(read.size, remaining, adaptiveOffset);
+                  startBatch(kind, read.size);
+                  if (read.size > 0) {
+                    notifyPeers(adaptivePeers);
+                  } else if (kind == Kind.FIRST) { // An empty later page does not mean the backlog is empty.
+                    winsAtHint = -1;
+                  }
+                }
                 next = null;
                 attempts = 0;
                 if (round != null) {
@@ -1032,10 +1126,82 @@ public final class ClusterExecutor {
               });
     }
 
+    private void startBatch(@Nullable Kind read, int visible) {
+      if (observer.enabled()) {
+        batch = new BatchTracking(read, visible, batchLimit, attemptsAtCursor, acquisitions.get());
+      }
+    }
+
+    /**
+     * Reports the batch, if one is open. Adaptive batches settle before the next read, and rounds don't overlap, so
+     * the acquisitions committed meanwhile are the batch's own.
+     */
+    void endBatch() {
+      BatchTracking ended = batch;
+      if (ended == null) {
+        return;
+      }
+      batch = null;
+      ClusterObserver.PickUpBatch event =
+          new ClusterObserver.PickUpBatch(
+              ended.read,
+              ended.read == null ? 0 : ended.visible,
+              ended.planned,
+              attemptsAtCursor - ended.attemptsAtCursorBefore,
+              (int) (acquisitions.get() - ended.acquisitionsBefore));
+      observer.call("onPickUpBatch", o -> o.onPickUpBatch(event));
+    }
+
+    private PickUpPeers.Position position(PickUpPeers peers) {
+      EphemeralNode ephemeral = ephemeralNode;
+      try {
+        return Objects.requireNonNull(
+            peers.position(owner.nodeId(), ephemeral == null ? List.of() : ephemeral.lastSeenConfigs()));
+      } catch (RuntimeException e) {
+        log(Level.WARNING, "Cannot determine pick-up peers, assuming one executor", e);
+        return new PickUpPeers.Position(0, 1);
+      }
+    }
+
+    private void notifyPeers(PickUpPeers peers) {
+      long now = System.nanoTime();
+      // A hint alone must not keep peers bouncing an unclaimable page back and forth.
+      long wins = acquisitions.get();
+      if (!hintsDelivered || reservations.isClosed()) {
+        return;
+      }
+      if (wins == winsAtHint) {
+        signal(ClusterObserver.PickUpSignal.Kind.HINT_SKIPPED_NO_WIN, 0);
+        return;
+      }
+      if (now - lastHintNanos < HINT_INTERVAL_NANOS) {
+        signal(ClusterObserver.PickUpSignal.Kind.HINT_SKIPPED_INTERVAL, 0);
+        return;
+      }
+      int asked;
+      try {
+        asked = peers.notifyOthers(owner.nodeId());
+      } catch (RuntimeException e) {
+        lastHintNanos = now;
+        winsAtHint = wins;
+        log(Level.WARNING, "Peer notification failed, continuing local pick-up", e);
+        signal(ClusterObserver.PickUpSignal.Kind.HINT_FAILED, 0);
+        return;
+      }
+      if (asked < 0) {
+        // Its first call: nothing was skipped before it, as there's no earlier hint to wait on
+        hintsDelivered = false;
+        return;
+      }
+      lastHintNanos = now;
+      winsAtHint = wins;
+      signal(ClusterObserver.PickUpSignal.Kind.HINT_SENT, asked);
+    }
+
     /** {@code row} is being tried, rather than skipped. */
     void attempted(Row row) {
       attempts++;
-      if (refreshCandidatesAfter != Builder.NO_REFRESH) {
+      if (adaptivePeers != null || refreshCandidatesAfter != Builder.NO_REFRESH) {
         attemptsAtCursor++;
         tried.add(row.getLong("flow_key"));
         peakRemembered.accumulateAndGet(tried.size(), Math::max);
@@ -1060,9 +1226,7 @@ public final class ClusterExecutor {
     @Override
     public boolean hasNext() {
       // Once the cursor's budget is spent, the page is used up as last read: no more reading it again
-      return (refreshCandidatesAfter == Builder.NO_REFRESH
-              || attempts < refreshCandidatesAfter
-              || attemptsAtCursor >= pickUpPageSize)
+      return (attempts < batchLimit || (adaptivePeers == null && attemptsAtCursor >= pickUpPageSize))
           && hasLeft();
     }
 
@@ -1087,6 +1251,10 @@ public final class ClusterExecutor {
       return next != null;
     }
   }
+
+  /** An adaptive batch's figures at its start, for its {@link ClusterObserver.PickUpBatch}. */
+  private record BatchTracking(
+      @Nullable Kind read, int visible, int planned, int attemptsAtCursorBefore, long acquisitionsBefore) {}
 
   /** A page of candidates, in the order to try them in, and where it ended, as read. */
   private static final class Page {
@@ -1118,7 +1286,8 @@ public final class ClusterExecutor {
    * way the next page starts after the last row as read: a cursor from any other row would skip candidates, or read
    * them again.
    */
-  private Future<Page> readPage(@Nullable Page previous) {
+  private Future<Page> readPage(
+      @Nullable Page previous, Kind kind, @Nullable PickUpPeers.Position position) {
     LocalDateTime afterDue = previous == null ? null : previous.lastDue;
     CandidateQuery.Statement page =
         previous == null || afterDue == null
@@ -1132,6 +1301,7 @@ public final class ClusterExecutor {
               done -> {
                 ClusterObserver.CandidatesRead event =
                     new ClusterObserver.CandidatesRead(
+                        kind,
                         Duration.ofNanos(Math.max(0, System.nanoTime() - started)),
                         done.succeeded() ? done.result().size() : 0,
                         done.failed() ? Transactions.unwrap(done.cause()) : null);
@@ -1142,17 +1312,19 @@ public final class ClusterExecutor {
         .map(
             rows -> {
               Row last = null;
-              List<Row> shuffled = pageShuffle == null ? null : new ArrayList<>(rows.size());
+              List<Row> ordered = pageShuffle == null && position == null ? null : new ArrayList<>(rows.size());
               for (Row row : rows) {
                 last = row;
-                if (shuffled != null) {
-                  shuffled.add(row);
+                if (ordered != null) {
+                  ordered.add(row);
                 }
               }
-              if (shuffled != null && pageShuffle != null) {
-                Collections.shuffle(shuffled, pageShuffle.get());
+              if (ordered != null && position != null) {
+                position.order(ordered, pageShuffle == null ? null : pageShuffle.get());
+              } else if (ordered != null && pageShuffle != null) {
+                Collections.shuffle(ordered, pageShuffle.get());
               }
-              return new Page(shuffled != null ? shuffled : rows, rows.size(), rows.size() == pickUpPageSize, last);
+              return new Page(ordered != null ? ordered : rows, rows.size(), rows.size() == pickUpPageSize, last);
             });
   }
 
@@ -1166,7 +1338,7 @@ public final class ClusterExecutor {
       @Nullable Page previous,
       List<Future<?>> acquisitions,
       @Nullable RoundTracking round) {
-    return readPage(previous)
+    return readPage(previous, previous == null ? Kind.FIRST : Kind.NEXT, null)
         .compose(
             page -> {
               int left = capacity;
@@ -1281,7 +1453,7 @@ public final class ClusterExecutor {
                 reservations.uncertain(reservation, token);
                 settle(reservation, true, ClusterObserver.Release.Reason.UNKNOWN_OUTCOME_RECOVERY);
               } else {
-                reservations.remove(reservation);
+                removeReservation(reservation);
               }
               return Future.succeededFuture(outcome);
             });
@@ -1466,7 +1638,7 @@ public final class ClusterExecutor {
                 log(Level.INFO, "Sweep: releasing " + reservation.flowId + ", held without an execution");
                 releases.add(
                     release(reservation.flowId, orphan, ClusterObserver.Release.Reason.SWEEP)
-                        .onComplete(done -> reservations.remove(reservation)));
+                        .onComplete(done -> removeReservation(reservation)));
               }
               return Future.join(releases);
             })
@@ -1676,6 +1848,9 @@ public final class ClusterExecutor {
     private boolean shufflePickUpPage = SHUFFLE_PICK_UP_PAGE;
     private int maxConcurrentAcquisitions = UNLIMITED_ACQUISITIONS;
     private int refreshCandidatesAfter = NO_REFRESH;
+    static final int ADAPTIVE_CONCURRENCY = 5;
+    @Nullable private PickUpPeers adaptivePeers;
+    private double adaptiveOffset = -0.5;
     /** Asked for each page: a {@link ThreadLocalRandom} belongs to the thread using it. */
     private Supplier<? extends Random> pageRandom = ThreadLocalRandom::current;
     private Consumer<FlowFuture<?>> onExecution = execution -> {};
@@ -1849,7 +2024,7 @@ public final class ClusterExecutor {
 
     /**
      * The most acquisitions pick-up has outstanding at once, over all the pages it reads: with 1, each is tried once
-     * the one before has ended. No limit by default: every candidate read, up to the capacity left, is tried at once.
+     * the one before has ended. Defaults to five with adaptive pick-up, otherwise unlimited.
      * Limits only acquiring, not running: a Flow acquired starts at once, next to the others.
      *
      * <p>With a limit, a candidate waits for its turn, and another executor may take it meanwhile: a low limit with a
@@ -1860,6 +2035,29 @@ public final class ClusterExecutor {
      */
     public Builder maxConcurrentAcquisitions(int value) {
       maxConcurrentAcquisitions = requirePositive(value, "maxConcurrentAcquisitions");
+      return this;
+    }
+
+    /**
+     * Opt into adaptive batches with offset −0.5. Defaults to five outstanding claims unless overridden with
+     * {@link #maxConcurrentAcquisitions}. Incompatible with fixed {@link #refreshCandidatesAfter}.
+     * Use {@link PickUpPeers#EPHEMRA} for a homogeneous membership or a {@link LocalPickUpGroup} in one JVM.
+     */
+    public Builder adaptivePickUp(PickUpPeers peers) {
+      return adaptivePickUp(peers, -0.5);
+    }
+
+    /**
+     * Try up to ceil(visible rows / (participants − offset)) per batch, within remaining capacity. Prefer
+     * this executor's slice before the rest of the page. Wait for each batch to settle before refreshing.
+     * Peer hints are sent at most once per 100 ms when reads find work. The offset must be finite and below one.
+     */
+    public Builder adaptivePickUp(PickUpPeers peers, double offset) {
+      if (!Double.isFinite(offset) || offset >= 1) {
+        throw new IllegalArgumentException("adaptive pick-up offset must be finite and below one");
+      }
+      adaptivePeers = Objects.requireNonNull(peers, "peers");
+      adaptiveOffset = offset;
       return this;
     }
 
@@ -1957,9 +2155,12 @@ public final class ClusterExecutor {
      * @throws IllegalArgumentException if {@code executorId} isn't a valid Ephemra entity id, or a FlowType isn't
      *     {@code @Persistent}
      * @throws IllegalStateException if {@link #refreshCandidatesAfter} is set without {@link
-     *     #maxConcurrentAcquisitions}
+     *     #maxConcurrentAcquisitions} or combined with adaptive pick-up
      */
     public ClusterExecutor build() {
+      if (adaptivePeers != null && refreshCandidatesAfter != NO_REFRESH) {
+        throw new IllegalStateException("adaptivePickUp cannot be combined with refreshCandidatesAfter");
+      }
       if (refreshCandidatesAfter != NO_REFRESH && maxConcurrentAcquisitions == UNLIMITED_ACQUISITIONS) {
         throw new IllegalStateException("refreshCandidatesAfter needs maxConcurrentAcquisitions");
       }
