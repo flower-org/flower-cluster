@@ -111,7 +111,7 @@ public class BenchmarkObserversTest {
     cluster.onPickUpSignal(new ClusterObserver.PickUpSignal(ClusterObserver.PickUpSignal.Kind.RESUME_REQUESTED, 0));
     cluster.onPickUpBatch(new ClusterObserver.PickUpBatch(ClusterObserver.CandidatesRead.Kind.FIRST, 100, 23, 23, 20));
     cluster.onPickUpBatch(new ClusterObserver.PickUpBatch(ClusterObserver.CandidatesRead.Kind.REFRESH, 40, 10, 10, 0));
-    cluster.onPickUpBatch(new ClusterObserver.PickUpBatch(null, 0, 23, 7, 1));
+    cluster.onPickUpBatch(new ClusterObserver.PickUpBatch(ClusterObserver.CandidatesRead.Kind.NEXT, 30, 7, 7, 1));
     cluster.onCandidatesRead(
         new ClusterObserver.CandidatesRead(ClusterObserver.CandidatesRead.Kind.NEXT, Duration.ofMillis(1), 0, null));
     BenchmarkObservers.Window window = observers.current();
@@ -121,11 +121,11 @@ public class BenchmarkObserversTest {
     assertEquals(1, window.sum("pickup-signal|RESUME_REQUESTED"));
     assertEquals(1, window.sum("pickup-batch|FIRST|WON"));
     assertEquals(1, window.sum("pickup-batch|REFRESH|NONE"));
-    assertEquals(1, window.sum("pickup-batch|DRAIN|WON"));
+    assertEquals(1, window.sum("pickup-batch|NEXT|WON"));
     assertEquals(3, window.sum("pickup-batch-lost|FIRST"));
     assertEquals(10, window.sum("pickup-batch-lost|REFRESH"));
-    assertEquals(7, window.sum("pickup-batch-attempted|DRAIN"));
-    assertEquals(6, window.sum("pickup-batch-lost|DRAIN"));
+    assertEquals(7, window.sum("pickup-batch-attempted|NEXT"));
+    assertEquals(6, window.sum("pickup-batch-lost|NEXT"));
     assertEquals(1, window.sum("candidate-page-empty|NEXT"));
   }
 

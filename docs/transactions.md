@@ -24,8 +24,9 @@ refresh, and the round moves on after its last row. It can change how often
 operations 2, 3a and 3b run without changing any transaction boundary.
 
 [Adaptive pick-up](pickup-tuning.md) sets the number of attempts from the visible
-rows and the peer count. Each batch settles before the next read. The same
-cursor budget applies. Peer ranking uses an in-memory snapshot and leaves
+rows and the peer count. Each batch settles before the next read, from the
+same cursor, without the budget and without remembering attempted keys:
+each read is all it chooses from. Peer ranking uses an in-memory snapshot and leaves
 the transaction boundaries and ownership checks above unchanged.
 
 While claims are outstanding, other Flows can save checkpoints, Ephemra can

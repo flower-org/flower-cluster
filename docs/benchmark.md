@@ -75,7 +75,9 @@ With adaptive pick-up the observer report adds:
 | `pickup-batch\|KIND\|WON` or `\|NONE` | Batches after a read of each kind, with or without an acquisition |
 | `pickup-batch-attempted\|KIND`, `-acquired\|KIND`, `-lost\|KIND` | Their attempts, wins and losses |
 
-`KIND` `DRAIN` marks batches taken from the last read after the cursor's budget was spent, without another query.
+Every batch has its own read: adaptive pick-up has no cursor budget, so no batch is drained from an earlier read.
+Results recorded before the budget was [retired](pickup-tuning.md#cursor-budget-retired) may show a `DRAIN` kind:
+batches taken from the last read once the budget was spent, without another query.
 
 `FLOWER_BENCHMARK_WORKLOAD=burst` submits like `immediate`, but in bursts on a fixed schedule:
 `FLOWER_BENCHMARK_BURST_SIZE` Flows (100) every `FLOWER_BENCHMARK_BURST_INTERVAL_MILLIS` (2,000), measured from the
@@ -106,6 +108,12 @@ The report has, each on its own line:
 - **create() to step a's first run**, for `immediate`;
 - **eligible to step a's first run**, and to step c's. A Flow is eligible once it's due, or for `immediate` once its
   submission is acknowledged. An executor may start it a moment earlier, which counts as zero;
+- **waiting Flows**: eligible Flows that hadn't run step a as the submissions ended, and how long the oldest of them
+  had waited; the longest wait until then and in all; and how long after the submissions ended the last step a and
+  the last step c first ran. For `backlog` the submissions end before the window, so every Flow is waiting at its
+  start. `cluster-benchmark-<stamp>-waiting.csv` samples every 100 ms from the window's start: `ms`, `waiting` and
+  `oldest_ms`. A Flow passed over while others keep arriving shows as a growing `oldest_ms`, which the final counts
+  would hide;
 - **successful acquisitions**, and from the observers those tried and lost;
 - **finished Flows, committed Transitions and committed checkpoints** per second. A submission is no checkpoint. A
   Flow's first and last checkpoints have no Transition;

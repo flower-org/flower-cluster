@@ -130,19 +130,17 @@ public interface ClusterObserver {
   }
 
   /**
-   * One batch of an adaptive round: the attempts after one read of candidates, or, once the cursor's budget is spent,
-   * from the page as last read without reading it again.
+   * One batch of an adaptive round: the attempts after one read of candidates. Every batch has its own read.
    *
    * <ul>
-   *   <li>{@code read}: the query that started it; null if it was drained from the last read, without one
-   *   <li>{@code visible}: the candidates the query returned; zero if none was made
+   *   <li>{@code read}: the query that started it
+   *   <li>{@code visible}: the candidates the query returned
    *   <li>{@code planned}: the most attempts the batch may make
    *   <li>{@code attempted}: the acquisitions it started
    *   <li>{@code acquired}: those committed; {@code attempted - acquired} were lost or failed
    * </ul>
    */
-  record PickUpBatch(
-      @Nullable CandidatesRead.Kind read, int visible, int planned, int attempted, int acquired) {}
+  record PickUpBatch(CandidatesRead.Kind read, int visible, int planned, int attempted, int acquired) {}
 
   /**
    * One acquisition of a Flow by pick-up, its first or a later one: one transaction, never retried, as a Flow not

@@ -810,9 +810,344 @@ public class PickUpTest {
       }
     }
 
+    // ---------------- Adaptive: each read is all there is to choose from ----------------
+
+    /**
+     * Each Flow tried is gone from the reads after, as if another executor won it and committed: a round of lost races
+     * then ends. Runs after what {@link FakeDatabase#onPage} did until now, as each page is read.
+     */
+    private void triedAreTaken() {
+      Runnable before = database.onPage;
+      int[] seen = {0};
+      database.onPage = () -> {
+        before.run();
+        List<String> tried = tried();
+        Set<String> taken = new HashSet<>(tried.subList(seen[0], tried.size()));
+        seen[0] = tried.size();
+        database.candidates = database.candidates.stream()
+            .filter(candidate -> !taken.contains("flow-" + candidate.key))
+            .collect(Collectors.toList());
+      };
+    }
+
+    /** Each read has the next of {@code reads}, then none: Flow keys, each due as many seconds after DUE. */
+    private void readsAre(List<List<Integer>> reads) {
+      int[] read = {0};
+      database.onPage = () -> {
+        int index = read[0]++;
+        database.candidates = index >= reads.size()
+            ? List.of()
+            : reads.get(index).stream()
+                .map(key -> new Candidate(key, DUE.plusSeconds(key)))
+                .collect(Collectors.toList());
+      };
+    }
+
+    /** Rank 0 of three, the default offset −0.5, a page of 9: batches of ceil(9 / 3.5) = 3, its segment the first 3. */
+    private ClusterExecutor firstOfThree() {
+      return firstOfThree(50);
+    }
+
+    private ClusterExecutor firstOfThree(int maxRunning) {
+      Random random = new Random(SEED);
+      return start(builder(maxRunning, 9).shufflePickUpPage(shuffle).pageRandom(() -> random)
+          .adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(0, 3)));
+    }
+
+    /** The FlowIds tried, as a set for each batch of {@code size} in turn: within one, the order is the shuffle's. */
+    private List<Set<String>> batchesOf(int size) {
+      List<String> tried = tried();
+      List<Set<String>> batches = new ArrayList<>();
+      for (int from = 0; from < tried.size(); from += size) {
+        batches.add(new HashSet<>(tried.subList(from, Math.min(tried.size(), from + size))));
+      }
+      return batches;
+    }
+
+    private static Set<String> flows(int... keys) {
+      return Arrays.stream(keys).mapToObj(key -> "flow-" + key).collect(Collectors.toSet());
+    }
+
+    private static List<Integer> keys(int first, int last) {
+      return IntStream.rangeClosed(first, last).boxed().collect(Collectors.toList());
+    }
+
+    /**
+     * The reference example: rank 0 of three, offset −0.5, five claims. ✓ is a Flow won, gone from the reads after;
+     * ✗ one lost, still in them. The fake database fails every acquisition: a win shows only as the Flow leaving.
+     *
+     * <pre>
+     * LOAD     [01 02 03 | 04 05 06 | 07 08 09]   ATTEMPT [01 02 03]  ✓ ✓ ✓
+     * RELOAD   [11 12 13 | 14 15 16 | 17 18 19]   ATTEMPT [11 12 13]  ✓ ✓ ✗
+     * RELOAD   [13 16 20 | 21 22 23 | 24 25 26]   ATTEMPT [13 16 20]
+     * RELOAD   [22 30 31 | 32 33 34 | 35 36 37]   ATTEMPT [22 30 31]
+     * </pre>
+     *
+     * Flow 13 is tried again, in its own segment: nothing tried is remembered from one read to the next.
+     */
     @Test
-    void adaptiveWaitsForTheWholeBatchAndUsesTheOriginalSqlCursor() {
+    void adaptiveReferenceExampleTriesALostFlowAgain() {
+      readsAre(List.of(
+          keys(1, 9),
+          keys(11, 19),
+          List.of(13, 16, 20, 21, 22, 23, 24, 25, 26),
+          List.of(22, 30, 31, 32, 33, 34, 35, 36, 37)));
+      ClusterExecutor executor = firstOfThree();
+      executor.pickUp(() -> NODE);
+      for (int read = 1; read <= 4; read++) {
+        // The batch whole, and settled before the next read
+        assertEquals(read, database.pages.size());
+        assertEquals(3, database.checkouts.size());
+        database.failAcquisition(0);
+        database.failAcquisition(0);
+        assertEquals(read, database.pages.size());
+        database.failAcquisition(0);
+      }
+      // The fifth read has none: the round ends
+      assertEquals(Collections.nCopies(5, "first"), database.pages);
+      assertEquals(1, executor.pickUpRounds());
+      assertEquals(List.of(flows(1, 2, 3), flows(11, 12, 13), flows(13, 16, 20), flows(22, 30, 31)), batchesOf(3));
+      if (!shuffle) {
+        assertEquals(
+            List.of("flow-1", "flow-2", "flow-3", "flow-11", "flow-12", "flow-13", "flow-13", "flow-16", "flow-20",
+                "flow-22", "flow-30", "flow-31"),
+            tried());
+      }
+      assertEquals(0, executor.peakRemembered());
+    }
+
+    /**
+     * Flows that stay in the reads and keep failing, as under persistent contention or a database problem: the same
+     * three are tried at every read, 20 reads, never another segment's. The round reads on as long as that lasts, and
+     * ends once the reads have none.
+     */
+    @Test
+    void adaptiveTriesFailingFlowsAgainAtEveryRead() {
+      database.candidates(9, i -> DUE.plusSeconds(i));
+      ClusterExecutor executor = firstOfThree();
+      executor.pickUp(() -> NODE);
+      failUpTo(60);
+      assertEquals(0, executor.pickUpRounds());
+      assertEquals(Collections.nCopies(21, "first"), database.pages);
+      assertEquals(Collections.nCopies(20, flows(1, 2, 3)), batchesOf(3));
+      assertEquals(0, executor.peakRemembered());
+      database.candidates = List.of();
+      database.failAcquisitions();
+      assertEquals(1, executor.pickUpRounds());
+      assertEquals(Collections.nCopies(22, "first"), database.pages);
+    }
+
+    /** A Flow lost, then won at its next attempt: tried at each read it's in, and gone from the read after its win. */
+    @Test
+    void adaptiveTriesAFlowAgainUntilItIsWon() {
+      readsAre(List.of(keys(1, 9), keys(1, 9), List.of(1, 3, 4, 5, 6, 7, 8, 9, 10)));
+      ClusterExecutor executor = firstOfThree();
+      executor.pickUp(() -> NODE);
+      database.failAcquisitions();
+      assertEquals(1, executor.pickUpRounds());
+      // Flow 2 tried at both reads with it; gone from the third, as won, so 4 is in the segment
+      assertEquals(List.of(flows(1, 2, 3), flows(1, 2, 3), flows(1, 3, 4)), batchesOf(3));
+      assertEquals(Collections.nCopies(4, "first"), database.pages);
+    }
+
+    /** A Flow gone from a read, and back in the next: tried again, as if it had never been. */
+    @Test
+    void adaptiveTriesAFlowThatLeftAndCameBack() {
+      readsAre(List.of(keys(1, 9), List.of(1, 3, 4, 5, 6, 7, 8, 9, 10), keys(1, 9)));
+      ClusterExecutor executor = firstOfThree();
+      executor.pickUp(() -> NODE);
+      database.failAcquisitions();
+      assertEquals(1, executor.pickUpRounds());
+      assertEquals(List.of(flows(1, 2, 3), flows(1, 3, 4), flows(1, 2, 3)), batchesOf(3));
+      assertEquals(0, executor.peakRemembered());
+    }
+
+    /**
+     * Two claims at a time, batches of five, Flows that keep failing: the window slides within the batch, which settles
+     * whole before the next read, which tries the same five again.
+     */
+    @Test
+    void adaptiveKeepsTheLimitAndSettlesEachBatchWhileFlowsKeepFailing() {
+      database.candidates(10, i -> DUE.plusSeconds(i));
+      Random random = new Random(SEED);
+      // Rank 0 of two, offset 0, a page of 10: batches of ceil(10 / 2) = 5
+      ClusterExecutor executor = start(builder(50, 10).shufflePickUpPage(shuffle).pageRandom(() -> random)
+          .maxConcurrentAcquisitions(2).adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(0, 2), 0));
+      executor.pickUp(() -> NODE);
+      for (int read = 1; read <= 3; read++) {
+        for (int ended = 0; ended < 4; ended++) {
+          assertEquals(read, database.pages.size());
+          assertEquals(2, database.checkouts.size());
+          database.failAcquisition(0);
+        }
+        // The fifth and last of the batch alone: only once it ends, the next read
+        assertEquals(1, database.checkouts.size());
+        assertEquals(read, database.pages.size());
+        database.failAcquisition(0);
+      }
+      assertEquals(Collections.nCopies(3, flows(1, 2, 3, 4, 5)), batchesOf(5).subList(0, 3));
+      database.candidates = List.of();
+      database.failAcquisitions();
+      assertEquals(1, executor.pickUpRounds());
+      assertEquals(2, executor.peakAcquiring());
+      assertEquals(0, executor.peakRemembered());
+    }
+
+    /** Flows that keep failing, and the membership lost at the eleventh read: nothing of it is tried. */
+    @Test
+    void adaptiveStopsWithTheMembershipWhileFlowsKeepFailing() {
+      database.candidates(9, i -> DUE.plusSeconds(i));
+      AtomicReference<ClusterExecutor.Node> current = new AtomicReference<>(NODE);
+      int[] reads = {0};
+      database.onPage = () -> {
+        if (reads[0]++ == 10) {
+          current.set(null);
+        }
+      };
+      ClusterExecutor executor = firstOfThree();
+      executor.pickUp(current::get);
+      failUpTo(1000);
+      assertEquals(1, executor.pickUpRounds());
+      assertEquals(Collections.nCopies(11, "first"), database.pages);
+      assertEquals(Collections.nCopies(10, flows(1, 2, 3)), batchesOf(3));
+      assertEquals(List.of(), database.checkouts);
+    }
+
+    /** Flows that keep failing, and a shutdown at the eleventh read: as with the membership lost. */
+    @Test
+    void adaptiveStopsWithShutdownWhileFlowsKeepFailing() throws Exception {
+      database.candidates(9, i -> DUE.plusSeconds(i));
+      ClusterExecutor executor = firstOfThree();
+      AtomicReference<CompletableFuture<?>> shutdown = new AtomicReference<>();
+      int[] reads = {0};
+      database.onPage = () -> {
+        if (reads[0]++ == 10) {
+          shutdown.set(executor.shutdown());
+          // Shutdown closes the reservations on its own thread: the read completes once they are
+          long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+          while (!executor.reservations().isClosed() && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+          }
+        }
+      };
+      executor.pickUp(() -> NODE);
+      failUpTo(1000);
+      assertNotNull(shutdown.get());
+      assertTrue(executor.reservations().isClosed());
+      assertEquals(1, executor.pickUpRounds());
+      assertEquals(Collections.nCopies(11, "first"), database.pages);
+      assertEquals(30, tried().size());
+      shutdown.get().get(30, TimeUnit.SECONDS);
+    }
+
+    /** Flows that keep failing, and capacity full after 20 reads: the round ends there, as full. */
+    @Test
+    void adaptiveStopsAtCapacityWhileFlowsKeepFailing() {
+      database.candidates(9, i -> DUE.plusSeconds(i));
+      // Capacity 2: batches of min(9, 2, 3) = 2, a read each
+      ClusterExecutor executor = firstOfThree(2);
+      executor.pickUp(() -> NODE);
+      // 40 attempts fail, giving their capacity back: 20 batches, and the 21st started
+      failUpTo(40);
+      assertEquals(Collections.nCopies(21, "first"), database.pages);
+      assertEquals(2, database.checkouts.size());
+      // Others take the room it has
+      List<Reservations.Reservation> others = new ArrayList<>();
+      for (String flowId : List.of("started-1", "started-2")) {
+        Reservations.Reservation reservation = executor.reservations().tryReserve(flowId);
+        assertNotNull(reservation);
+        others.add(reservation);
+      }
+      database.failAcquisitions();
+      assertEquals(1, executor.pickUpRounds());
+      assertEquals(21, database.pages.size());
+      assertEquals(42, tried().size());
+      assertTrue(observer.of(ClusterObserver.PickUpRound.class).get(0).capacityFull());
+      others.forEach(executor::removeReservation);
+    }
+
+    /**
+     * On each read, the Flows of the reads before are gone, taken by this executor's peers or by it: each read at the
+     * first cursor has the next 9 of the Flows there were. 22 reads, 66 attempts at one cursor, over seven pages'
+     * worth: no limit on them. The round ends once a read has none.
+     */
+    @Test
+    void adaptiveReadsAgainFromTheSameCursorWithoutALimitOnAttempts() {
+      database.candidates(198, i -> DUE.plusSeconds(i));
+      List<Candidate> original = database.candidates;
+      int[] reads = {0};
+      database.onPage = () -> database.candidates =
+          original.subList(Math.min(original.size(), 9 * reads[0]++), original.size());
+      ClusterExecutor executor = firstOfThree();
+      executor.pickUp(() -> NODE);
+      database.failAcquisitions();
+      assertEquals(1, executor.pickUpRounds());
+      assertEquals(Collections.nCopies(23, "first"), database.pages);
+      List<Set<String>> batches = batchesOf(3);
+      assertEquals(22, batches.size());
+      for (int page = 0; page < 22; page++) {
+        // Its own segment only, never another executor's
+        assertEquals(new HashSet<>(flowIds(9 * page + 1, 9 * page + 3)), batches.get(page));
+      }
+      // Every batch has its own read
+      List<ClusterObserver.PickUpBatch> reported = observer.of(ClusterObserver.PickUpBatch.class);
+      assertEquals(23, reported.size());
+      assertEquals(new ClusterObserver.PickUpBatch(FIRST, 9, 3, 3, 0), reported.get(0));
+      for (ClusterObserver.PickUpBatch batch : reported.subList(1, 22)) {
+        assertEquals(new ClusterObserver.PickUpBatch(REFRESH, 9, 3, 3, 0), batch);
+      }
+      assertEquals(new ClusterObserver.PickUpBatch(REFRESH, 0, 0, 0, 0), reported.get(22));
+      assertEquals(0, executor.peakRemembered());
+    }
+
+    /**
+     * Flows coming and going, every attempt failing, and a membership estimate that changes with every read, stale or
+     * not: within the limit, nothing remembered, and the round ends once the reads have none.
+     */
+    @Test
+    void adaptiveKeepsTheLimitAsCandidatesAndEstimatesChange() {
+      database.candidates(30, i -> DUE.plusSeconds(i));
+      List<Candidate> original = database.candidates;
+      long[] key = {1000};
+      int[] reads = {0};
+      database.onPage = () -> {
+        int read = reads[0]++;
+        List<Candidate> changing = new ArrayList<>();
+        if (read < 60) {
+          // One new in front, the one before it taken; a third of the others gone, as if taken for a while, then back
+          changing.add(new Candidate(++key[0], DUE.minusSeconds(key[0])));
+          for (Candidate candidate : original) {
+            if ((candidate.key + read) % 3 != 0) {
+              changing.add(candidate);
+            }
+          }
+        }
+        database.candidates = changing;
+      };
+      int[] counts = {1, 4, 9, 2};
+      int[] estimates = {0};
+      PickUpPeers stale = (id, snapshot) -> {
+        int count = counts[estimates[0]++ % counts.length];
+        return new PickUpPeers.Position(count - 1, count);
+      };
+      Random random = new Random(SEED);
+      ClusterExecutor executor = start(builder(50, 10).shufflePickUpPage(shuffle).pageRandom(() -> random)
+          .adaptivePickUp(stale));
+      executor.pickUp(() -> NODE);
+      for (int i = 0; i < 2000 && !database.checkouts.isEmpty(); i++) {
+        assertTrue(database.checkouts.size() <= ClusterExecutor.Builder.ADAPTIVE_CONCURRENCY, "over the limit");
+        database.failAcquisition(0);
+      }
+      assertEquals(1, executor.pickUpRounds());
+      assertEquals(Collections.nCopies(61, "first"), database.pages);
+      assertTrue(executor.peakAcquiring() <= ClusterExecutor.Builder.ADAPTIVE_CONCURRENCY);
+      assertEquals(0, executor.peakRemembered());
+    }
+
+    @Test
+    void adaptiveWaitsForTheWholeBatch() {
       database.candidates(12, i -> DUE);
+      triedAreTaken();
       ClusterExecutor executor = start(builder(100, 8).shufflePickUpPage(shuffle)
           .adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(1, 4), 0));
       executor.pickUp(() -> NODE);
@@ -824,20 +1159,93 @@ public class PickUpTest {
       assertEquals(new HashSet<>(flowIds(3, 4)), new HashSet<>(tried()));
       assertEquals(2, database.pages.size());
       database.failAcquisitions();
-      assertEquals(12, tried().size());
       assertEquals(new HashSet<>(flowIds(1, 12)), new HashSet<>(tried()));
-      assertEquals(4, Collections.frequency(database.pages, "first"));
-      assertEquals(4, Collections.frequency(database.pages, "after 8"));
+      assertEquals(12, tried().size());
       List<ClusterObserver.CandidatesRead> reads = observer.of(ClusterObserver.CandidatesRead.class);
       assertEquals(ClusterObserver.CandidatesRead.Kind.FIRST, reads.get(0).kind());
       assertEquals(ClusterObserver.CandidatesRead.Kind.REFRESH, reads.get(1).kind());
-      assertEquals(ClusterObserver.CandidatesRead.Kind.NEXT, reads.get(4).kind());
-      assertTrue(executor.peakRemembered() <= 8);
+    }
+
+    /** {@code flowIds} reserved here, as if running here: pick-up skips them without an attempt. */
+    private List<Reservations.Reservation> reservedHere(ClusterExecutor executor, List<String> flowIds) {
+      List<Reservations.Reservation> reserved = new ArrayList<>();
+      for (String flowId : flowIds) {
+        Reservations.Reservation reservation = executor.reservations().tryReserve(flowId);
+        assertNotNull(reservation);
+        reserved.add(reservation);
+      }
+      return reserved;
+    }
+
+    /**
+     * The read used up by a batch that attempted its one Flow, lost: read again at once, in the same round, and tried
+     * again, until a read has none.
+     *
+     * <pre>
+     * LOAD     [13]   ATTEMPT [13]  ✗
+     * RELOAD   [13]   ATTEMPT [13]  ✗
+     * RELOAD   [13]   ATTEMPT [13]  ✓
+     * RELOAD   []     the round ends
+     * </pre>
+     */
+    @Test
+    void adaptiveReadsAgainAfterABatchThatUsedUpItsRead() {
+      readsAre(List.of(List.of(13), List.of(13), List.of(13)));
+      ClusterExecutor executor = start(builder(10, 8).shufflePickUpPage(shuffle)
+          .adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(0, 1)));
+      executor.pickUp(() -> NODE);
+      for (int read = 1; read <= 3; read++) {
+        assertEquals(Collections.nCopies(read, "first"), database.pages);
+        assertEquals(1, database.checkouts.size());
+        database.failAcquisition(0);
+      }
+      assertEquals(1, executor.pickUpRounds());
+      assertEquals(Collections.nCopies(4, "first"), database.pages);
+      assertEquals(Collections.nCopies(3, "flow-13"), tried());
+    }
+
+    /** A short read whose every candidate is skipped here, with nothing attempted: the round ends, not reading again. */
+    @Test
+    void adaptiveEndsWhenAShortReadIsAllSkippedHere() {
+      database.candidates(3, i -> DUE);
+      ClusterExecutor executor = start(builder(10, 8).shufflePickUpPage(shuffle)
+          .adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(0, 1)));
+      List<Reservations.Reservation> here = reservedHere(executor, flowIds(1, 3));
+      executor.pickUp(() -> NODE);
+      assertEquals(1, executor.pickUpRounds());
+      assertEquals(List.of("first"), database.pages);
+      assertEquals(List.of(), tried());
+      here.forEach(executor::removeReservation);
+    }
+
+    /**
+     * A full read whose every candidate is skipped here: the page after it, read from the original SQL cursor, not the
+     * shuffled order's last. Its batch attempted, so it's read again, and the round ends once that read has none.
+     */
+    @Test
+    void adaptiveMovesOnFromAFullReadAllSkippedHereFromTheOriginalSqlCursor() {
+      database.candidates(12, i -> DUE);
+      triedAreTaken();
+      ClusterExecutor executor = start(builder(100, 8).shufflePickUpPage(shuffle)
+          .adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(0, 1), 0));
+      List<Reservations.Reservation> here = reservedHere(executor, flowIds(1, 8));
+      executor.pickUp(() -> NODE);
+      database.failAcquisitions();
+      assertEquals(1, executor.pickUpRounds());
+      assertEquals(List.of("first", "after 8", "after 8"), database.pages);
+      assertEquals(new HashSet<>(flowIds(9, 12)), new HashSet<>(tried()));
+      assertEquals(4, tried().size());
+      List<ClusterObserver.CandidatesRead> reads = observer.of(ClusterObserver.CandidatesRead.class);
+      assertEquals(
+          List.of(FIRST, ClusterObserver.CandidatesRead.Kind.NEXT, REFRESH),
+          reads.stream().map(ClusterObserver.CandidatesRead::kind).toList());
+      here.forEach(executor::removeReservation);
     }
 
     @Test
     void adaptiveDefaultHasFiveSlotsAndTwentyThreeAttemptsOnAFullPage() {
       database.candidates(100, i -> DUE);
+      triedAreTaken();
       ClusterExecutor executor = start(builder(50, 100).shufflePickUpPage(shuffle)
           .adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(0, 4)));
       executor.pickUp(() -> NODE);
@@ -852,27 +1260,6 @@ public class PickUpTest {
       database.failAcquisitions();
       assertEquals(100, tried().size());
       assertEquals(1, executor.pickUpRounds());
-    }
-
-    @Test
-    void adaptiveDoesNotStarveLaterPagesWhenTheFrontKeepsChanging() {
-      database.candidates(12, i -> DUE.plusSeconds(i));
-      List<Candidate> original = database.candidates;
-      long[] key = {100};
-      database.onPage = () -> {
-        List<Candidate> changing = new ArrayList<>();
-        changing.add(new Candidate(++key[0], DUE.minusSeconds(key[0])));
-        changing.addAll(original);
-        database.candidates = changing;
-      };
-      ClusterExecutor executor = start(builder(50, 4).shufflePickUpPage(shuffle)
-          .maxConcurrentAcquisitions(1).adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(0, 5)));
-      executor.pickUp(() -> NODE);
-      failUpTo(100);
-      assertEquals(1, executor.pickUpRounds());
-      assertTrue(tried().containsAll(flowIds(1, 12)));
-      assertTrue(executor.peakRemembered() <= 4);
-      assertTrue(Collections.frequency(database.pages, "first") <= 4);
     }
 
     @Test
@@ -891,6 +1278,7 @@ public class PickUpTest {
     @Test
     void adaptiveStillTriesWorkIfPeerCallbacksFail() {
       database.candidates(6, i -> DUE);
+      triedAreTaken();
       PickUpPeers broken = new PickUpPeers() {
         @Override
         public Position position(String id, List<com.flower.ephemra.NodeConfig> snapshot) {
@@ -932,13 +1320,8 @@ public class PickUpTest {
       };
       database.candidates(12, i -> DUE);
       // Reads further apart than the hint interval: only the lack of a win holds the next hint back
-      database.onPage = () -> {
-        try {
-          Thread.sleep(120);
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-        }
-      };
+      spaceReadsApart();
+      triedAreTaken();
       ClusterExecutor executor = start(builder(100, 8).shufflePickUpPage(shuffle).adaptivePickUp(peers, 0));
       executor.pickUp(() -> NODE);
       database.failAcquisitions();
@@ -948,64 +1331,19 @@ public class PickUpTest {
       assertEquals(1, hints.get());
       List<ClusterObserver.PickUpSignal> signals = observer.of(ClusterObserver.PickUpSignal.class);
       assertEquals(new ClusterObserver.PickUpSignal(ClusterObserver.PickUpSignal.Kind.HINT_SENT, 3), signals.get(0));
-      // Every later read was held back for want of a win, none merely for the interval
-      assertEquals(database.pages.size() - 1, signals.size() - 1);
+      // Every later read with candidates was held back for want of a win, none merely for the interval; the last read,
+      // empty, ends the round without a signal
+      assertEquals(List.of(), database.candidates);
+      assertEquals(database.pages.size() - 2, signals.size() - 1);
       for (ClusterObserver.PickUpSignal held : signals.subList(1, signals.size())) {
         assertEquals(ClusterObserver.PickUpSignal.Kind.HINT_SKIPPED_NO_WIN, held.kind());
       }
       // A poll round may hint again
+      database.candidates(12, i -> DUE);
       executor.pickUp(() -> NODE);
       database.failAcquisitions();
       assertEquals(2, executor.pickUpRounds());
       assertEquals(2, hints.get());
-    }
-
-    /**
-     * Once the cursor's budget is spent, the rest of the last read is tried in batches without another query, and only
-     * then the next page is read. Each batch is reported with what it tried.
-     */
-    @Test
-    void adaptiveDrainsTheLastReadInBatchesOnceTheBudgetIsSpent() {
-      database.candidates(12, i -> DUE.plusSeconds(i));
-      List<Candidate> original = database.candidates;
-      long[] key = {100};
-      // A new, earlier Flow on every read: the page is never used up by reading it again
-      database.onPage = () -> {
-        List<Candidate> changing = new ArrayList<>();
-        changing.add(new Candidate(++key[0], DUE.minusSeconds(key[0])));
-        changing.addAll(original);
-        database.candidates = changing;
-      };
-      ClusterExecutor executor = start(builder(50, 8).shufflePickUpPage(shuffle)
-          .adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(0, 4), 0));
-      executor.pickUp(() -> NODE);
-      // Batches of ceil(8 / 4) = 2: four reads at the cursor make 8 attempts, the page's worth
-      for (int i = 0; i < 8; i++) {
-        database.failAcquisition(0);
-      }
-      assertEquals(List.of("first", "first", "first", "first"), database.pages);
-      // The last read's 3 left, in batches of 2 and 1, still without a query
-      for (int i = 0; i < 2; i++) {
-        database.failAcquisition(0);
-        assertEquals(4, database.pages.size());
-      }
-      // Only as the last of them ends, the page after it
-      database.failAcquisition(0);
-      assertEquals("after 7", database.pages.get(4));
-      List<ClusterObserver.PickUpBatch> batches = observer.of(ClusterObserver.PickUpBatch.class);
-      assertEquals(6, batches.size());
-      List<ClusterObserver.CandidatesRead.Kind> reads = new ArrayList<>();
-      for (ClusterObserver.PickUpBatch batch : batches) {
-        reads.add(batch.read());
-        assertEquals(2, batch.planned());
-        assertEquals(0, batch.acquired());
-      }
-      assertEquals(
-          Arrays.asList(FIRST, REFRESH, REFRESH, REFRESH, null, null), reads);
-      assertEquals(List.of(2, 2, 2, 2, 2, 1), batches.stream().map(ClusterObserver.PickUpBatch::attempted).toList());
-      assertEquals(List.of(8, 8, 8, 8, 0, 0), batches.stream().map(ClusterObserver.PickUpBatch::visible).toList());
-      database.failAcquisitions();
-      assertEquals(1, executor.pickUpRounds());
     }
 
     /** A round that stopped full but acquired nothing, as others took the room, doesn't wait to go on. */
@@ -1038,10 +1376,12 @@ public class PickUpTest {
     void adaptiveReportsNoHintsWhenThePeersDeliverNone() {
       database.candidates(12, i -> DUE);
       spaceReadsApart();
+      triedAreTaken();
       ClusterExecutor executor = start(builder(100, 8).shufflePickUpPage(shuffle)
           .adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(0, 4), 0));
       executor.pickUp(() -> NODE);
       database.failAcquisitions();
+      database.candidates(12, i -> DUE);
       executor.pickUp(() -> NODE);
       database.failAcquisitions();
       assertEquals(2, executor.pickUpRounds());
@@ -1066,6 +1406,7 @@ public class PickUpTest {
         }
       };
       database.candidates(3, i -> DUE);
+      triedAreTaken();
       ClusterExecutor executor = start(builder(100, 8).adaptivePickUp(alone));
       executor.pickUp(() -> NODE);
       database.failAcquisitions();
@@ -1237,9 +1578,12 @@ public class PickUpTest {
           IntStream.range(0, count).mapToObj(i -> new Candidate(i + 1, due.apply(i))).collect(Collectors.toList());
     }
 
-    /** All of them, and those started as they end. */
+    /** All of them, and those started as they end: a round that doesn't end so fails the test, rather than hang. */
     void failAcquisitions() {
-      while (!checkouts.isEmpty()) {
+      for (int failed = 0; !checkouts.isEmpty(); failed++) {
+        if (failed == 100_000) {
+          throw new AssertionError("Acquisitions keep starting: the round doesn't end");
+        }
         failAcquisition(0);
       }
     }

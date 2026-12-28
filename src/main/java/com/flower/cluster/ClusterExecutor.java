@@ -1038,13 +1038,22 @@ public final class ClusterExecutor {
    * more, it's read again, from where it started: those left are in it again, but for the Flows taken since, and with
    * those that became due.
    *
-   * <p>A key tried is left out of the reads after it for as long as it's in every one of them: one lost to a
-   * transaction that hasn't committed yet still looks free. Once a read doesn't have it, it's forgotten, so what's
-   * remembered is never more than a page (FIX-09). If it comes back, it may be tried again; that's no progress.
+   * <p>With {@link Builder#refreshCandidatesAfter}, a key tried is left out of the reads after it for as long as it's
+   * in every one of them: one lost to a transaction that hasn't committed yet still looks free. Once a read doesn't
+   * have it, it's forgotten, so what's remembered is never more than a page (FIX-09). If it comes back, it may be tried
+   * again; that's no progress.
    *
-   * <p>So that the round moves on, whatever comes and goes: once {@link #pickUpPageSize} candidates were tried since
-   * the round reached its cursor, reads again included, the page as last read is used up without reading it again,
-   * and the next is read after its last row. Then the count starts over.
+   * <p>With {@link Builder#refreshCandidatesAfter}, so that the round moves on, whatever comes and goes: once {@link
+   * #pickUpPageSize} candidates were tried since the round reached its cursor, reads again included, the page as last
+   * read is used up without reading it again, and the next is read after its last row. Then the count starts over.
+   *
+   * <p>Adaptive pick-up has neither the count nor the keys: each read is all there is to choose from. A Flow tried
+   * and not acquired may be tried again as soon as a read has it, as any other: whether the next batch takes it
+   * depends on where it falls in the segments, and on the shuffle. Each batch settles, and the page is read
+   * again from the same cursor after every batch that attempted an acquisition. A read with nothing to attempt, none
+   * there or every one skipped here, is followed by the page after it, if there may be one; otherwise the round ends.
+   * It ends too once capacity is full, at shutdown, or with the node. Acquisitions that keep failing on Flows that
+   * stay in the reads keep it reading, one query a batch, for as long as that lasts.
    *
    * <p>Used by one thread at a time, as {@link AcquisitionWindow} does.
    */
@@ -1058,11 +1067,14 @@ public final class ClusterExecutor {
     @Nullable private Row next;
     /** How many of the page's were tried, since it was last read. */
     private int attempts;
-    /** How many were tried since the round reached its cursor ({@link #before}), in every read from it. */
+    /**
+     * With {@link Builder#refreshCandidatesAfter}: how many were tried since the round reached its cursor ({@link
+     * #before}), in every read from it. Not counted for adaptive pick-up, which has no limit on it.
+     */
     private int attemptsAtCursor;
     /**
-     * The keys tried in this round that are in every read since: at most a page. Kept only if pages are read again;
-     * otherwise always empty.
+     * The keys tried in this round that are in every read since: at most a page. Kept only with {@link
+     * Builder#refreshCandidatesAfter}; otherwise, adaptive pick-up included, always empty.
      */
     private Set<Long> tried = new HashSet<>();
 
@@ -1086,7 +1098,9 @@ public final class ClusterExecutor {
     Future<Iterator<Row>> nextPage(int remaining) {
       endBatch();
       Page current = page;
-      if (current != null && !hasLeft()) {
+      // Adaptive: a batch that attempted any reads its cursor again, even with its read used up; only a read with
+      // nothing attempted, none there or all skipped here, moves on, or ends the round
+      if (current != null && !hasLeft() && (adaptivePeers == null || attempts == 0)) {
         if (!current.mayHaveNext()) {
           return null;
         }
@@ -1094,13 +1108,6 @@ public final class ClusterExecutor {
         attemptsAtCursor = 0;
       }
       Kind kind = current == null ? Kind.FIRST : before == current ? Kind.NEXT : Kind.REFRESH;
-      if (adaptivePeers != null && kind == Kind.REFRESH && attemptsAtCursor >= pickUpPageSize) {
-        // FIX-09: drain the last result without another query, still settling between batches.
-        attempts = 0;
-        batchLimit = Math.min(batchLimit, remaining);
-        startBatch(null, 0);
-        return Future.succeededFuture(this);
-      }
       PickUpPeers.Position position = adaptivePeers == null ? null : position(adaptivePeers);
       return readPage(before, kind, position)
           .map(
@@ -1126,15 +1133,15 @@ public final class ClusterExecutor {
               });
     }
 
-    private void startBatch(@Nullable Kind read, int visible) {
+    private void startBatch(Kind read, int visible) {
       if (observer.enabled()) {
-        batch = new BatchTracking(read, visible, batchLimit, attemptsAtCursor, acquisitions.get());
+        batch = new BatchTracking(read, visible, batchLimit, acquisitions.get());
       }
     }
 
     /**
      * Reports the batch, if one is open. Adaptive batches settle before the next read, and rounds don't overlap, so
-     * the acquisitions committed meanwhile are the batch's own.
+     * the acquisitions committed meanwhile are the batch's own; so are the attempts since the read.
      */
     void endBatch() {
       BatchTracking ended = batch;
@@ -1145,9 +1152,9 @@ public final class ClusterExecutor {
       ClusterObserver.PickUpBatch event =
           new ClusterObserver.PickUpBatch(
               ended.read,
-              ended.read == null ? 0 : ended.visible,
+              ended.visible,
               ended.planned,
-              attemptsAtCursor - ended.attemptsAtCursorBefore,
+              attempts,
               (int) (acquisitions.get() - ended.acquisitionsBefore));
       observer.call("onPickUpBatch", o -> o.onPickUpBatch(event));
     }
@@ -1201,7 +1208,7 @@ public final class ClusterExecutor {
     /** {@code row} is being tried, rather than skipped. */
     void attempted(Row row) {
       attempts++;
-      if (adaptivePeers != null || refreshCandidatesAfter != Builder.NO_REFRESH) {
+      if (refreshCandidatesAfter != Builder.NO_REFRESH) {
         attemptsAtCursor++;
         tried.add(row.getLong("flow_key"));
         peakRemembered.accumulateAndGet(tried.size(), Math::max);
@@ -1225,8 +1232,9 @@ public final class ClusterExecutor {
 
     @Override
     public boolean hasNext() {
-      // Once the cursor's budget is spent, the page is used up as last read: no more reading it again
-      return (attempts < batchLimit || (adaptivePeers == null && attemptsAtCursor >= pickUpPageSize))
+      // With refreshCandidatesAfter, once the cursor's budget is spent, the page is used up as last read; adaptive
+      // pick-up never counts one, and reads again after every batch
+      return (attempts < batchLimit || attemptsAtCursor >= pickUpPageSize)
           && hasLeft();
     }
 
@@ -1253,8 +1261,7 @@ public final class ClusterExecutor {
   }
 
   /** An adaptive batch's figures at its start, for its {@link ClusterObserver.PickUpBatch}. */
-  private record BatchTracking(
-      @Nullable Kind read, int visible, int planned, int attemptsAtCursorBefore, long acquisitionsBefore) {}
+  private record BatchTracking(Kind read, int visible, int planned, long acquisitionsBefore) {}
 
   /** A page of candidates, in the order to try them in, and where it ended, as read. */
   private static final class Page {
@@ -2051,6 +2058,13 @@ public final class ClusterExecutor {
      * Try up to ceil(visible rows / (participants − offset)) per batch, within remaining capacity. Prefer
      * this executor's slice before the rest of the page. Wait for each batch to settle before refreshing.
      * Peer hints are sent at most once per 100 ms when reads find work. The offset must be finite and below one.
+     *
+     * <p>Each read is all there is to choose from: nothing tried is remembered across reads, so a Flow not acquired is
+     * eligible again whenever a read has it; whether a batch takes it depends on segment order and the shuffle. The page is read again from the same cursor after every batch that attempted
+     * an acquisition, with no limit on how often or on how many are tried from one cursor. A read with nothing to
+     * attempt, none there or every one skipped here, is followed by the page after it, or ends the round. It also ends
+     * once capacity is full. Flows that stay in the reads and keep failing to be acquired keep the round reading, one
+     * query a batch.
      */
     public Builder adaptivePickUp(PickUpPeers peers, double offset) {
       if (!Double.isFinite(offset) || offset >= 1) {

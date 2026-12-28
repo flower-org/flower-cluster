@@ -17,7 +17,7 @@ Call `setExecutors` again when the roster changes. The group skips instances tha
 
 Across JVMs, `PickUpPeers.EPHEMRA` ranks the current instance among all node IDs in the last voter snapshot. It is a restricted implementation: it counts instances serving other Flow types, and stale instances until they are deleted, which shrinks batches. A missing snapshot, including on every non-voter, gives a single participant, which tries up to 67 of 100 rows from the front. Use it only for voting executors serving the same Flow types. Use `LocalPickUpGroup` for benchmarks. Explicit acquisition groups, counting the executors that compete for the same work whether or not they vote, are a separate task. For mixed groups supply a nonblocking `PickUpPeers` that returns a position among eligible executors. The Ephemra adapter does not deliver network notifications. A custom transport can implement `notifyOthers` and call `requestPickUp()` at the receiver.
 
-Each page uses one position for both segment order and batch size. With shuffling off, the preferred segment still goes first, with SQL order preserved within it and the remainder. The cursor always uses the original SQL order. A worker waits for all outstanding attempts before refreshing, and drains the current page without refreshing once the FIX-09 budget runs out. The budget is checked between batches, so a cursor can take up to a page plus one batch of attempts before that. A round that acquired something and ended at capacity requests another round as capacity returns, even without an observer. So does any round that finds the executor full. A worker can drain the queue alone.
+Each page uses one position for both segment order and batch size. With shuffling off, the preferred segment still goes first, with SQL order preserved within it and the remainder. The cursor always uses the original SQL order. A worker waits for all outstanding attempts before refreshing, then reads again from the same cursor, with no limit on attempts per cursor and nothing remembered from earlier reads: see [the cursor budget, retired](#cursor-budget-retired). It reads the page after only once a batch got through its whole read. A round that acquired something and ended at capacity requests another round as capacity returns, even without an observer. So does any round that finds the executor full. A worker can drain the queue alone.
 
 The first measurements below used a scratch build. The port uses a membership view instead of hard-coded ranks, and guards against repeated hints on unclaimable pages. That guard was not part of the scratch build. Measurements from [the integrated build](#integrated-adaptive-pick-up-27-december-2026) on used the port. With `FLOWER_BENCHMARK_ADAPTIVE_OFFSET` set, the benchmark notifies all executors on submission by default, so set `FLOWER_BENCHMARK_NOTIFY` explicitly in control runs. A nonempty read can notify peers at most every 100 ms. Another notification requires a local win since the last one, a poll round, or a round whose first page was empty. The database still decides ownership.
 
@@ -65,7 +65,7 @@ Treat a wake-up as a request to drain available work. A limited round already re
 
 Prefer the local segment first. If it is empty, try other segments before concluding the queue is dry. While fresh reads still show work, test periodically sending a new hint to involve peers that missed earlier packets. Coalesce sends, use a cooldown with jitter and stop on exhaustion. Receiving a hint alone cannot justify generating another. Compare one initial fan-out with ongoing bounded gossip. Count packets, redundant queries and the delay before idle peers join.
 
-* While there is capacity and evidence of work, schedule the next batch or round immediately. Keep rounds single-file per executor, yield between rounds and preserve the cursor budget.
+* While there is capacity and evidence of work, schedule the next batch or round immediately. Keep rounds single-file per executor and yield between rounds.
 * If full, remember the pending drain and resume when capacity returns. Coalesce simultaneous completions. Avoid repeatedly querying while full.
 * Stop on exhaustion. Preserve hints that race with the last empty read. Bound consecutive rounds without a win and back off on contention or errors. A page of stale keys must never create a busy loop. Stop on shutdown or loss of the current node.
 * Compare drain time and inter-round gaps with polling alone and with one ordinary requested round. Include bursts exceeding total capacity, a miss by all but one peer, concurrent arrivals and a long-lived locked front page. Measure candidate reads, pool waits, fairness and idle CPU after the burst.
@@ -92,7 +92,7 @@ The unrestricted path (`pickUpAtOnce`) spends the round's free slots once, then 
 
 The pause in replacements may give peers time to acquire work. The next round also gets a fresher page. Measure distribution directly using each executor's wins, the busiest-to-quietest gap and the split over short intervals. A low fraction of wins can simply mean attempts against already finished Flows. Compare an explicit limit of 50 with unrestricted at 50 running slots, then isolate the effect of re-reading a page from the effect of pausing. Record actual peak claims, time between rounds, attempts per round and the age of candidates. Check whether continuous draining weakens this effect.
 
-For an experimental batch, let F be the visible page size, E the number of eligible live executors including this one, and R the remaining capacity. Try at most `min(R, F, ceil(F / (max(1, E) - offset)))` eligible candidates. The original trial used **+0.5**. The opt-in implementation uses **−0.5** after the offset comparison below. Call the tunable offset k. Keep k below 1 so the denominator stays positive for one executor. Negative values deliberately reduce the batch size. With four executors and room for 50, a full page of 100 gives 29 attempts before reconsidering the page. A separate limit of four would allow only four outstanding at once. Keep the FIX-09 cursor budget. The earlier scratch trial used a known E of four and allowed the full batch concurrently. It did not test live membership estimates, the best offset or serial batches.
+For an experimental batch, let F be the visible page size, E the number of eligible live executors including this one, and R the remaining capacity. Try at most `min(R, F, ceil(F / (max(1, E) - offset)))` eligible candidates. The original trial used **+0.5**. The opt-in implementation uses **−0.5** after the offset comparison below. Call the tunable offset k. Keep k below 1 so the denominator stays positive for one executor. Negative values deliberately reduce the batch size. With four executors and room for 50, a full page of 100 gives 29 attempts before reconsidering the page. A separate limit of four would allow only four outstanding at once. The cursor budget and attempted-key memory were later [retired](#cursor-budget-retired) for adaptive pick-up. The earlier scratch trial used a known E of four and allowed the full batch concurrently. It did not test live membership estimates, the best offset or serial batches.
 
 For a separate sensitivity test sweep k through −0.5, 0 and +0.5 with the same participant count, concurrency and page policy. Disable the proposed minimum batch size for this test. With E = 4 and F = 100 the respective batches are 23, 25 and 29. Even with disjoint choices, four batches of 23 leave at least eight rows for another iteration. Check whether smaller batches improve responsiveness enough to justify extra reads. A single visible candidate still gets one attempt at negative k.
 
@@ -108,21 +108,151 @@ Test a floor of **10 attempts per batch** before refreshing. Keep the number of 
 
     min(R, F, max(minBatch, ceil(F / (max(1, E) - offset))))
 
-Stop earlier if eligible candidates run out. Respect shutdown, membership loss and the FIX-09 cursor budget. With the same stale count of three and offset 0.5, a floor of 10 reduces nine ideal batches to six, leaving 60, 36, 21, 11, 1 and 0. With four active executors and 20 visible Flows it also raises the attempts per worker from 6 to 10, potentially duplicating work.
+Stop earlier if eligible candidates run out. Respect shutdown and membership loss. With the same stale count of three and offset 0.5, a floor of 10 reduces nine ideal batches to six, leaving 60, 36, 21, 11, 1 and 0. With four active executors and 20 visible Flows it also raises the attempts per worker from 6 to 10, potentially duplicating work.
 
 Compare no floor, a fixed floor of 10 and a conditional floor after a refresh suggests peers are making little progress. For the conditional variant, compare previously visible unclaimed keys across reads after accounting for local wins. Treat that signal as a heuristic because pages shift. Hold concurrency and offset constant. Measure reads, stale claims, save waits and time to finish the last few Flows with healthy peers and stale membership.
 
-### After the cursor budget is spent
+### Cursor budget retired
 
-The current adaptive build keeps FIX-09's rule: once a cursor has had a page's worth of attempts, the rest of the last read is tried without another query. In adaptive order that rest is mostly other executors' preferred segments, which they may be claiming at the same time. Lost claims return capacity, so this can happen even when a page is larger than an executor's capacity. Keep the current behavior until measured. Compare:
+Adaptive pick-up has one algorithm, with no cursor budget, no memory of attempted keys across reads, no draining of a stale read and no strategies:
 
-| Strategy | After the budget is spent |
-|---|---|
-| A, current | Try the rest of the last read |
-| B | Move to the next page, skipping the rest |
-| C | Read the page once more, then try it without further reads |
+1. Read the candidates from the database.
+2. Order the page: this executor's preferred segment first, the segment and the rest each shuffled if shuffling is on.
+3. Try the adaptive batch, `min(R, F, ceil(F / (E − k)))`, within the limit on simultaneous claims.
+4. Wait for the batch to settle.
+5. Read again from the same cursor, and repeat until capacity is full or there's no eligible work.
 
-Skipping can starve Flows: under continuous load a new round starting from the front doesn't guarantee that skipped Flows get another chance. Test capacities of 50, 200 and 1,000 per executor, with a fixed backlog and a continuously replenished one. Measure losses per win, acquisition latency, the age of the oldest waiting Flow and throughput. `DRAIN` batches count the attempts made under the current fallback and what they win. They do not count a budget reached with nothing left to try, or reached as the round ended at capacity, so zero `DRAIN` batches show that the fallback made no attempts, not that the budget was never reached. The [integrated run at capacity 50](#integrated-adaptive-pick-up-27-december-2026) had none. Larger capacities remain untested. Strategies B and C need code changes, which wait for this comparison's design.
+Each read is authoritative: a Flow whose acquisition failed is eligible again, at once, whenever a later read returns it. Whether a batch actually selects it depends, like any candidate, on where it falls in the segments and on the shuffle. The reference case is rank 0 of three, k = −0.5, five claims and shuffling off, where ✓ is a win and ✗ a loss:
+
+```
+LOAD     [01 02 03 | 04 05 06 | 07 08 09]   ATTEMPT [01 02 03]  ✓ ✓ ✓
+RELOAD   [11 12 13 | 14 15 16 | 17 18 19]   ATTEMPT [11 12 13]  ✓ ✓ ✗
+RELOAD   [13 16 20 | 21 22 23 | 24 25 26]   ATTEMPT [13 16 20]
+RELOAD   [22 30 31 | 32 33 34 | 35 36 37]   ATTEMPT [22 30 31]
+```
+
+Flow 13 is attempted again at the third read because it falls in rank 0's segment. Had it fallen in another executor's segment, rank 0 would leave it to that executor, unless its batch spilled over. How many were tried at one cursor doesn't matter. `PickUpTest.adaptiveReferenceExampleTriesALostFlowAgain` reproduces this case, and fails if attempted-key suppression is restored. A one-Flow variant, `LOAD [13]`, `ATTEMPT [13]` ✗, `RELOAD [13]`, is `adaptiveReadsAgainAfterABatchThatUsedUpItsRead`, and against a database `ClusterExecutorIT.adaptivePickUpReadsAgainAfterTheOnlyFlowsAcquisitionFailed`.
+
+**When the round moves on or ends.**
+- A batch that attempted at least one acquisition is followed by a read at the same cursor, even if it used up its read. A single Flow whose acquisition failed is therefore read and tried again in the same round, not at the next poll or notification.
+- A read with no candidates ends the round.
+- A read whose every candidate was skipped locally, without an attempt, is followed by the page after it if the read was full; otherwise it ends the round. Skipped candidates include Flows reserved here and those in the unresumable backoff. A read of such Flows is never read again in a loop.
+- The round also ends at capacity, at shutdown and when membership is lost.
+
+**What stays.** Batch sizes, segment order and shuffling, the limit of five claims, settling, gossip, notifications, resumption at capacity, local reservations, the unresumable-Flow backoff, ownership fencing, and the stops at shutdown and membership loss. Non-adaptive pick-up with `refreshCandidatesAfter` keeps FIX-09's budget and its memory of attempted keys unchanged. Adaptive pick-up remembers nothing across reads, so `peakRemembered` stays zero.
+
+**Persistent failures.** Flows that stay in the reads and keep failing to be acquired are tried again at every read. This happens under contention that keeps winning against this executor, or a database problem that fails acquisitions while reads succeed. The round then keeps reading, one query and one batch at a time, as fast as the database answers. There's no delay, no retry limit and no other budget. Peer hints are held back after the first read without a win, so peers aren't woken by it. Shutdown, membership loss and full capacity still end the round. Unit tests cover these cases: 20 reads retrying the same three Flows; shutdown, membership loss and capacity during such a run; and Flows leaving and coming back. What this cost in one run is [measured below](#persistent-failures-27-december-2026). A problem found there comes back for discussion, not a new threshold.
+
+**Measured once.** One screening of this algorithm is [recorded below](#simplified-algorithm-27-december-2026). Every other result in this file is from the budgeted implementation, either FIX-09's built-in rule, called A below, or the strategies screened against it.
+
+#### Budget screening, 27 December 2026
+
+Before the decision, a 12-run screening compared three behaviors after a cursor's budget was spent:
+
+- **A**, the built-in rule, tried the rest of the last read in batches without a query.
+- **B** skipped the rest and read the page after it.
+- **C** read the page once more, then drained that read.
+
+Setup: four executors in one JVM, 20 connections each, shuffled pages of 100, five claims, k = −0.5, 1 s polls and peer hints. Capacity was 200 per executor with 5,000 Flows, or 1,000 with 10,000. Workloads were immediate arrivals with notify-all, or a fixed backlog without notifications. MariaDB 11.4.5 ran in Podman. There was one trial per cell, each in a fresh JVM with fresh tables.
+
+All 90,000 Flows finished, with 270,000 committed Transitions and 360,000 checkpoints. There were no replays, membership losses, unknown outcomes or discarded connections. The artifacts are in `build/benchmark/fix10b-budget/` (`report.md`, `details.csv`, `checks.csv`).
+
+Column notes:
+- **Gap** is the difference between the most and fewest wins of any executor.
+- **Lost per win** counts unsuccessful claims per acquisition.
+- **Start** runs from eligibility to step a.
+- **Fallbacks** counts cursors whose budget was spent with rows of the last read untried.
+
+| Run | Workload | Slots | Gap | Lost per win | Transitions/s | Start p99 s | Max s | Fallbacks | Untried rows |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1A | immediate | 200 | 267 | 0.51 | 316.1 | 31.17 | 31.76 | 32 | 2,459 |
+| 1B | immediate | 200 | 115 | 0.21 | 312.4 | 28.77 | 29.38 | 44 | 3,423 |
+| 1C | immediate | 200 | 92 | 0.48 | 292.4 | 32.51 | 33.05 | 29 | 2,187 |
+| 2A | backlog | 200 | 300 | 0.49 | 350.6 | 42.28 | 42.71 | 33 | 2,564 |
+| 2B | backlog | 200 | 126 | 0.14 | 364.5 | 40.58 | 41.08 | 35 | 2,682 |
+| 2C | backlog | 200 | 64 | 0.44 | 342.8 | 43.05 | 43.57 | 28 | 2,137 |
+| 3A | immediate | 1,000 | 174 | 0.63 | 299.1 | 66.70 | 67.78 | 82 | 6,314 |
+| 3B | immediate | 1,000 | 378 | 0.27 | 311.7 | 60.26 | 63.97 | 105 | 8,034 |
+| 3C | immediate | 1,000 | 259 | 0.54 | 301.6 | 64.41 | 65.41 | 74 | 5,652 |
+| 4A | backlog | 1,000 | 121 | 0.64 | 335.2 | 88.54 | 89.36 | 84 | 6,450 |
+| 4B | backlog | 1,000 | 460 | 0.24 | 365.7 | 81.19 | 81.91 | 102 | 7,858 |
+| 4C | backlog | 1,000 | 83 | 0.58 | 328.2 | 90.32 | 91.29 | 72 | 5,486 |
+
+The runs executed in the order 1A, 1B, 1C, 2B, 2C, 2A, 3C, 3A, 3B, 4A, 4C, 4B.
+
+What it showed:
+- **The budget was spent in every run**, 720 times in all, unlike the earlier runs in this file, which made no `DRAIN` attempts.
+- **Draining a stale read won little.** A's and C's drained batches won 4,920 of 31,637 attempts. C's first batch after its fresh read won 4,029 of 4,474.
+- **B lost the fewest claims in every cell.** It had the highest throughput in three of four cells and the shortest maximum wait in all four. However, in 3B the oldest waiting eligibility timestamp stayed at about 19.58 s from 54.0 s to 83.1 s, while 3,468 others started. Skipping can pass work over.
+- **C split work most evenly in three of four cells**, with fewer lost claims than A in all four. A was faster than C in three.
+
+Limitations:
+- There was one trial per cell, on a shared host, so repeatability isn't established.
+- Runs went in the order listed, so order effects aren't controlled.
+- The waiting samples are 100 ms groups by reconstructed eligibility time. They can't identify an individual skipped Flow.
+- In 2C, the individual acquisition events total 7,199 attempts against 7,184 in the batch reports. All 5,000 wins agree; the 15 missing are losses. That run's batch totals are provisional. A possible cause is the observer window closing before a final losing batch settled, which is unverified.
+
+**Why the budget was retired.** The screening compared ways of leaving a cursor once a count was reached. The intended algorithm has no such count. A fresh read is authoritative, and draining a stale read mostly lost. The budget, A/B/C, their package-private setting, `FLOWER_BENCHMARK_BUDGET_STRATEGY`, the `BUDGET_SPENT` signal, and the `afterBudget` and `DRAIN` batch figures were removed. Attempted-key memory was removed from adaptive pick-up too. Each `PickUpBatch` now has its own read. The waiting-Flow timeline added for the screening stays.
+
+#### Simplified algorithm, 27 December 2026
+
+S below is the algorithm above, measured with the screening's settings in a later session: four executors, shuffled pages of 100, five claims, k = −0.5, 1 s polls and peer hints, on MariaDB 11.4.5. There was one pass per cell. Runs 1 and 3 are immediate arrivals with notify-all; runs 2 and 4 are fixed backlogs without notifications. Capacity was 200 per executor with 5,000 Flows for runs 1 and 2, and 1,000 with 10,000 Flows for runs 3 and 4. The artifacts are in `build/benchmark/fix10b-simplified/`.
+
+| Run | Wins by executor | Gap | Moves | Lost claims | Won % | Reads | Transitions/s | Start p50 s | Start p99 s | DB CPU ms/Flow | JVM CPU ms/Flow |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1S | 1,227 / 1,210 / 1,247 / 1,316 | 106 | 66 | 688 | 87.90 | 285 | 335.7 | 14.15 | 26.87 | 4.70 | 10.81 |
+| 2S | 1,244 / 1,168 / 1,252 / 1,336 | 168 | 88 | 743 | 87.06 | 284 | 360.2 | 20.22 | 41.12 | 4.30 | 8.70 |
+| 3S | 2,409 / 2,365 / 2,563 / 2,663 | 298 | 226 | 1,077 | 90.28 | 514 | 326.3 | 31.01 | 53.09 | 4.83 | 8.48 |
+| 4S | 2,374 / 2,391 / 2,579 / 2,656 | 282 | 235 | 1,049 | 90.51 | 502 | 385.0 | 38.26 | 77.01 | 4.10 | 6.05 |
+
+Summed over the same four cells:
+
+| Behavior | Lost claims | Candidate reads | Moves |
+|---|---:|---:|---:|
+| A | 17,745 | 1,443 | 573 |
+| B | 6,785 | 1,765 | 757 |
+| C | 15,787 | 1,462 | 327 |
+| S | 3,557 | 1,585 | 615 |
+
+What it showed:
+- **Fewer lost claims and higher throughput than A and C in every cell.** Against C, S made 123 more candidate reads and 12,230 fewer unsuccessful acquisition transactions. B was faster than S in one cell, the backlog at capacity 200: 364.5 against 360.2.
+- **Nothing was passed over for long.** The longest stretch with an unchanged oldest eligibility time after submissions ended was 1.8 s, with 231 other starts, in 3S. In 3B it was 29.1 s with 3,468. That's no upper bound on waiting.
+- **Distribution is the weak point.** C had the smaller gap in all four cells.
+  - Executor 3 led every run, with 26.3% to 26.7% of the wins, and lost only 44 to 71 claims a run, a win rate of 94.9% to 98.4%.
+  - Executors 0 and 1 lost 194 to 452 claims a run, winning 80.3% to 86.5%.
+  - Ranks stayed fixed, so this is the seat as much as the executor. An earlier [rank rotation](#rank-rotation-27-december-2026) also found seat effects.
+- **Correctness.** All 30,000 Flows finished, with 90,000 Transitions and 120,000 checkpoints. There were no replays, membership losses, abandoned heartbeats, unknown outcomes, discarded connections or failed acquisitions, and every batch counter reconciled with the acquisition events.
+
+**Decision: v1 is frozen.** The seat advantage is accepted. Any rule that gives executors different parts of the page gives one seat the part where new Flows arrive. Here it was small: shares of 23.8% to 26.6% in these runs, an observation rather than a guaranteed bound. `maxRunning` caps how many Flows one executor runs at once, not how uneven the shares get over a run. The cost that matters, lost claims, is already low. There's no further tuning of the algorithm: no key-based classes, rank rotation, changes to segment rounding or fallback shuffling, thresholds or delays. The planned persistent-failure run is informational only.
+
+Limitations:
+- A, B and C come from a different session. With one pass per cell, small differences in throughput aren't conclusive.
+- S removed both the budget and attempted-key memory at once, so these runs can't attribute the gain to either.
+- No persistent acquisition failure was injected, so that risk is still unmeasured.
+
+#### Persistent failures, 27 December 2026
+
+This run is for information only; v1 stays frozen. It used matched pairs of runs in one session, H for healthy and F for failing, in the order 1H, 1F, 2F, 2H, on MariaDB 11.4.5. Setup: four executors, each with 200 slots, 20 connections and five claims; k = −0.5, shuffled pages of 100, 1 s polls and hints on. All 5,000 Flows were due together, with no creator notifications.
+
+In F, every acquisition of the first 50 Flows failed at the pool checkout, without sending SQL, for the first 30 s after the due time. Those 50 sat near the front of the backlog. The healthy figures exclude them in both arms. The artifacts are in `build/benchmark/fix10b-persistent/`.
+
+The first 30 s, averaged over each pair:
+
+| | Candidate reads | Attempts | Healthy Transitions/s | DB CPU s | JVM CPU s |
+|---|---:|---:|---:|---:|---:|
+| Healthy | 200 | 4,225.5 | 365.30 | 15.28 | 37.73 |
+| Failing | 4,340 | 99,480.5 | 337.05 (−7.7%) | 23.98 | 40.38 |
+
+What it showed:
+- **Two executors did no useful work.** The 50 failing Flows filled the preferred segments of ranks 0 and 1, about 25 rows each. For the whole 30 s those two retried them, about 47,000 to 49,000 attempts each, and started no healthy Flow in 1F and one in 2F. Their batches of 23 never got past their own segments, so they never spilled into healthy work. Ranks 2 and 3 carried the load. The total fell only 7.7% because the run had spare capacity, not because the failing executors stayed productive.
+- **Recovery was quick.** Every failing Flow finished within 2.22 s (1F) and 2.02 s (2F) of the failures stopping.
+- **Correctness held.** All 20,000 Flows finished, with 60,000 Transitions and 80,000 checkpoints, after 191,783 injected failures. There were no replays, membership losses, abandoned heartbeats, unknown outcomes or discarded connections, and the batch counts reconciled.
+
+Limitations:
+- Two pairs on a shared host.
+- The failures were instant checkout failures concentrated at the front of the backlog. This run doesn't estimate how often failures happen in production, or what network timeouts or lock waits would cost.
+
+This is tracked as a separate reliability follow-up: failing Flows that stay in an executor's preferred segment can occupy that executor entirely.
 
 ## Proposed local tuning tool
 
@@ -288,7 +418,7 @@ With round-robin notification (`FLOWER_BENCHMARK_NOTIFY=one`), 3,000 submissions
 
 D against E isolates gossip's ability to bring sleeping executors into the work. B against C shows what remains when rotation already spreads the wake-ups, and A is the current reference. Keep all other settings as above, rotate arm order across blocks and record per-executor time to first acquisition alongside throughput, losses, start p99, checkout waits and CPU. Arms D and E use `FLOWER_BENCHMARK_NOTIFY=fixed`, which notifies bench-0 on every submission. Set `FLOWER_BENCHMARK_PEER_HINTS` to `0` or `1` per arm, and use k = −0.5, five simultaneous claims and `FLOWER_BENCHMARK_POLL_MILLIS=1000` throughout. Each executor's `pick-up:` line reports its first acquisition after the window's start, attempts, wins and losses, empty reads, and the submission notifications and peer wake-ups it received. Together these separate propagation speed, distribution of work and contention.
 
-The [large-capacity comparison](#after-the-cursor-budget-is-spent) of strategies A, B and C after a spent cursor budget follows separately.
+The large-capacity comparison of strategies A, B and C after a spent cursor budget is [recorded with the budget's retirement](#budget-screening-27-december-2026).
 
 ### Gossip and notification recipients, 27 December 2026
 
@@ -416,7 +546,7 @@ Two of the size-10 D runs had a single burst that all four joined, and the third
 
 **Caveats.** With only 30 or six bursts per run, a run's p99 at sizes 100 and 500 is its slowest burst, usually the first. `uniformity.csv` gives first-burst and later-burst drains separately: at size 100 the first burst took 1.68–1.76 s and later ones about 0.85–0.88 s. Throughput reported over a whole run can exceed 50 Flows/s, because the last burst ends before its interval would. The arrival schedule is regular: irregular arrivals and recorded traces remain to test.
 
-**Correctness.** With the rank rotation below, 48 runs completed 144,000 Flows with 432,000 committed Transitions and 576,000 checkpoints. Every Flow of the 4,032 bursts was attributed to an executor. The 10,657 broadcasts and their 31,971 wake-ups reconciled with the observers' totals, and every run's batch attempts and wins with its acquisitions. There were no replays, membership losses, abandoned heartbeats, unknown outcomes, discarded connections or acquisition errors. No NEXT reads or DRAIN attempts occurred, so the [cursor-budget question](#after-the-cursor-budget-is-spent) is still open.
+**Correctness.** With the rank rotation below, 48 runs completed 144,000 Flows with 432,000 committed Transitions and 576,000 checkpoints. Every Flow of the 4,032 bursts was attributed to an executor. The 10,657 broadcasts and their 31,971 wake-ups reconciled with the observers' totals, and every run's batch attempts and wins with its acquisitions. There were no replays, membership losses, abandoned heartbeats, unknown outcomes, discarded connections or acquisition errors. No NEXT reads or DRAIN attempts occurred, so the cursor-budget question was open then; the budget has since been [retired](#cursor-budget-retired).
 
 ### Rank rotation, 27 December 2026
 
@@ -471,4 +601,4 @@ export FLOWER_BENCHMARK_WORKLOAD=burst FLOWER_BENCHMARK_NOTIFY=all FLOWER_BENCHM
 
 Rotating ranks in production, a runtime gossip switch and synchronized clocks are not needed.
 
-Next: that burst arm, then the [large-capacity cursor-budget comparison](#after-the-cursor-budget-is-spent).
+Next: that burst arm. The large-capacity cursor-budget comparison [ran later](#budget-screening-27-december-2026), and the budget was then [retired](#cursor-budget-retired).

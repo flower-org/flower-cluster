@@ -2350,6 +2350,103 @@ public class ClusterExecutorIT {
     assertEquals(1, worker.peakAcquiring());
   }
 
+  /**
+   * A Flow whose acquisition failed is tried again, and acquired, by the next read of the same round: adaptive pick-up
+   * remembers nothing across reads. The first acquisition's connection fails; no poll during the test, and no other
+   * round reads them.
+   */
+  @Test
+  @Timeout(60)
+  void adaptivePickUpAcquiresAFlowWhoseAcquisitionFailedAtTheNextRead() throws Exception {
+    failedAcquisitionRetriedInTheSameRound("adaptive-retry", 3);
+  }
+
+  /** As above with one Flow: the batch used up its read, and it's read again at once rather than at the next poll. */
+  @Test
+  @Timeout(60)
+  void adaptivePickUpReadsAgainAfterTheOnlyFlowsAcquisitionFailed() throws Exception {
+    failedAcquisitionRetriedInTheSameRound("adaptive-retry-one", 1);
+  }
+
+  private void failedAcquisitionRetriedInTheSameRound(String executorId, int flows) throws Exception {
+    AtomicBoolean failNext = new AtomicBoolean(true);
+    Pool failing =
+        (Pool)
+            java.lang.reflect.Proxy.newProxyInstance(
+                Pool.class.getClassLoader(),
+                new Class<?>[] {Pool.class},
+                (proxy, method, args) -> {
+                  if (method.getName().equals("getConnection")
+                      && (args == null || args.length == 0)
+                      && acquiring()
+                      && failNext.getAndSet(false)) {
+                    return Future.failedFuture(new IllegalStateException("injected: no connection"));
+                  }
+                  try {
+                    return method.invoke(pool, args);
+                  } catch (java.lang.reflect.InvocationTargetException e) {
+                    throw e.getCause();
+                  }
+                });
+    RecordingClusterObserver seen = new RecordingClusterObserver();
+    ClusterExecutor.Builder builder =
+        configured(failing, executorId)
+            .flowTypes(ClusterItLoadFlow.class)
+            .maxRunning(10)
+            .pickUpPageSize(8)
+            .pollInterval(Duration.ofMinutes(5))
+            .clusterObserver(seen)
+            .adaptivePickUp((id, members) -> new PickUpPeers.Position(0, 1));
+    ClusterExecutor worker = builder.build();
+    executors.add(worker);
+    worker.start().get(30, TimeUnit.SECONDS);
+    List<String> ids = new ArrayList<>();
+    for (int i = 0; i < flows; i++) {
+      ids.add(submitted(new ClusterItLoadFlow(i, 0, 20)));
+    }
+    worker.requestPickUp();
+    for (String id : ids) {
+      awaitTrue(() -> status(worker, id) == FlowStatus.FINISHED, "every Flow finished, the failed one too");
+    }
+    assertFalse(failNext.get());
+    List<Object> events = seen.events();
+    List<ClusterObserver.Acquisition> acquisitions =
+        events.stream()
+            .filter(ClusterObserver.Acquisition.class::isInstance)
+            .map(ClusterObserver.Acquisition.class::cast)
+            .toList();
+    assertEquals(ClusterObserver.Acquisition.Outcome.FAILED, acquisitions.get(0).outcome());
+    String failed = acquisitions.get(0).flowId();
+    assertEquals(flows + 1, acquisitions.size(), acquisitions.toString());
+    assertEquals(
+        1,
+        acquisitions.stream()
+            .filter(a -> a.flowId().equals(failed) && a.outcome() == ClusterObserver.Acquisition.Outcome.ACQUIRED)
+            .count());
+    // All within the round that read them: it ends after its last acquisition
+    int lastAcquisition = events.indexOf(acquisitions.get(flows));
+    List<ClusterObserver.PickUpRound> rounds =
+        events.subList(0, lastAcquisition).stream()
+            .filter(ClusterObserver.PickUpRound.class::isInstance)
+            .map(ClusterObserver.PickUpRound.class::cast)
+            .filter(round -> round.candidatesRead() > 0)
+            .toList();
+    assertEquals(List.of(), rounds);
+    assertEquals(flows, worker.acquisitions());
+    assertEquals(0, worker.peakRemembered());
+  }
+
+  /** Whether this thread is in an acquisition's checkout: {@code ClusterExecutor.acquire} on its stack. */
+  private static boolean acquiring() {
+    return StackWalker.getInstance()
+        .walk(
+            frames ->
+                frames.anyMatch(
+                    frame ->
+                        frame.getClassName().equals(ClusterExecutor.class.getName())
+                            && frame.getMethodName().equals("acquire")));
+  }
+
   @Test
   @Timeout(60)
   void adaptivePickUpWakesTheOtherExecutorAndFollowsMembership() throws Exception {

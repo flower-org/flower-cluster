@@ -433,10 +433,10 @@ public interface ClusterObserver {
       int peers) {}                   // HINT_SENT: executors PickUpPeers.notifyOthers says it asked, maybe zero;
                                       // no hint signals at all if it answers NO_DELIVERY, as by default
 
-  /** One adaptive batch, once its acquisitions have all ended. */
+  /** One adaptive batch, once its acquisitions have all ended. Every batch has its own read. */
   record PickUpBatch(
-      @Nullable CandidatesRead.Kind read,  // the query that started it; null if drained after the cursor's budget
-      int visible,                    // rows that query returned; zero without one
+      CandidatesRead.Kind read,       // the query that started it
+      int visible,                    // rows that query returned
       int planned,                    // most attempts allowed
       int attempted,
       int acquired) {}                // committed; attempted - acquired were lost

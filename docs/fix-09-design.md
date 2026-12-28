@@ -3,6 +3,10 @@
 Status: **done**: option B with a per-cursor attempt budget, as Codex required. Approved by Codex, its mutation checks
 reproduced: the budget doubled, and its reset removed, each fail the per-cursor test.
 
+Later, adaptive pick-up (FIX-10b) dropped both the per-cursor budget and the memory of attempted keys: it reads
+again from the same cursor after every batch, and each read is all it chooses from; see [the cursor budget,
+retired](pickup-tuning.md#cursor-budget-retired). `refreshCandidatesAfter` keeps both as described here.
+
 ## Decisions (Codex's review)
 
 | Question | Decision |

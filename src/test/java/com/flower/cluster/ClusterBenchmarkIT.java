@@ -197,6 +197,9 @@ public class ClusterBenchmarkIT {
   private static final Duration SWEEP_INTERVAL = ClusterExecutor.Builder.SWEEP_INTERVAL;
   /** The executor's own default, as {@code FLOWER_BENCHMARK_SHUFFLE} has it. */
   private static final String SHUFFLE_DEFAULT = ClusterExecutor.Builder.SHUFFLE_PICK_UP_PAGE ? "1" : "0";
+  /** The waiting timeline's interval. */
+  private static final long WAITING_STEP_MILLIS = 100;
+
   /** How long the observers' window may stay open after the database's, for their counts to catch up. */
   private static final Duration OBSERVER_SETTLE = Duration.ofSeconds(5);
 
@@ -523,10 +526,12 @@ public class ClusterBenchmarkIT {
       long[] submittedToStarted = new long[flowCount];
       long[] eligibleToStarted = new long[flowCount];
       long[] eligibleToLastStep = new long[flowCount];
+      long[] eligibleAts = new long[flowCount];
       for (int id = 0; id < flowCount; id++) {
         submitting[id] = submissions.acknowledgedAt.get(id) - submissions.calledAt.get(id);
         submittedToStarted[id] = BenchFlow.startedAt.get(id) - submissions.calledAt.get(id);
         long eligibleAt = immediate ? submissions.acknowledgedAt.get(id) : windowStart;
+        eligibleAts[id] = eligibleAt;
         // An executor may see the committed Flow before the creator hears of its commit
         eligibleToStarted[id] = Math.max(0, BenchFlow.startedAt.get(id) - eligibleAt);
         eligibleToLastStep[id] = Math.max(0, BenchFlow.finishedAt.get(id) - eligibleAt);
@@ -585,6 +590,7 @@ public class ClusterBenchmarkIT {
           peers != null
               ? "adaptive, offset " + adaptiveOffset + ", preferred segments, peer hints "
                   + (hintSetting.equals("1") ? "on" : "off (FLOWER_BENCHMARK_PEER_HINTS)")
+                  + ", after every batch, from the same cursor"
               : refreshing
                   ? "after " + refreshAfter + " candidates tried (FLOWER_BENCHMARK_REFRESH_AFTER)"
                   : "never, the executor's default");
@@ -668,6 +674,17 @@ public class ClusterBenchmarkIT {
       }
       line(report, "eligible to step a's first run: %s", percentiles(eligibleToStarted));
       line(report, "eligible to step c's first run: %s", percentiles(eligibleToLastStep));
+      Waiting waiting =
+          Waiting.of(
+              windowStart,
+              immediate ? submissions.endedAt() : windowStart,
+              eligibleAts,
+              toArray(BenchFlow.startedAt),
+              toArray(BenchFlow.finishedAt),
+              TimeUnit.MILLISECONDS.toNanos(WAITING_STEP_MILLIS));
+      for (String waitingLine : waiting.lines()) {
+        line(report, "%s", waitingLine);
+      }
       line(
           report,
           "notifications sent: %d, pick-ups requested by them: %d; rounds that read candidates: %d%s",
@@ -797,6 +814,8 @@ public class ClusterBenchmarkIT {
       long stamp = System.currentTimeMillis();
       Files.writeString(
           dir.resolve("cluster-benchmark-" + stamp + ".txt"), report.toString(), StandardCharsets.UTF_8);
+      Files.writeString(
+          dir.resolve("cluster-benchmark-" + stamp + "-waiting.csv"), waiting.csv(), StandardCharsets.UTF_8);
       if (burst) {
         Files.writeString(
             dir.resolve("cluster-benchmark-" + stamp + "-bursts.csv"), BurstRow.csv(bursts, executorCount), StandardCharsets.UTF_8);
@@ -1188,6 +1207,110 @@ public class ClusterBenchmarkIT {
         sorted[sorted.length - 1] / 1000.0);
   }
 
+  /**
+   * Eligible Flows waiting for step a's first run, over the window: whether some wait on while others keep arriving.
+   * A Flow waits from when it was eligible until step a first ran. "Submissions' end" is when the last was
+   * acknowledged, or the window's start for a backlog, all eligible then. Times in ms from it, but for {@code
+   * submittedMs}, from the window's start.
+   *
+   * <ul>
+   *   <li>{@code waitingAtSubmitted}, {@code oldestAtSubmittedMs}: Flows waiting as submissions ended, and how long
+   *       the one waiting longest had waited then
+   *   <li>{@code oldestWhileSubmittingMs}: the longest any Flow had waited, at any time until submissions ended
+   *   <li>{@code oldestMs}: the longest any Flow waited
+   *   <li>{@code lastStartAfterMs}, {@code lastFinishAfterMs}: from submissions' end until the last step a first ran,
+   *       and step c; zero if before it
+   *   <li>{@code timeline}: every {@code stepMs}, from the window's start until the last step a: ms, Flows waiting, the
+   *       oldest's wait in ms
+   * </ul>
+   */
+  record Waiting(
+      double submittedMs,
+      int waitingAtSubmitted,
+      double oldestAtSubmittedMs,
+      double oldestWhileSubmittingMs,
+      double oldestMs,
+      double lastStartAfterMs,
+      double lastFinishAfterMs,
+      List<double[]> timeline) {
+
+    static Waiting of(
+        long windowStart, long submittedAt, long[] eligibleAt, long[] startedAt, long[] finishedAt, long stepNanos) {
+      long end = Math.max(windowStart, submittedAt);
+      int waiting = 0;
+      long firstWaiting = Long.MAX_VALUE;
+      long oldestWhileSubmitting = 0;
+      long oldest = 0;
+      long lastStart = Long.MIN_VALUE;
+      long lastFinish = Long.MIN_VALUE;
+      for (int id = 0; id < eligibleAt.length; id++) {
+        long eligible = eligibleAt[id];
+        long started = startedAt[id];
+        // An executor may start a Flow before its creator hears of the commit: no wait
+        oldest = Math.max(oldest, started - eligible);
+        if (eligible <= end) {
+          oldestWhileSubmitting = Math.max(oldestWhileSubmitting, Math.min(started, end) - eligible);
+          if (started > end) {
+            waiting++;
+            firstWaiting = Math.min(firstWaiting, eligible);
+          }
+        }
+        lastStart = Math.max(lastStart, started);
+        lastFinish = Math.max(lastFinish, finishedAt[id]);
+      }
+      List<double[]> timeline = new ArrayList<>();
+      for (long at = windowStart; at <= lastStart; at += stepNanos) {
+        int count = 0;
+        long first = Long.MAX_VALUE;
+        for (int id = 0; id < eligibleAt.length; id++) {
+          if (eligibleAt[id] <= at && startedAt[id] > at) {
+            count++;
+            first = Math.min(first, eligibleAt[id]);
+          }
+        }
+        timeline.add(new double[] {(at - windowStart) / 1e6, count, count == 0 ? 0 : (at - first) / 1e6});
+      }
+      return new Waiting(
+          (end - windowStart) / 1e6,
+          waiting,
+          waiting == 0 ? 0 : (end - firstWaiting) / 1e6,
+          oldestWhileSubmitting / 1e6,
+          oldest / 1e6,
+          Math.max(0, lastStart - end) / 1e6,
+          Math.max(0, lastFinish - end) / 1e6,
+          timeline);
+    }
+
+    List<String> lines() {
+      return List.of(
+          String.format(
+              Locale.ROOT,
+              "eligible Flows waiting for step a as submissions ended, %.1f ms into the window: %d, the oldest for %.1f"
+                  + " ms",
+              submittedMs,
+              waitingAtSubmitted,
+              oldestAtSubmittedMs),
+          String.format(
+              Locale.ROOT,
+              "longest wait for step a: %.1f ms until submissions ended, %.1f ms in all",
+              oldestWhileSubmittingMs,
+              oldestMs),
+          String.format(
+              Locale.ROOT,
+              "after submissions ended: the last step a first ran %.1f ms later, the last step c %.1f ms later",
+              lastStartAfterMs,
+              lastFinishAfterMs));
+    }
+
+    String csv() {
+      StringBuilder csv = new StringBuilder("ms,waiting,oldest_ms\n");
+      for (double[] row : timeline) {
+        csv.append(String.format(Locale.ROOT, "%.0f,%.0f,%.1f%n", row[0], row[1], row[2]));
+      }
+      return csv.toString();
+    }
+  }
+
   private static long[] toArray(AtomicLongArray values) {
     long[] array = new long[values.length()];
     for (int i = 0; i < array.length; i++) {
@@ -1387,6 +1510,11 @@ public class ClusterBenchmarkIT {
 
     long millis() {
       return TimeUnit.NANOSECONDS.toMillis(endedAt - startedAt);
+    }
+
+    /** When the last submission was acknowledged, in nanoTime. */
+    long endedAt() {
+      return endedAt;
     }
   }
 

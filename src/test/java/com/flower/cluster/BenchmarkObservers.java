@@ -244,8 +244,7 @@ final class BenchmarkObservers {
         @Override
         public void onPickUpBatch(PickUpBatch event) {
           Window w = window;
-          // DRAIN: from the page as last read, once the cursor's budget was spent, without reading it again
-          String source = event.read() == null ? "DRAIN" : event.read().toString();
+          String source = event.read().toString();
           w.count("pickup-batch|" + source + "|" + (event.acquired() > 0 ? "WON" : "NONE"));
           w.add("pickup-batch-attempted|" + source, event.attempted());
           w.add("pickup-batch-acquired|" + source, event.acquired());
