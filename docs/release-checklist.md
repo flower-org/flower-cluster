@@ -20,7 +20,7 @@ together started zero healthy Flows in one run and one in the other.
 Average candidate reads rose from 200 to 4,340. A Flow saved as `FAILED`
 after an execution error is terminal and excluded from pick-up.
 
-- [ ] **REL-01** Review a separate reliability change. Distinguish acquisition errors
+- [ ] **REL-01** Review a separate reliability change ([design](rel-01-design.md)). Distinguish acquisition errors
   from ordinary competition for a Flow. Agree on the behavior before
   introducing any delay or threshold.
 - [ ] **REL-02** Test that a transient failure still allows an immediate retry, healthy
