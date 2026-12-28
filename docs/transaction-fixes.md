@@ -25,6 +25,7 @@ Savings are estimated uncached round trips unless stated otherwise.
 | FIX-08 | P2 | **Done: [fix-08-design.md](fix-08-design.md).** Release all holdings with one UPDATE during node cleanup (11–12), through the forced `lock_id` index: no ceiling on holdings, and unrelated acquisitions no longer wait on a dense cleanup. | 8 per cleanup with holdings |
 | FIX-09 | P2 | **Done: [fix-09-design.md](fix-09-design.md).** A round remembers at most a page of tried keys, and each cursor gets a page's worth of attempts before it moves on (2). | Memory stability |
 | FIX-10b | P2 | Change discovery only if FIX-10a supports it and FIX-09 is complete (2). | Depends on measurements |
+| Follow-up | Proposed | [UDP submission notifications and executor endpoint discovery](#udp-notifications) via Ephemra node IDs, advertised IP or hostname and port. | Measure time to first step |
 | FIX-11 | P3 | **Done, option B; contended throughput +13% on PXC: [fix-11-design.md](fix-11-design.md).** The guard's statements packed into three queries a commit, two a rollback. | 12 per Flow, warm (34 → 22) |
 
 ## Acceptance criteria
@@ -249,6 +250,41 @@ below has A off.
   FIX-10a shows a reason to change discovery. Retain a cursor fallback for
   blocked candidates. Retrying a previously attempted Flow cannot count as
   progress. Evaluate database sampling separately.
+- <a id="udp-notifications"></a>**Follow-up — notify executors across processes.** Evaluate a small optional
+  UDP transport between `FlowSubmissionNotifier` and `requestPickUp()`.
+  After a confirmed submission, send a nonblocking work hint to one eligible
+  executor in rotation. Keep Flow IDs and state out of the datagram. The
+  database still decides ownership. Keep polling for delayed work, missed
+  hints and busy executors.
+  - Explore discovery through the Ephemra instance ID. Advertise a reachable
+    endpoint on the cluster executor mapping when its listener is ready.
+    Consider nullable `notify_host` (hostname, IPv4 or IPv6) and `notify_port`
+    (1–65535), set together. Keep the advertised endpoint separate from the
+    local bind address. Resolve names outside the submission callback.
+    Remove the endpoint with the mapping on loss or voter cleanup. Cache
+    eligible endpoints in the creator and refresh in the background. Avoid
+    per-submission SQL. Define routing for different FlowTypes, startup,
+    rejoining with a new ID, stale addresses and an empty cache.
+  - Bound and coalesce hints. Define trusted network boundaries, validation
+    and rate limits. Test separate processes, packet loss, duplicates,
+    delayed packets, listener shutdown and failed sends. Submission success
+    and eventual pickup must be independent of notification delivery.
+  - Compare polling, notifying one and notifying all under immediate arrivals
+    with running executors. Compare UDP with the existing in-process callback
+    at 100 ms, 1,000 ms (executor default) and 5,000 ms poll intervals.
+    Measure idle queries per second and the delay from eligibility to pickup
+    for delayed Flows and deliberately dropped hints. Set a fallback latency
+    target before recommending a longer interval. Report submission-to-first-step
+    p50/p99, empty reads, competing claims, CPU and throughput. A backlog
+    submitted before startup cannot measure notification latency.
+  - [Test bursts after idle](pickup-tuning.md#bursts-after-idle) at the same
+    average load as steady arrivals. Compare one recipient, direct fan-out
+    and bounded peer gossip. Measure how fast peers join and drain each burst.
+  - [Keep draining until the queue is dry](pickup-tuning.md#drain-a-burst-without-a-polling-delay).
+    Wake all eligible peers in parallel with local pickup. Prefer each
+    executor's segment, then take work from other segments. Repeat bounded
+    gossip while work remains. Resume as capacity returns without waiting
+    for a poll. Verify one surviving worker can drain the entire queue.
 - **FIX-11.** Done with option B: the guard's statements packed into few
   queries, the body on a guarded connection. Option C is deferred.
 

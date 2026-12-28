@@ -24,6 +24,8 @@ derives both costs. The [raw benchmark](benchmark-raw.md) keeps the older mix.
 
 ## Workloads and measures
 
+See [Choosing pick-up settings](pickup-tuning.md) for the live submission baseline, backlog sweep and proposed tuning tool.
+
 | `FLOWER_BENCHMARK_WORKLOAD` | What happens | What it shows |
 | --- | --- | --- |
 | `backlog` (default) | Every Flow is submitted before any executor starts, due together `FLOWER_BENCHMARK_LEAD_SECONDS` later. | The executors' throughput alone, at full contention. Creation is measured separately, on an otherwise idle database. |
