@@ -1544,12 +1544,18 @@ public class PickUpTest {
       return observer.of(ClusterObserver.PickUpRound.class).get(0).peakAcquiring();
     }
 
+    /**
+     * Adaptive pick-up as v1 had it, which these cases pin down: contiguous slices, and no failure backoff, so a round
+     * runs on the caller's thread. {@code PickUpBackoffTest} and the interleaved cases here set their own.
+     */
     ClusterExecutor.Builder builder(int maxRunning, int pageSize) {
       return ClusterExecutor.builder(database.pool, "unit")
           .flowTypes(ClusterItFlow.class)
           .drainTimeout(Duration.ofSeconds(5))
           .maxRunning(maxRunning)
           .pickUpPageSize(pageSize)
+          .pickUpPartition(PickUpPartition.CONTIGUOUS)
+          .firstFailureWait(Duration.ZERO)
           .clusterObserver(observer);
     }
 
@@ -1616,21 +1622,31 @@ public class PickUpTest {
     return IntStream.rangeClosed(first, last).mapToObj(key -> "flow-" + key).collect(Collectors.toList());
   }
 
-  private record Candidate(long key, LocalDateTime due) {}
+  record Candidate(long key, LocalDateTime due) {}
 
-  /** A pool answering pick-up's query from a list of candidates in due order, on the caller's thread. */
-  private static final class FakeDatabase {
-    private List<Candidate> candidates = List.of();
+  /**
+   * A pool answering pick-up's query from a list of candidates in due order, on the caller's thread. Safe to use
+   * from the test's thread while the executor's timer reads, as after a failure backoff's wait.
+   */
+  static final class FakeDatabase {
+    volatile List<Candidate> candidates = List.of();
     /** The pages asked for: the first, or after which flow_key. */
-    final List<String> pages = new ArrayList<>();
+    final List<String> pages = Collections.synchronizedList(new ArrayList<>());
     /** What reading a page fails with; null if it doesn't. */
-    @Nullable Throwable readFailure;
+    @Nullable volatile Throwable readFailure;
     /** Run as each page is read. */
-    Runnable onPage = () -> {};
+    volatile Runnable onPage = () -> {};
     /** The acquisitions waiting for a connection, in the order they were started. */
-    final List<Promise<SqlConnection>> checkouts = new ArrayList<>();
+    final List<Promise<SqlConnection>> checkouts = Collections.synchronizedList(new ArrayList<>());
     /** For each acquisition, as it started: the page read last, as {@link #pages} has it. */
-    final List<String> attemptedAt = new ArrayList<>();
+    final List<String> attemptedAt = Collections.synchronizedList(new ArrayList<>());
+    /**
+     * The FlowIds the executor has reserved, if the test needs to know which Flow each checkout is for: an acquisition
+     * reserves its Flow, then asks for its connection at once.
+     */
+    @Nullable volatile java.util.function.Supplier<List<String>> reserved;
+    /** For each of {@link #checkouts}, its Flow: known with {@link #reserved}, otherwise null. */
+    private final List<String> checkoutFlows = new ArrayList<>();
 
     final Pool pool =
         fake(
@@ -1640,14 +1656,51 @@ public class PickUpTest {
                 case "preparedQuery":
                   return query();
                 case "getConnection":
-                  attemptedAt.add(pages.isEmpty() ? "none" : pages.get(pages.size() - 1));
-                  Promise<SqlConnection> checkout = Promise.promise();
-                  checkouts.add(checkout);
-                  return checkout.future();
+                  synchronized (this) {
+                    attemptedAt.add(pages.isEmpty() ? "none" : pages.get(pages.size() - 1));
+                    Promise<SqlConnection> checkout = Promise.promise();
+                    checkoutFlows.add(newlyReserved());
+                    checkouts.add(checkout);
+                    return checkout.future();
+                  }
                 default:
                   throw new UnsupportedOperationException(method.toString());
               }
             });
+
+    /** The one Flow reserved that no checkout is for yet; null without {@link #reserved}. */
+    @Nullable
+    private String newlyReserved() {
+      java.util.function.Supplier<List<String>> flows = reserved;
+      if (flows == null) {
+        return null;
+      }
+      for (String flowId : flows.get()) {
+        if (!checkoutFlows.contains(flowId)) {
+          return flowId;
+        }
+      }
+      throw new AssertionError("A checkout for no new reservation");
+    }
+
+    /**
+     * Fails the checkout at {@code index} with what {@code cause} gives for its Flow (see {@link #reserved}), or with
+     * "no connection" if it gives null.
+     */
+    void failAcquisition(int index, Function<String, Throwable> cause) {
+      Promise<SqlConnection> checkout;
+      String flowId;
+      synchronized (this) {
+        checkout = checkouts.remove(index);
+        flowId = checkoutFlows.remove(index);
+      }
+      Throwable failure = cause.apply(flowId);
+      if (failure == null) {
+        checkout.fail("no connection");
+      } else {
+        checkout.fail(failure);
+      }
+    }
 
     /** {@code count} candidates, flow-1 on, in order of their due times: {@code due} of 0 on, never decreasing. */
     void candidates(int count, Function<Integer, LocalDateTime> due) {
@@ -1666,7 +1719,7 @@ public class PickUpTest {
     }
 
     void failAcquisition(int index) {
-      checkouts.remove(index).fail("no connection");
+      failAcquisition(index, flowId -> null);
     }
 
     private Object query() {

@@ -385,6 +385,7 @@ public interface ClusterObserver {
   default void onShutdownPhase(ShutdownPhase event) {}
   default void onPickUpSignal(PickUpSignal event) {}     // adaptive pick-up only
   default void onPickUpBatch(PickUpBatch event) {}       // adaptive pick-up only
+  default void onPickUpBackoff(PickUpBackoff event) {}   // adaptive pick-up only: REL-01 failure backoff
 
   ClusterObserver NONE = new ClusterObserver() {};
 
@@ -411,7 +412,11 @@ public interface ClusterObserver {
       Outcome outcome,                // ACQUIRED, TAKEN_BY_ANOTHER, NOT_RUNNING, LOCK_GONE, CONFLICT,
                                       // OUTCOME_UNKNOWN, FAILED (connection failures, unexpected database errors)
       Duration latency,               // reserved to the outcome
-      @Nullable Throwable failure) {}
+      @Nullable Throwable failure,
+      boolean firstCheckpoint,        // its transaction wrote the BEFORE_FLOW checkpoint
+      @Nullable FailureClass failureClass) {}  // FAILED only: INFRASTRUCTURE (server error, closed connection,
+                                      // I/O), INVALID_RECORD (InvalidFlowRecordException: the stored record can't
+                                      // be used), UNCLASSIFIED (anything else, e.g. a pool timeout). By type only
 
   /** One release, once, with its final outcome. */
   record Release(
@@ -440,6 +445,11 @@ public interface ClusterObserver {
       int planned,                    // most attempts allowed
       int attempted,
       int acquired) {}                // committed; attempted - acquired were lost
+
+  /** Adaptive: a wait before the next read, after consecutive failing batches (REL-01 A). */
+  record PickUpBackoff(
+      int failingBatches,             // in a row, two or more: none won, some FAILED, CONFLICT or OUTCOME_UNKNOWN
+      Duration delay) {}              // 10 ms, doubling, at most the poll interval and at most 1 s
 
   record ShutdownPhase(
       Phase phase,                    // SCHEDULER_STOPPED, DRAINED, NODE_CLOSED, in order

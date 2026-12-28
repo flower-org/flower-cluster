@@ -79,6 +79,11 @@ final class RecordingClusterObserver implements ClusterObserver {
   }
 
   @Override
+  public void onPickUpBackoff(PickUpBackoff event) {
+    events.add(event);
+  }
+
+  @Override
   public void onAcquisition(Acquisition event) {
     events.add(event);
   }

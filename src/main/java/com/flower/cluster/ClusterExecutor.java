@@ -32,15 +32,18 @@ import com.flower.persistence.PreparedStart;
 import com.flower.persistence.StoredFlow;
 import com.flower.persistence.mysql.FlowStoreObserver;
 import com.flower.persistence.mysql.HookedWrite;
+import com.flower.persistence.mysql.InvalidFlowRecordException;
 import com.flower.persistence.mysql.MySqlFlowStore;
 import com.flower.persistence.mysql.RetryPolicy;
 import io.vertx.core.Future;
 import io.vertx.mysqlclient.MySQLException;
+import io.vertx.sqlclient.ClosedConnectionException;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
+import java.io.IOException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -72,6 +75,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -141,6 +145,8 @@ public final class ClusterExecutor {
   private static final int ER_LOCK_DEADLOCK = 1213;
   /** {@code ER_CHECKREAD}: with MariaDB's {@code innodb_snapshot_isolation}, a row changed since the snapshot. */
   private static final int ER_CHECKREAD = 1020;
+  /** The longest wait of adaptive failure backoff, unless the poll interval is shorter: REL-01 A. */
+  private static final long MAX_FAILURE_WAIT_MILLIS = 1_000;
 
   private final Pool pool;
   private final TransactionObserver transactionObserver;
@@ -168,7 +174,7 @@ public final class ClusterExecutor {
   private final int pickUpPageSize;
   /** Shuffles a page's candidates; null to try them in due order. */
   @Nullable private final Supplier<? extends Random> pageShuffle;
-  /** Which of an adaptive page's candidates are preferred: v1's contiguous slice, unless a benchmark chose another. */
+  /** Which of an adaptive page's candidates are preferred: {@link Builder#pickUpPartition}. */
   private final PickUpPartition partition;
   /** For the benchmark: told of each adaptive read, its position and its FlowIds in SQL order; null for none. */
   @Nullable private final BiConsumer<PickUpPeers.Position, List<String>> adaptiveReads;
@@ -228,6 +234,23 @@ public final class ClusterExecutor {
   private final AtomicInteger peakRemembered = new AtomicInteger();
   /** Adaptive attempts on candidates outside this executor's preferred ones, for the benchmark. */
   private final AtomicLong fallbackAttempts = new AtomicLong();
+  /**
+   * Pick-up's acquisitions that ended {@code FAILED}, {@code CONFLICT} or {@code OUTCOME_UNKNOWN}: an adaptive batch
+   * with some of these and no win is a failing batch (REL-01 A). Counted whether or not there's an observer.
+   */
+  private final AtomicLong failedAcquisitions = new AtomicLong();
+  /** The current membership instance's adaptive failure backoff, once it had a batch: see {@link FailureBackoff}. */
+  private final AtomicReference<FailureBackoff> failureBackoff = new AtomicReference<>();
+  /** For tests: how many invalid records the current or last adaptive round remembers, and the most it ever did. */
+  private final AtomicInteger invalidRemembered = new AtomicInteger();
+
+  private final AtomicInteger peakInvalidRemembered = new AtomicInteger();
+  /** What ends the round's pending failure wait at once, as a membership loss does; null if none is pending. */
+  private final AtomicReference<Runnable> pendingFailureWait = new AtomicReference<>();
+  /** Adaptive failure backoff's first wait: {@link Builder#FIRST_FAILURE_WAIT}; zero for none, for tests. */
+  private final long firstFailureWaitMillis;
+  /** Its longest: the poll interval, at most a second. */
+  private final long maxFailureWaitMillis;
   private final AtomicBoolean sweeping = new AtomicBoolean();
   /** Guards starting against shutting down: {@link #shuttingDown} and {@link #ephemeralNode}. */
   private final Object lifecycle = new Object();
@@ -241,7 +264,11 @@ public final class ClusterExecutor {
   /** When the first shutdown() was called, for its phases' events; zero without an observer. */
   private volatile long shutdownStarted;
 
-  /** The releases waiting to be retried, each by what gives it up: a shutdown cancels their retries. */
+  /**
+   * The releases waiting to be retried, and the adaptive reads waiting out a failure backoff, each by what gives it
+   * up: a shutdown cancels their timers, and gives them up, so a release is left to the sweep, and a waiting round
+   * ends.
+   */
   private final Set<Runnable> pendingRetries = ConcurrentHashMap.newKeySet();
 
   private ClusterExecutor(Builder builder) {
@@ -251,6 +278,8 @@ public final class ClusterExecutor {
     sweepInterval = builder.sweepInterval;
     drainTimeout = builder.drainTimeout;
     unresumableBackoff = builder.unresumableBackoff;
+    firstFailureWaitMillis = builder.firstFailureWait.toMillis();
+    maxFailureWaitMillis = Math.min(pollInterval.toMillis(), MAX_FAILURE_WAIT_MILLIS);
     maxRunning = builder.maxRunning;
     releaseAttempts = builder.releaseAttempts;
     onUnresumable = builder.onUnresumable;
@@ -594,6 +623,8 @@ public final class ClusterExecutor {
       if (current != null && current.nodeId().equals(nodeId)) {
         node.compareAndSet(current, null);
         pendingDrain.compareAndSet(current, null);
+        // After the node is cleared: the round sees it gone
+        cancelFailureWait();
       }
       insertedLocks.remove(nodeId);
       return CompletableFuture.completedFuture(null);
@@ -928,6 +959,9 @@ public final class ClusterExecutor {
       }
       return false;
     }
+    if (adaptivePeers != null && deferredByBackoff(current)) {
+      return false;
+    }
     if (adaptivePeers != null && !requested) {
       winsAtHint = -1;
     }
@@ -972,6 +1006,170 @@ public final class ClusterExecutor {
     boolean capacityFull;
     final AtomicInteger acquired = new AtomicInteger();
     final AtomicInteger peakAcquiring = new AtomicInteger();
+  }
+
+  /**
+   * Adaptive failure backoff (REL-01 A) of one membership instance: how many batches in a row failed, and the earliest
+   * its next read may be. A new instance starts with none: its state is a new one, and a timer of the old one's does
+   * nothing. Changed by rounds, which don't overlap, and read as a round starts; guarded by itself.
+   */
+  static final class FailureBackoff {
+    final Node node;
+    /** Consecutive failing batches: none won, and some failed, conflicted or didn't know. */
+    private int failingBatches;
+    /** No read before this {@link System#nanoTime()}, if {@link #waits}. */
+    long notBefore;
+    /** Whether {@link #notBefore} was set since the last win. */
+    boolean waits;
+    /** A round is requested at {@link #notBefore} already. */
+    boolean deadlineArmed;
+
+    FailureBackoff(Node node) {
+      this.node = node;
+    }
+
+    /** Nanoseconds until a read may be; zero or less if it may now. */
+    synchronized long remaining() {
+      return waits ? notBefore - System.nanoTime() : 0;
+    }
+
+    /**
+     * Counts a batch that attempted any: a win starts the count over; none won, but some failed, is one more failing
+     * batch; neither, as lost only to others, changes nothing.
+     *
+     * @return how long to wait before the next read: from the second failing batch in a row, {@link
+     *     #failureWaitMillis}; otherwise none
+     */
+    synchronized long settle(boolean won, boolean failed, long firstMillis, long maxMillis) {
+      if (won) {
+        failingBatches = 0;
+        waits = false;
+        return 0;
+      }
+      if (!failed) {
+        return 0;
+      }
+      long wait = failureWaitMillis(++failingBatches, firstMillis, maxMillis);
+      if (wait > 0) {
+        notBefore = System.nanoTime() + MILLIS.toNanos(wait);
+        waits = true;
+      }
+      return wait;
+    }
+
+    synchronized int failingBatches() {
+      return failingBatches;
+    }
+  }
+
+  /** {@code current}'s failure backoff: a new one if the last was another membership instance's. */
+  private FailureBackoff backoffOf(Node current) {
+    return failureBackoff.updateAndGet(
+        backoff -> backoff != null && backoff.node.equals(current) ? backoff : new FailureBackoff(current));
+  }
+
+  /**
+   * The wait before the next read after {@code failingBatches} consecutive failing batches: none after the first, then
+   * {@code firstMillis}, doubling each time, up to {@code maxMillis}.
+   */
+  static long failureWaitMillis(int failingBatches, long firstMillis, long maxMillis) {
+    if (failingBatches < 2 || firstMillis <= 0) {
+      return 0;
+    }
+    return Math.min(maxMillis, firstMillis << Math.min(failingBatches - 2, 30));
+  }
+
+  /**
+   * Whether a round of {@code current}'s must wait out its failure backoff: then a round is requested at the end of
+   * the wait, once, which answers polls and requests made meanwhile. Every way a round starts comes here.
+   */
+  private boolean deferredByBackoff(Node current) {
+    FailureBackoff backoff = failureBackoff.get();
+    if (backoff == null || !backoff.node.equals(current)) {
+      return false;
+    }
+    long remaining;
+    synchronized (backoff) {
+      remaining = backoff.remaining();
+      if (remaining <= 0) {
+        return false;
+      }
+      if (backoff.deadlineArmed) {
+        return true;
+      }
+      backoff.deadlineArmed = true;
+    }
+    Runnable atDeadline =
+        () ->
+            periodic(
+                () -> {
+                  synchronized (backoff) {
+                    backoff.deadlineArmed = false;
+                  }
+                  // Not if its membership instance has gone since
+                  if (backoff == failureBackoff.get() && backoff.node.equals(requestedAs.get())) {
+                    requestPickUp();
+                  }
+                });
+    if (!retryLater(atDeadline, TimeUnit.NANOSECONDS.toMillis(remaining) + 1)) {
+      synchronized (backoff) {
+        backoff.deadlineArmed = false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Completes after {@code millis}, on the timer: at once if it's shut down, or once a shutdown or a membership loss
+   * gives up what's pending, so a round waiting ends. Also at once if {@code stopped} once the wait is registered: a
+   * loss before that found nothing to cancel, but has cleared the node already.
+   */
+  private Future<Void> waitBeforeRead(long millis, BooleanSupplier stopped) {
+    io.vertx.core.Promise<Void> waited = io.vertx.core.Promise.promise();
+    Runnable givenUp = waited::tryComplete;
+    pendingRetries.add(givenUp);
+    pendingFailureWait.set(givenUp);
+    Runnable read =
+        () -> {
+          pendingFailureWait.compareAndSet(givenUp, null);
+          if (pendingRetries.remove(givenUp)) {
+            waited.tryComplete();
+          }
+        };
+    if (stopped.getAsBoolean() || !retryLater(read, millis)) {
+      pendingFailureWait.compareAndSet(givenUp, null);
+      pendingRetries.remove(givenUp);
+      waited.tryComplete();
+    }
+    return waited.future();
+  }
+
+  /**
+   * The membership instance is gone: its failure state is discarded, and a round waiting out its backoff ends now,
+   * without reading, rather than at the end of the wait, so the next instance's rounds aren't held back. Package
+   * visible for tests.
+   */
+  void cancelFailureWait() {
+    failureBackoff.set(null);
+    Runnable pending = pendingFailureWait.getAndSet(null);
+    if (pending != null && pendingRetries.remove(pending)) {
+      pending.run();
+    }
+  }
+
+  /** For tests: how many invalid records the current or last adaptive round remembers. */
+  int invalidRemembered() {
+    return invalidRemembered.get();
+  }
+
+  /** For tests: the most invalid records an adaptive round remembered at once. */
+  int peakInvalidRemembered() {
+    return peakInvalidRemembered.get();
+  }
+
+  /** For tests: the Flows pick-up skips here for now, as they couldn't be resumed or their records can't be used. */
+  int deferredFlows() {
+    return unresumableUntil.size();
   }
 
   /** For tests: the most keys a round with pages read again remembered at once, over every round so far. */
@@ -1020,7 +1218,8 @@ public final class ClusterExecutor {
    */
   private Future<Void> pickUpWithin(
       int limit, Node current, Supplier<Node> nodes, int capacity, @Nullable RoundTracking round) {
-    RoundCandidates candidates = new RoundCandidates(round, current);
+    RoundCandidates candidates =
+        new RoundCandidates(round, current, () -> reservations.isClosed() || !current.equals(nodes.get()));
     long winsBefore = adaptivePeers == null ? 0 : acquisitions.get();
     return new AcquisitionWindow<Row>(
             limit,
@@ -1030,6 +1229,9 @@ public final class ClusterExecutor {
             adaptivePeers != null,
             candidates::nextPage,
             row -> {
+              if (candidates.invalidThisRound(row)) {
+                return null;
+              }
               Reservations.Reservation reservation = reserve(row, Instant.now());
               if (reservation == null) {
                 return null;
@@ -1038,10 +1240,14 @@ public final class ClusterExecutor {
               if (round != null) {
                 round.reserved++;
               }
-              return acquire(current, reservation, row, round);
+              return acquire(current, reservation, row, round, candidates::foundInvalid);
             })
         .run()
-        .onComplete(done -> candidates.endBatch())
+        .onComplete(
+            done -> {
+              candidates.settleFailures();
+              candidates.endBatch();
+            })
         .map(
             capacityFull -> {
               if (adaptivePeers != null && capacityFull && acquisitions.get() > winsBefore
@@ -1076,7 +1282,10 @@ public final class ClusterExecutor {
    * again from the same cursor after every batch that attempted an acquisition. A read with nothing to attempt, none
    * there or every one skipped here, is followed by the page after it, if there may be one; otherwise the round ends.
    * It ends too once capacity is full, at shutdown, or with the node. Acquisitions that keep failing on Flows that
-   * stay in the reads keep it reading, one query a batch, for as long as that lasts.
+   * stay in the reads keep it reading, one query a batch, for as long as that lasts: after the second failing batch in
+   * a row, each read waits, from 10 ms, doubling, up to the poll interval or a second (REL-01 A, {@link
+   * #settleFailures}). A Flow whose record can't be used is skipped here for a while instead (REL-01 C), and for the
+   * rest of the round in any case, so a page of them is passed whatever the waits.
    *
    * <p>Used by one thread at a time, as {@link AcquisitionWindow} does.
    */
@@ -1115,14 +1324,65 @@ public final class ClusterExecutor {
     private int batchLimit =
         refreshCandidatesAfter == Builder.NO_REFRESH ? Integer.MAX_VALUE : refreshCandidatesAfter;
 
-    RoundCandidates(@Nullable RoundTracking round, Node owner) {
+    /** Whether to try no more: shutting down, or {@link #owner} is no longer the node. */
+    private final BooleanSupplier stopped;
+    /** Adaptive: a batch was read, and not yet counted toward failure backoff. */
+    private boolean batchOpen;
+    /** Adaptive: {@link #acquisitions} as the batch was read. */
+    private long winsAtRead;
+    /** Adaptive: {@link #failedAcquisitions} as the batch was read. */
+    private long failuresAtRead;
+    /**
+     * Adaptive: the Flows this round found invalid records (REL-01 C), skipped while the reads still have them, even if
+     * their deferral expires meanwhile: otherwise failure backoff's waits could outlast a short deferral, and the round
+     * would try the same records again before getting past them. Each read keeps only those it has, so moving on to
+     * the next page forgets them all, and there are never more than a page. Added to as acquisitions end, on any
+     * thread.
+     */
+    private final Set<String> invalid = ConcurrentHashMap.newKeySet();
+
+    RoundCandidates(@Nullable RoundTracking round, Node owner, BooleanSupplier stopped) {
       this.owner = owner;
       this.round = round;
+      this.stopped = stopped;
+    }
+
+    /**
+     * Adaptive: counts the batch since the last read toward failure backoff, once, if it attempted any. A win starts the
+     * count over; none won, with an attempt {@code FAILED}, {@code CONFLICT} or {@code OUTCOME_UNKNOWN}, is one more
+     * failing batch; one lost only to others ({@code TAKEN_BY_ANOTHER}, {@code NOT_RUNNING}) changes nothing.
+     * Adaptive batches settle before the next read, and rounds don't overlap: what was counted since the read is the
+     * batch's own.
+     *
+     * @return how long to wait before the next read: none, but after the second failing batch in a row
+     */
+    long settleFailures() {
+      if (!batchOpen) {
+        return 0;
+      }
+      batchOpen = false;
+      if (attempts == 0) {
+        return 0;
+      }
+      boolean won = acquisitions.get() > winsAtRead;
+      boolean failed = failedAcquisitions.get() > failuresAtRead;
+      if (!won && !failed) {
+        return 0;
+      }
+      FailureBackoff backoff = backoffOf(owner);
+      long wait = backoff.settle(won, failed, firstFailureWaitMillis, maxFailureWaitMillis);
+      if (wait > 0 && observer.enabled()) {
+        ClusterObserver.PickUpBackoff event =
+            new ClusterObserver.PickUpBackoff(backoff.failingBatches(), Duration.ofMillis(wait));
+        observer.call("onPickUpBackoff", o -> o.onPickUpBackoff(event));
+      }
+      return wait;
     }
 
     /** Reads the page again if it has candidates left, or else the next; null if there's none. */
     @Nullable
     Future<Iterator<Row>> nextPage(int remaining) {
+      long wait = settleFailures();
       endBatch();
       Page current = page;
       // Adaptive: a batch that attempted any reads its cursor again, even with its read used up; only a read with
@@ -1135,16 +1395,33 @@ public final class ClusterExecutor {
         attemptsAtCursor = 0;
       }
       Kind kind = current == null ? Kind.FIRST : before == current ? Kind.NEXT : Kind.REFRESH;
+      if (wait > 0) {
+        // Polls and requests meanwhile find the round running: they're answered once it ends
+        return waitBeforeRead(wait, stopped)
+            .compose(
+                waited ->
+                    stopped.getAsBoolean()
+                        ? Future.succeededFuture(Collections.<Row>emptyIterator())
+                        : read(kind, remaining));
+      }
+      return read(kind, remaining);
+    }
+
+    private Future<Iterator<Row>> read(Kind kind, int remaining) {
       PickUpPeers.Position position = adaptivePeers == null ? null : position(adaptivePeers);
       return readPage(before, kind, position)
           .map(
               read -> {
                 forgetAllBut(read);
+                forgetInvalidAllBut(read);
                 page = read;
                 rest = read.candidates.iterator();
                 lookedAt = 0;
                 if (position != null && adaptivePeers != null) {
                   batchLimit = position.batchSize(read.size, remaining, adaptiveOffset);
+                  batchOpen = true;
+                  winsAtRead = acquisitions.get();
+                  failuresAtRead = failedAcquisitions.get();
                   startBatch(kind, read.size);
                   if (read.size > 0) {
                     notifyPeers(adaptivePeers);
@@ -1231,6 +1508,35 @@ public final class ClusterExecutor {
       lastHintNanos = now;
       winsAtHint = wins;
       signal(ClusterObserver.PickUpSignal.Kind.HINT_SENT, asked);
+    }
+
+    /** Whether {@code row}'s Flow was found an invalid record in this round: then it's skipped, as deferred. */
+    boolean invalidThisRound(Row row) {
+      return !invalid.isEmpty() && invalid.contains(row.getString("flow_id"));
+    }
+
+    void foundInvalid(String flowId) {
+      invalid.add(flowId);
+      remembered();
+    }
+
+    private void remembered() {
+      int size = invalid.size();
+      invalidRemembered.set(size);
+      peakInvalidRemembered.accumulateAndGet(size, Math::max);
+    }
+
+    /** Forgets the invalid records {@code read} doesn't have: those of a page passed, or gone from this one. */
+    private void forgetInvalidAllBut(Page read) {
+      if (invalid.isEmpty()) {
+        return;
+      }
+      Set<String> present = new HashSet<>();
+      for (Row row : read.candidates) {
+        present.add(row.getString("flow_id"));
+      }
+      invalid.retainAll(present);
+      remembered();
     }
 
     /** {@code row} is being tried, rather than skipped. */
@@ -1407,7 +1713,7 @@ public final class ClusterExecutor {
                 if (left > 0) {
                   Reservations.Reservation reservation = reserve(row, now);
                   if (reservation != null) {
-                    acquisitions.add(acquire(current, reservation, row, round));
+                    acquisitions.add(acquire(current, reservation, row, round, null));
                     left--;
                   }
                 }
@@ -1452,7 +1758,11 @@ public final class ClusterExecutor {
    * the next round. Completes with its outcome once an acquired Flow is on its way, not once it has run.
    */
   private Future<ClusterObserver.Acquisition.Outcome> acquire(
-      Node current, Reservations.Reservation reservation, Row candidate, @Nullable RoundTracking round) {
+      Node current,
+      Reservations.Reservation reservation,
+      Row candidate,
+      @Nullable RoundTracking round,
+      @Nullable Consumer<String> invalidFound) {
     long flowKey = candidate.getLong("flow_key");
     boolean first = !CandidateQuery.hasResource(candidate);
     long started = observer.nanoTime();
@@ -1489,6 +1799,18 @@ public final class ClusterExecutor {
               boolean committed = acquired.succeeded() && token != null;
               ClusterObserver.Acquisition.Outcome outcome =
                   committed ? ClusterObserver.Acquisition.Outcome.ACQUIRED : acquisitionOutcome(acquired.cause());
+              ClusterObserver.Acquisition.FailureClass failureClass =
+                  outcome == ClusterObserver.Acquisition.Outcome.FAILED ? failureClass(acquired.cause()) : null;
+              if (countsAsFailing(outcome)) {
+                failedAcquisitions.incrementAndGet();
+              }
+              if (failureClass == ClusterObserver.Acquisition.FailureClass.INVALID_RECORD && adaptivePeers != null) {
+                // Before the batch settles: the next read skips it
+                deferInvalidRecord(reservation.flowId, acquired.cause());
+                if (invalidFound != null) {
+                  invalidFound.accept(reservation.flowId);
+                }
+              }
               // Only a committed acquisition's start uses it; one not committed is dropped
               EarlyStart start = committed ? early.get() : null;
               if (round != null && committed) {
@@ -1502,7 +1824,8 @@ public final class ClusterExecutor {
                         Duration.ofNanos(Math.max(0, System.nanoTime() - started)),
                         committed ? null : Transactions.unwrap(acquired.cause()),
                         early.get() != null
-                            && (committed || outcome == ClusterObserver.Acquisition.Outcome.OUTCOME_UNKNOWN));
+                            && (committed || outcome == ClusterObserver.Acquisition.Outcome.OUTCOME_UNKNOWN),
+                        failureClass);
                 observer.call("onAcquisition", o -> o.onAcquisition(event));
               }
               if (committed && token != null) {
@@ -1562,17 +1885,23 @@ public final class ClusterExecutor {
    * The row of the Flow just locked, if it may be run; otherwise fails, which rolls the lock back.
    *
    * @param first whether its resource was just created: then only if it never ran. The candidate was read as such, but
-   *     it may have run and finished since, which deleted its resource.
+   *     it may have run and finished since, which deleted its resource. One that ran and isn't final has a record that
+   *     can't be used: {@link InvalidFlowRecordException}. Found only here, on a Flow read as SUBMITTED: pick-up never
+   *     reads a RUNNING Flow without its resource (its query joins the resource), so such a Flow isn't found at all.
    */
   static Future<StoredFlow> acquirable(@Nullable StoredFlow stored, String flowId, boolean first) {
     if (stored == null || stored.status().isFinal() || !stored.flowId().equals(flowId)) {
       return Future.failedFuture(new NotRunningException(flowId));
     }
     if (first && stored.status() != FlowStatus.SUBMITTED) {
+      Checkpoint at = stored.at();
       return Future.failedFuture(
-          new IllegalStateException(
-              "Flow " + flowId + " ran before, but its F-Locker resource is missing: it isn't created anew, as an"
-                  + " earlier owner's token might match it"));
+          new InvalidFlowRecordException(
+              flowId,
+              at == null ? null : at.name(),
+              "it ran before, but its F-Locker resource is missing: it isn't created anew, as an earlier owner's token"
+                  + " might match it",
+              null));
     }
     return Future.succeededFuture(stored);
   }
@@ -1621,6 +1950,54 @@ public final class ClusterExecutor {
       return ClusterObserver.Acquisition.Outcome.CONFLICT;
     }
     return ClusterObserver.Acquisition.Outcome.FAILED;
+  }
+
+  /**
+   * What kind of failure an acquisition that ended {@code FAILED} with {@code error} was: by its type, never its
+   * message. A pool that timed out says so only in its message: it's {@code UNCLASSIFIED}.
+   */
+  static ClusterObserver.Acquisition.FailureClass failureClass(Throwable error) {
+    Throwable cause = Transactions.unwrap(error);
+    if (cause instanceof InvalidFlowRecordException) {
+      return ClusterObserver.Acquisition.FailureClass.INVALID_RECORD;
+    }
+    if (cause instanceof MySQLException || cause instanceof ClosedConnectionException || cause instanceof IOException) {
+      return ClusterObserver.Acquisition.FailureClass.INFRASTRUCTURE;
+    }
+    return ClusterObserver.Acquisition.FailureClass.UNCLASSIFIED;
+  }
+
+  /**
+   * Whether an acquisition so ended makes a batch without a win a failing one: nothing shows that another executor
+   * got anywhere with it.
+   */
+  static boolean countsAsFailing(ClusterObserver.Acquisition.Outcome outcome) {
+    return outcome == ClusterObserver.Acquisition.Outcome.FAILED
+        || outcome == ClusterObserver.Acquisition.Outcome.CONFLICT
+        || outcome == ClusterObserver.Acquisition.Outcome.OUTCOME_UNKNOWN;
+  }
+
+  /**
+   * REL-01 C: {@code flowId}'s record can't be used, and every attempt would fail alike until it's repaired: pick-up
+   * here skips it for {@link #unresumableBackoff}, as it does a Flow it couldn't resume. Other executors find it for
+   * themselves, each at the cost of an attempt.
+   */
+  private void deferInvalidRecord(String flowId, Throwable error) {
+    Instant until = Instant.now().plus(unresumableBackoff);
+    unresumableUntil.put(flowId, until);
+    log(
+        Level.WARNING,
+        "Flow " + flowId + "'s record can't be used; not picked up here again before " + until,
+        Transactions.unwrap(error));
+  }
+
+  /**
+   * Forgets the deferrals that have expired, also of Flows not read here again, e.g. as another executor finished
+   * them: what's kept is at most what was deferred in one {@link #unresumableBackoff}.
+   */
+  private void forgetExpiredDeferrals() {
+    Instant now = Instant.now();
+    unresumableUntil.values().removeIf(until -> !now.isBefore(until));
   }
 
   /**
@@ -1674,11 +2051,13 @@ public final class ClusterExecutor {
   // ---------------- Internal: sweep ----------------
 
   /**
-   * Releases Flows this process's lock holds that no reservation covers: releases given up, bookkeeping lost. The
+   * Forgets expired deferrals, then releases Flows this process's lock holds that no reservation covers: releases
+   * given up, bookkeeping lost. The
    * rows are read first, the registry checked after: any acquisition that could have produced a row read took its
    * reservation before the row existed.
    */
   void sweep() {
+    forgetExpiredDeferrals();
     Node current = currentNode();
     if (current == null || reservations.isClosed() || !sweeping.compareAndSet(false, true)) {
       return;
@@ -1913,7 +2292,11 @@ public final class ClusterExecutor {
     private double adaptiveOffset = -0.5;
     /** Asked for each page: a {@link ThreadLocalRandom} belongs to the thread using it. */
     private Supplier<? extends Random> pageRandom = ThreadLocalRandom::current;
-    private PickUpPartition partition = PickUpPartition.CONTIGUOUS;
+    private PickUpPartition partition = PickUpPartition.INTERLEAVED;
+    /** Adaptive failure backoff's first wait (REL-01 A): about an acquisition's round trip. */
+    static final Duration FIRST_FAILURE_WAIT = Duration.ofMillis(10);
+
+    private Duration firstFailureWait = FIRST_FAILURE_WAIT;
     @Nullable private BiConsumer<PickUpPeers.Position, List<String>> adaptiveReads;
     private Consumer<FlowFuture<?>> onExecution = execution -> {};
     private Set<Checkpoint> checkpoints = FlowerPersistence.DEFAULT_CHECKPOINTS;
@@ -2157,9 +2540,30 @@ public final class ClusterExecutor {
       return this;
     }
 
-    /** For the benchmark: which of an adaptive page's candidates are preferred, in place of v1's contiguous slice. */
-    Builder pickUpPartition(PickUpPartition value) {
+    /**
+     * With {@link #adaptivePickUp}: which of a page's candidates each executor prefers, given its {@link
+     * PickUpPeers.Position}. {@link PickUpPartition#INTERLEAVED} by default: every {@code count}-th candidate. {@link
+     * PickUpPartition#CONTIGUOUS} is adaptive pick-up v1's, a slice of the page. Ignored without adaptive pick-up.
+     *
+     * <p>REL-01 measured both (docs/adaptive-pickup-paper.md). Interleaving loses about twice as many claims to other
+     * executors, and costs some healthy throughput: contiguous slices were faster in 10 of 12 matched pairs, by a
+     * median of 0–8% depending on the workload. In exchange it spreads work more evenly over the executors; with 90
+     * failing Flows at the front of the queue it kept all four executors starting healthy work, where contiguous
+     * slices kept one; and when an executor dies it leaves one Flow of its share waiting for the others to see it
+     * gone, where a contiguous slice leaves up to a quarter of a page.
+     */
+    public Builder pickUpPartition(PickUpPartition value) {
       partition = Objects.requireNonNull(value, "partition");
+      return this;
+    }
+
+    /** For tests: adaptive failure backoff's first wait; zero for none, as adaptive pick-up v1. */
+    Builder firstFailureWait(Duration value) {
+      Objects.requireNonNull(value, "firstFailureWait");
+      if (value.isNegative()) {
+        throw new IllegalArgumentException("firstFailureWait must not be negative: " + value);
+      }
+      firstFailureWait = value;
       return this;
     }
 

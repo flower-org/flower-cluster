@@ -1,8 +1,8 @@
 # REL-01: persistent acquisition failures
 
-Status: **design review, round 5**. Nothing is implemented. Codex reviewed rounds 1–4; its corrections are folded in below. REL-02 covers the integration tests and REL-03 the matched benchmarks.
+Status: **implemented, 28 December 2026, awaiting validation.** Interleaving is the default partition, and A, C and the failure classification are in. See [the implementation](#implementation-28-december-2026). REL-02 covers the integration tests and REL-03 the matched benchmarks.
 
-Adaptive pick-up v1 is frozen. Every proposal here keeps the following unless it says otherwise and asks for approval:
+Sections 1–10 are the design as reviewed. They describe adaptive pick-up v1, before these changes. Every proposal there kept the following unless it said otherwise:
 - each fresh read is authoritative;
 - a Flow whose acquisition failed is eligible again at once;
 - no cumulative budget, remembered keys or stale-page draining;
@@ -14,14 +14,14 @@ Every delay or threshold below is a proposal, with its reasoning.
 
 | Proposal | Decision |
 |---|---|
-| A: exponential failure backoff | Approved in principle (section 4) |
+| A: exponential failure backoff | **Implemented** (section 4). `CONFLICT` counts as a failure: confirmed |
 | B: spill into other segments after failures | Deferred |
-| C: defer invalid records locally | Reconsidered: proposed design in section 3, to approve before implementation |
+| C: defer invalid records locally | **Implemented**, as designed in section 3 |
 | D: lock-wait tuning | Separate investigation |
 | F: move on after two failing batches | **Rejected**: it skips untried healthy Flows (section 3) |
 | Idle backoff | None: polling is unchanged |
-| Observer: classify `FAILED` | Approved: keep `FAILED`, add a classification backed by dedicated exception types (section 6) |
-| Interleaved partitioning (architect) | Experiment approved: isolated benchmark hook against frozen v1, without A or C (section 10) |
+| Observer: classify `FAILED` | **Implemented**: `FAILED` kept, with a classification backed by exception types (section 6). The invalid-record type is in `flower-persistence-mysql`: approved |
+| Interleaved partitioning (architect) | **The default**, after the healthy, failure and executor-death series. Contiguous stays available as an option |
 | **Progress with ≥ 100 broken records** | **Release-blocking for adaptive pick-up.** C answers invalid records; section 3 lists what's left |
 
 ## 1. The problem as measured
@@ -510,3 +510,99 @@ Measure separately
 Partitioning can affect access to free work. Owned Flows still require
 membership cleanup and fencing. A faster first group alone says nothing
 about the second.
+
+## Implementation, 28 December 2026
+
+Approved after the executor-death series: interleaving as the default, A, C and the classification. Nothing else about adaptive pick-up changed. Segments, shuffling, batch size, settlement, fencing and the exit rule are as in v1. Pick-up without adaptive peers is unchanged.
+
+### Partition
+
+`PickUpPartition` is public. `Builder.pickUpPartition` chooses it, with `INTERLEAVED` as the default and `CONTIGUOUS` as v1's.
+
+The decision weighs distribution and resilience above a few percent of healthy throughput. The figures, from the [adaptive pick-up paper](adaptive-pickup-paper.md), are medians of matched pairs:
+
+| | Contiguous | Interleaved |
+|---|---|---|
+| Healthy: claims lost to other executors (S8) | 12.9% of attempts | 23.8% |
+| Healthy: throughput (S8 and the S13 replication) | faster in 10 of 12 pairs | median cost 0%, 1.4%, 4.0% and 8.1% in the four workload cells |
+| Healthy: gap between the busiest and the quietest executor | | 68–84% smaller, in all 12 pairs |
+| 90 failing Flows at the front (S9) | 299 Transitions/s, one executor starting healthy work | 356 Transitions/s, all four; a seventh of the failed attempts |
+| Executor death, worst rank (S10) | 22–25 Flows waited 9–16 s for membership to converge | exactly one |
+
+S9 ran without A or C. Both now apply to either partition.
+
+### Classification
+
+`ClusterObserver.Acquisition` has a `failureClass`, set for `FAILED` only:
+- **`INVALID_RECORD`:** `InvalidFlowRecordException`, new in `flower-persistence-mysql`. It's an `IllegalStateException`, as these reads failed before, and it keeps the original exception as its cause, the FlowId and the stored checkpoint name.
+  - `MySqlFlowStore.toStored` throws it for an unknown status or checkpoint name, for columns that contradict each other, and for values `StoredFlow` refuses.
+  - `ClusterExecutor.acquirable` throws it for a Flow that ran but has no F-Locker resource. This catches the inconsistency only on the acquisition path, for a Flow read as `SUBMITTED` that has run since. The candidate query joins the resource of a `RUNNING` Flow with an inner `STRAIGHT_JOIN`, so a `RUNNING` Flow already missing its resource is never read, and pick-up doesn't detect it at all. Finding such orphaned records would need a separate check, outside REL-01.
+- **`INFRASTRUCTURE`:** a `MySQLException`, a `ClosedConnectionException` or an `IOException`.
+- **`UNCLASSIFIED`:** anything else. Vert.x reports a pool's checkout timeout as a plain `VertxException`, distinguishable only by its message, so it's unclassified. Nothing is classified by message.
+
+Database and connection failures are never invalid records: only the store's own checks and `acquirable` throw that type.
+
+### A: failure backoff
+
+As designed in section 4, with these specifics:
+- **Accounting.** An executor counts its acquisitions that end `FAILED`, `CONFLICT` or `OUTCOME_UNKNOWN`, whether or not there's an observer. A batch with any of those and no win is a failing batch. A win resets the count. A batch lost only to `TAKEN_BY_ANOTHER` or `NOT_RUNNING` leaves the count as it is, and doesn't wait.
+- **Invalid records count too.** They end `FAILED`, so passing a page of them costs a few short waits: 0, 10 and 20 ms for the first three failing batches.
+- **Where the wait is.** In v1 a round reads again from the same cursor after a batch that attempted anything. That's kept: the round waits, then reads. Rounds don't overlap, so polls and requests during the wait find the round running, and are answered once it ends.
+- **A round that ends during a wait,** for example as its lock is found gone, leaves the deadline behind. Every way a round starts goes through `startRound`, which then starts none and requests one round at the deadline.
+- **Membership.** The count and the deadline belong to the membership instance. A new instance starts with none. When the instance is lost, `onLost` discards its count and ends a round's pending wait at once. The round sees the node gone and ends without reading, so the next instance's rounds aren't held back by up to a second. A loss can come after the wait is decided but before it's registered, and then finds nothing to cancel. Because `onLost` clears the node first, the wait checks the node again once registered and ends at once if it's gone.
+- **Shutdown.** It gives up a pending wait, as it does a release's pending retry, so the round ends without another read.
+- **Observer.** `onPickUpBackoff(failingBatches, delay)` reports each wait.
+- **Tests only.** The package-private `Builder.firstFailureWait` sets the first wait. Zero turns backoff off, which `PickUpTest` uses to pin down v1's behavior.
+
+### C: invalid records deferred
+
+As designed in section 3:
+- **Scope.** An adaptive executor defers a Flow whose acquisition failed `INVALID_RECORD` for `unresumableBackoff`, in the map that holds unresumable Flows. Only that class defers. Pick-up without adaptive peers defers nothing: it passes a failing Flow after one attempt anyway.
+- **Within a round.** A Flow found invalid in the current round stays skipped while the round's reads still contain it, even if its deferral expires meanwhile. Codex found that without this, progress depended on timing. With 100 invalid records, a 50 ms deferral and the production backoff, the waits outlasted the first deferrals before the page was passed. The round then tried the same records again, 207 attempts, and never reached the healthy Flow behind them. Only `INVALID_RECORD` Flows are kept. Each read keeps only the ones it contains, so passing to the next page forgets them all, and there are never more than a page's worth. There's no general attempted-key suppression and no budget. The next round starts with none, so an expired deferral is retried as before. A repaired record can stay skipped past its deferral while the round keeps reading the page that holds it; it's tried once the round moves on or ends.
+- **Expiry.** The sweep's timer forgets expired deferrals, those of Flows not read again included. That bounds the map, and fixes the leak section 3 described for unresumable Flows.
+- **Logging.** Each deferral is logged as a warning, with the FlowId and the time it ends.
+
+### Review, 28 December 2026
+
+Codex approved:
+- deferral in adaptive pick-up only;
+- the interleaved default, with contiguous as an explicit option;
+- backoff for batches that only conflicted;
+- invalid records counting toward backoff;
+- pool checkout timeouts staying `UNCLASSIFIED`;
+- failure counting that doesn't depend on an observer.
+
+Its findings are addressed above:
+- the deferral kept while the round reads the page;
+- the wait ended at a membership loss, in either order;
+- the detection limit of a missing resource;
+- what the round remembers bounded to one page.
+
+### Tests
+
+`PickUpFailuresTest`, without a database:
+- **Classification:** each failure type maps to its class, a wrapped one included. Only `FAILED` has a class. A Flow that ran without its resource is an invalid record.
+- **Waits:** none after the first failing batch, then 10, 20, 40 ms… up to the cap, and the cap follows a shorter poll interval. A win resets the count, and contention changes nothing.
+- **A round's reads:** they're spaced by the waits, from the same cursor. That holds without an observer. Losses to other executors don't wait. `CONFLICT` and `OUTCOME_UNKNOWN` count.
+- **Wake-ups:** polls and requests during a wait read nothing, and one round follows at its end.
+- **Membership and shutdown:**
+  - A replaced node's round ends without reading, and the new node starts with no count.
+  - A membership loss ends a 1 s wait at once, also when it comes before the wait is registered.
+  - A shutdown during a wait ends the round without a read.
+- **C:**
+  - A page of 9 invalid records ahead of 9 healthy Flows: each invalid record is tried once, and every healthy Flow is tried in the same round.
+  - Codex's reproduction: 100 invalid records, rank 0 of four, a 50 ms deferral and the production backoff. Each record is tried once, and the healthy Flow behind them is reached.
+  - The invalid records of a page that has been passed are forgotten.
+  - Codex's 6-invalid, 3-healthy batch, in due order: all three healthy Flows are tried.
+  - `UNCLASSIFIED`, `CONFLICT` and `INFRASTRUCTURE` failures are never deferred.
+  - A deferral expires, and the Flow is tried again.
+  - The sweep forgets expired deferrals.
+  - Pick-up without peers defers nothing.
+- **Partition:** interleaving is the default.
+
+`InvalidFlowRecordTest` in `flower-persistence-mysql` covers valid records, unknown checkpoint names, unknown statuses and contradictory columns.
+
+### Not covered: for REL-02 and REL-03
+
+- **A win resetting the count, in a round.** The fake database can't commit an acquisition, so this is tested on the count itself. The integration tests should cover it.
+- **Pages of failures that aren't invalid records,** as section 3 describes under "What C doesn't cover": partial write failures, and Flow-table writes failing while heartbeats work. A spaces the reads, but healthy Flows behind a full page of such failures still wait. REL-02 and REL-03 measure whether that happens in practice.

@@ -21,6 +21,14 @@ Each page uses one position for both segment order and batch size. With shufflin
 
 The first measurements below used a scratch build. The port uses a membership view instead of hard-coded ranks, and guards against repeated hints on unclaimable pages. That guard was not part of the scratch build. Measurements from [the integrated build](#integrated-adaptive-pick-up-27-december-2026) on used the port. With `FLOWER_BENCHMARK_ADAPTIVE_OFFSET` set, the benchmark notifies all executors on submission by default, so set `FLOWER_BENCHMARK_NOTIFY` explicitly in control runs. A nonempty read can notify peers at most every 100 ms. Another notification requires a local win since the last one, a poll round, or a round whose first page was empty. The database still decides ownership.
 
+### Partition, failure backoff and invalid records
+
+Each executor prefers every `count`-th row of the page, from the one at its rank: `PickUpPartition.INTERLEAVED`, the default. `builder.pickUpPartition(PickUpPartition.CONTIGUOUS)` keeps adaptive pick-up v1's contiguous slice. Contiguous slices lose about half as many claims and were slightly faster on healthy work. Interleaving spreads work more evenly, keeps every executor productive when failing Flows are concentrated in one slice, and when an executor dies leaves one row of its share waiting rather than a quarter of a page. The [REL-01 design](rel-01-design.md#implementation-28-december-2026) gives the figures.
+
+Acquisitions that keep failing don't make an adaptive executor read in a tight loop. Once two batches in a row acquired nothing and had an attempt end `FAILED`, `CONFLICT` or `OUTCOME_UNKNOWN`, each read waits: 10 ms, doubling, at most the poll interval and at most a second. A win starts the count over. Batches lost only to other executors don't count. Polls and requests during a wait are answered after it.
+
+A Flow whose stored record can't be used, such as one saved at a checkpoint name this version doesn't know, fails the same way at every attempt. An adaptive executor tries it once and then skips it for `unresumableBackoff`, 5 minutes by default, as it skips a Flow it couldn't resume, and while that round still reads its page, even if the deferral expires sooner. A page full of such records is passed, and the Flows behind it are picked up. Each executor finds each one for itself, at the cost of one attempt. A repaired record waits out its deferral. Acquisition events give each `FAILED` outcome a class: `INFRASTRUCTURE`, `INVALID_RECORD` or `UNCLASSIFIED`.
+
 ## Live submissions
 
 For live traffic use running executors and a 1,000 ms fallback poll. The adaptive in-process benchmark profile wakes all eligible executors by default. Use the existing one-recipient profile below as the control. The executor already defaults to a 1,000 ms poll. The benchmark still defaults to a backlog and 100 ms polling.

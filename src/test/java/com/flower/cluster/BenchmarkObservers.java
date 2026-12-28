@@ -245,6 +245,14 @@ final class BenchmarkObservers {
         }
 
         @Override
+        public void onPickUpBackoff(PickUpBackoff event) {
+          // REL-01 A: each wait before a read, and their total
+          Window w = window;
+          w.count("pickup-backoff");
+          w.add("pickup-backoff-millis", event.delay().toMillis());
+        }
+
+        @Override
         public void onPickUpBatch(PickUpBatch event) {
           Window w = window;
           String source = event.read().toString();
@@ -265,6 +273,10 @@ final class BenchmarkObservers {
             if (acquired != null) {
               acquired.accept(event.flowId());
             }
+          }
+          if (event.failureClass() != null) {
+            // REL-01: FAILED, by class
+            w.count("acquisition-failure|" + event.failureClass());
           }
           if (event.firstCheckpoint()) {
             // A checkpoint, written by the acquisition: FIX-12C

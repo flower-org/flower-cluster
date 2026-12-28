@@ -8,16 +8,21 @@ import java.util.Random;
 import javax.annotation.Nullable;
 
 /**
- * Which of an adaptive page's candidates an executor prefers: an experiment, for the benchmark only (REL-01,
- * section 10). Not public, and not a setting: {@link #CONTIGUOUS}, adaptive pick-up v1's, is the executor's.
+ * Which of an adaptive page's candidates an executor prefers: see {@link ClusterExecutor.Builder#pickUpPartition}.
+ * {@link #INTERLEAVED} is the default.
  *
  * <p>Either way the executor's preferred candidates come first, then the rest as fallback, each shuffled on its own
  * if there's a {@code random}, and in the order read otherwise. Positions are those of the page as read, before any
  * shuffle. The SQL cursor is taken from the page as read too, so how it's ordered never changes what the next page
  * is.
  */
-enum PickUpPartition {
-  /** Adaptive pick-up v1: a contiguous slice of the page, {@link PickUpPeers.Position#order}. */
+public enum PickUpPartition {
+  /**
+   * Adaptive pick-up v1's: a contiguous slice of the page, the executor's rank's share. Slightly more healthy
+   * throughput, as executors' preferred candidates shift less between reads. But the slice of an executor that died
+   * waits at the front of the page until its peers see it gone, and failing Flows that share a slice stop its
+   * executor.
+   */
   CONTIGUOUS {
     @Override
     <T> int order(PickUpPeers.Position position, List<T> candidates, @Nullable Random random) {
@@ -29,7 +34,12 @@ enum PickUpPartition {
     }
   },
 
-  /** Every {@code count}-th candidate of the page as read, from the one at the executor's rank: position % count. */
+  /**
+   * The default: every {@code count}-th candidate of the page as read, from the one at the executor's rank, so
+   * position % count. Each executor's preferred candidates are spread over the page. An executor that died leaves one
+   * of every {@code count} waiting, not a slice at the front, and failing Flows next to each other fall to different
+   * executors.
+   */
   INTERLEAVED {
     @Override
     <T> int order(PickUpPeers.Position position, List<T> candidates, @Nullable Random random) {

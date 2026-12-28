@@ -46,6 +46,12 @@ public interface ClusterObserver {
   /** Adaptive pick-up only: one batch of a round, once its acquisitions have all ended. */
   default void onPickUpBatch(PickUpBatch event) {}
 
+  /**
+   * Adaptive pick-up only: after consecutive failing batches, the executor waits before its next read (REL-01). Not
+   * called for the first failing batch, which is read again at once.
+   */
+  default void onPickUpBackoff(PickUpBackoff event) {}
+
   /** Observes nothing: the default. No event is built for it, and no clock read. */
   ClusterObserver NONE = new ClusterObserver() {};
 
@@ -143,6 +149,23 @@ public interface ClusterObserver {
   record PickUpBatch(CandidatesRead.Kind read, int visible, int planned, int attempted, int acquired) {}
 
   /**
+   * An adaptive executor waits before its next read, after consecutive failing batches: batches that acquired
+   * nothing, with at least one acquisition {@link Acquisition.Outcome#FAILED}, {@link Acquisition.Outcome#CONFLICT}
+   * or {@link Acquisition.Outcome#OUTCOME_UNKNOWN}. A batch lost only to other executors doesn't count, and a win
+   * starts the count over. Requests and polls meanwhile don't shorten the wait: they're answered after it.
+   *
+   * <ul>
+   *   <li>{@code failingBatches}: consecutive failing batches so far, two or more
+   *   <li>{@code delay}: until the next read; doubling from 10 ms, at most the poll interval, and at most a second
+   * </ul>
+   */
+  record PickUpBackoff(int failingBatches, Duration delay) {
+    public PickUpBackoff {
+      Objects.requireNonNull(delay, "delay");
+    }
+  }
+
+  /**
    * One acquisition of a Flow by pick-up, its first or a later one: one transaction, never retried, as a Flow not
    * acquired is left to the next round.
    *
@@ -150,6 +173,7 @@ public interface ClusterObserver {
    *   <li>{@code flowId}: for logs only
    *   <li>{@code latency}: from reserving the Flow to the outcome
    *   <li>{@code failure}: why it wasn't acquired; null if it was
+   *   <li>{@code failureClass}: for {@link Outcome#FAILED} only, what kind of failure it was; null otherwise
    *   <li>{@code firstCheckpoint}: its transaction wrote the Flow's {@code BEFORE_FLOW} checkpoint too (see {@link
    *       ClusterExecutor.Builder#firstCheckpointInAcquisition}), so the Flow's own save at {@code BEFORE_FLOW}
    *       isn't made. Only if {@link Outcome#ACQUIRED}, or {@link Outcome#OUTCOME_UNKNOWN}: then the checkpoint
@@ -157,10 +181,47 @@ public interface ClusterObserver {
    * </ul>
    */
   record Acquisition(
-      String flowId, Outcome outcome, Duration latency, @Nullable Throwable failure, boolean firstCheckpoint) {
+      String flowId,
+      Outcome outcome,
+      Duration latency,
+      @Nullable Throwable failure,
+      boolean firstCheckpoint,
+      @Nullable FailureClass failureClass) {
+    public Acquisition {
+      if ((outcome == Outcome.FAILED) != (failureClass != null)) {
+        throw new IllegalArgumentException("A failure class goes with FAILED, and only with it: " + outcome);
+      }
+    }
+
+    /** As before {@code failureClass} was reported: a {@link Outcome#FAILED} one is {@link FailureClass#UNCLASSIFIED}. */
+    public Acquisition(
+        String flowId, Outcome outcome, Duration latency, @Nullable Throwable failure, boolean firstCheckpoint) {
+      this(
+          flowId, outcome, latency, failure, firstCheckpoint,
+          outcome == Outcome.FAILED ? FailureClass.UNCLASSIFIED : null);
+    }
+
     /** Without a {@code BEFORE_FLOW} checkpoint: as before {@code firstCheckpoint} was reported. */
     public Acquisition(String flowId, Outcome outcome, Duration latency, @Nullable Throwable failure) {
       this(flowId, outcome, latency, failure, false);
+    }
+
+    /** What kind of failure a {@link Outcome#FAILED} acquisition was, by the type of what it failed with. */
+    public enum FailureClass {
+      /**
+       * The database or the connection to it: a server error, a closed connection, an I/O failure. Not the Flow's
+       * fault. Adaptive pick-up backs off.
+       */
+      INFRASTRUCTURE,
+      /**
+       * The Flow's stored record can't be used: {@link com.flower.persistence.mysql.InvalidFlowRecordException}, e.g.
+       * an unknown checkpoint name, or a Flow that ran but has no F-Locker resource. It fails the same way at every
+       * attempt until it's repaired. Adaptive pick-up doesn't try it again here for {@link
+       * ClusterExecutor.Builder#unresumableBackoff}.
+       */
+      INVALID_RECORD,
+      /** Anything else, e.g. a pool that timed out. Adaptive pick-up backs off, as for {@link #INFRASTRUCTURE}. */
+      UNCLASSIFIED
     }
 
     public enum Outcome {
@@ -185,7 +246,7 @@ public interface ClusterObserver {
       CONFLICT,
       /** Its commit wasn't acknowledged: maybe acquired. Its tentative token is released. */
       OUTCOME_UNKNOWN,
-      /** Failed otherwise, e.g. no connection, or an unexpected database error. */
+      /** Failed otherwise, e.g. no connection, or an unexpected database error: see {@link FailureClass}. */
       FAILED
     }
   }

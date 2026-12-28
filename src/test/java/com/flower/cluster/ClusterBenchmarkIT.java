@@ -758,6 +758,12 @@ public class ClusterBenchmarkIT {
         if (OBSERVING) {
           BenchmarkObservers.Window own = observedWindows.get(i);
           line(report, "    observed: %s", summary(own, "acquisition|"));
+          String failureClasses = summary(own, "acquisition-failure|");
+          line(
+              report,
+              "    failed by class: %s; failure backoff: %d waits, %d ms in all",
+              failureClasses.isEmpty() ? "none" : failureClasses, own.sum("pickup-backoff"),
+              own.sum("pickup-backoff-millis"));
           line(report, "    observed: %s", summary(own, "heartbeat|"));
           String losses = summary(own, "lost|");
           line(report, "    observed: %s", losses.isEmpty() ? "no loss" : losses);
