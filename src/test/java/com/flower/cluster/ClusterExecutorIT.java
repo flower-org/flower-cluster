@@ -57,6 +57,7 @@ import com.flower.persistence.anno.Persistent;
 import com.flower.persistence.mysql.FlowWriteConflictException;
 import com.flower.persistence.mysql.FlowWriteEvent;
 import com.flower.persistence.mysql.HookedWrite;
+import com.flower.persistence.mysql.InvalidFlowRecordException;
 import com.flower.persistence.mysql.MySqlFlowStore;
 import com.flower.persistence.mysql.RetryPolicy;
 import io.vertx.core.Future;
@@ -138,6 +139,8 @@ public class ClusterExecutorIT {
   private static Pool pool;
   private static MySQLConnectOptions options;
   private final List<ClusterExecutor> executors = new ArrayList<>();
+  /** Pools a test made of its own: closed after its executors shut down. */
+  private final List<Pool> testPools = new ArrayList<>();
 
   @BeforeAll
   static void setUp() throws Exception {
@@ -188,6 +191,10 @@ public class ClusterExecutorIT {
       executor.shutdown().get(60, TimeUnit.SECONDS);
     }
     executors.clear();
+    for (Pool own : testPools) {
+      await(own.close());
+    }
+    testPools.clear();
   }
 
   @Test
@@ -2748,6 +2755,840 @@ public class ClusterExecutorIT {
           assertEquals("ab", run(executor, new ClusterItFlow(1)).getFuture().get(30, TimeUnit.SECONDS).trail);
           assertEquals(rejoined, executor.currentNode(), "the same node since rejoining");
         });
+  }
+
+  // ---------------- REL-02: pick-up failures against the database ----------------
+
+  /** Adaptive pick-up's tests' Flows: ids of their own, so runs from other tests never count. */
+  private static final java.util.concurrent.atomic.AtomicLong REL02_IDS = new java.util.concurrent.atomic.AtomicLong(
+      9_000_000);
+
+  /** A first acquisition's checkpoint write, its transaction's last statement, after its INSERT and read. */
+  private static final String FIRST_CHECKPOINT = "`at` = 'BEFORE_FLOW', execute_at = NULL";
+
+  /**
+   * A transient failure: the first acquisition's read of its Flow fails with a real database error, after its
+   * resource was inserted. Rolled back, it leaves nothing, and is tried again at once, in the same round, without a
+   * wait: the first failing batch is retried immediately.
+   */
+  @Test
+  @Timeout(60)
+  void aTransientAcquisitionFailureIsRetriedAtOnceAndRecovers() throws Exception {
+    AcquisitionFaults faults = new AcquisitionFaults(0);
+    faults.failNext(PICK_UP, 1);
+    TimedPickUp seen = new TimedPickUp();
+    ClusterExecutor worker = startedWith(adaptiveAlone(faults.wrap(ownPool()), "rel02-transient", seen));
+    long[] ids = rel02Ids(3);
+    for (long id : ids) {
+      String unused = loadFlow(id);
+    }
+    worker.requestPickUp();
+    for (long id : ids) {
+      awaitTrue(() -> ranOnce(id), "every Flow ran once, the one whose acquisition failed too");
+    }
+    assertEquals(1, faults.injected.get());
+    List<ClusterObserver.Acquisition> failed = seen.acquisitions(ClusterObserver.Acquisition.Outcome.FAILED);
+    assertEquals(1, failed.size(), failed.toString());
+    assertEquals(ClusterObserver.Acquisition.FailureClass.INFRASTRUCTURE, failed.get(0).failureClass());
+    assertTrue(hasMySqlError(Objects.requireNonNull(failed.get(0).failure()), 1146), String.valueOf(failed));
+    assertEquals(List.of(), seen.of(ClusterObserver.PickUpBackoff.class), "waited after a single failing batch");
+    // The failed transaction's resource was rolled back with it: nothing found the Flow taken
+    assertEquals(List.of(), seen.acquisitions(ClusterObserver.Acquisition.Outcome.TAKEN_BY_ANOTHER));
+    // All in the round that read them: none that read candidates ended before the last acquisition
+    long lastAcquired = seen.lastAt(ClusterObserver.Acquisition.class);
+    assertEquals(
+        List.of(),
+        seen.seen(ClusterObserver.PickUpRound.class).stream()
+            .filter(s -> s.at() < lastAcquired && ((ClusterObserver.PickUpRound) s.event()).candidatesRead() > 0)
+            .toList());
+    assertEquals(ids.length, worker.acquisitions());
+  }
+
+  /**
+   * Failing batches back off, 10 ms doubling; an acquisition that succeeds resets the count, in the database as in
+   * the unit tests: the next Flow's failures start over at the first wait, rather than carrying on from the last.
+   */
+  @Test
+  @Timeout(60)
+  void aWinResetsTheFailureBackoff() throws Exception {
+    AcquisitionFaults faults = new AcquisitionFaults(0);
+    TimedPickUp seen = new TimedPickUp();
+    ClusterExecutor worker = startedWith(adaptiveAlone(faults.wrap(ownPool()), "rel02-reset", seen));
+    long[] ids = rel02Ids(2);
+
+    // Four failing batches of the one Flow, then its acquisition
+    faults.failNext(PICK_UP, 4);
+    String unused = loadFlow(ids[0]);
+    worker.requestPickUp();
+    awaitTrue(() -> ranOnce(ids[0]), "the first Flow ran, at its fifth attempt");
+    assertEquals(List.of(List.of(2, 10L), List.of(3, 20L), List.of(4, 40L)), seen.backoffs());
+
+    // Three more for the next one: from the start again
+    faults.failNext(PICK_UP, 3);
+    unused = loadFlow(ids[1]);
+    worker.requestPickUp();
+    awaitTrue(() -> ranOnce(ids[1]), "the second Flow ran, at its fourth attempt");
+    assertEquals(
+        List.of(List.of(2, 10L), List.of(3, 20L), List.of(4, 40L), List.of(2, 10L), List.of(3, 20L)),
+        seen.backoffs(),
+        "the win didn't reset the count");
+    assertEquals(7, faults.injected.get());
+  }
+
+  /**
+   * Every acquisition fails, for seconds, with a database error, while heartbeats work: the round backs off up to
+   * the cap, min(poll interval, 1 s), the executor's node stays as it was, and once the database accepts
+   * acquisitions again, the Flows run within a wait.
+   */
+  @Test
+  @Timeout(90)
+  void persistentInfrastructureFailuresBackOffUpToTheCapAndRecover() throws Exception {
+    AcquisitionFaults faults = new AcquisitionFaults(0);
+    faults.failAll(PICK_UP);
+    TimedPickUp seen = new TimedPickUp();
+    ClusterExecutor worker = startedWith(adaptiveAlone(faults.wrap(ownPool()), "rel02-persistent", seen));
+    ClusterExecutor.Node node = Objects.requireNonNull(worker.currentNode());
+    long[] ids = rel02Ids(3);
+    for (long id : ids) {
+      String unused = loadFlow(id);
+    }
+    worker.requestPickUp();
+    awaitTrue(
+        () -> seen.backoffs().stream().filter(b -> b.get(1).equals(1_000L)).count() >= 2, "two waits at the cap");
+
+    List<Long> delays = seen.backoffs().stream().map(b -> (Long) b.get(1)).toList();
+    assertEquals(List.of(10L, 20L, 40L, 80L, 160L, 320L, 640L), delays.subList(0, 7), delays.toString());
+    assertTrue(delays.subList(7, delays.size()).stream().allMatch(d -> d == 1_000L), delays.toString());
+    List<ClusterObserver.Acquisition> failed = seen.acquisitions(ClusterObserver.Acquisition.Outcome.FAILED);
+    assertTrue(
+        failed.stream()
+            .allMatch(a -> a.failureClass() == ClusterObserver.Acquisition.FailureClass.INFRASTRUCTURE),
+        failed.toString());
+    // No more attempts than the batches allow: three Flows a batch at most, one batch a wait, and the first
+    int batches = delays.size() + 2;
+    assertTrue(failed.size() <= 3 * batches, failed.size() + " attempts in " + batches + " batches");
+    assertEquals(failed.size(), seen.acquisitions(null).size(), "an acquisition succeeded");
+    assertEquals(node, worker.currentNode(), "heartbeats failed with the acquisitions");
+
+    faults.heal();
+    long healed = System.nanoTime();
+    for (long id : ids) {
+      awaitTrue(() -> ranOnce(id), "every Flow ran once the failures stopped");
+    }
+    long firstAcquired =
+        seen.seen(ClusterObserver.Acquisition.class).stream()
+            .filter(
+                s -> ((ClusterObserver.Acquisition) s.event()).outcome()
+                    == ClusterObserver.Acquisition.Outcome.ACQUIRED)
+            .mapToLong(TimedPickUp.Seen::at)
+            .min()
+            .orElseThrow();
+    assertTrue(
+        firstAcquired - healed < TimeUnit.MILLISECONDS.toNanos(1_500),
+        "acquired " + TimeUnit.NANOSECONDS.toMillis(firstAcquired - healed) + " ms after the failures stopped");
+    assertEquals(node, worker.currentNode());
+  }
+
+  /** A page of invalid records ahead of the healthy Flows: each tried once, then skipped, and the Flows run. */
+  @Test
+  @Timeout(120)
+  void aHundredInvalidRecordsAheadOfHealthyFlowsAreEachTriedOnce() throws Exception {
+    invalidRecordsAheadOfHealthyFlows(100);
+  }
+
+  /** Two pages of them: the round gets past both. */
+  @Test
+  @Timeout(120)
+  void twoHundredInvalidRecordsAheadOfHealthyFlowsAreEachTriedOnce() throws Exception {
+    invalidRecordsAheadOfHealthyFlows(200);
+  }
+
+  /**
+   * {@code invalid} records that can't be used, SUBMITTED but saved at a checkpoint, ahead of five healthy Flows in
+   * the candidates' order, with the default page of 100, deferral of 5 minutes and failure backoff. Each invalid
+   * record's acquisition fails once, as INVALID_RECORD, and rolls back; the healthy Flows run once.
+   */
+  private void invalidRecordsAheadOfHealthyFlows(int invalid) throws Exception {
+    long[] ids = rel02Ids(invalid + 5);
+    Set<String> broken = new HashSet<>();
+    for (int i = 0; i < invalid; i++) {
+      broken.add(loadFlow(ids[i]));
+    }
+    // Only these exist: the table is emptied before each test
+    sql(TABLES.render("UPDATE {flow} SET `at` = 'BEFORE_FLOW' WHERE `status` = 'SUBMITTED'"));
+    long[] healthy = Arrays.copyOfRange(ids, invalid, ids.length);
+    for (long id : healthy) {
+      String unused = loadFlow(id);
+    }
+    TimedPickUp seen = new TimedPickUp();
+    ClusterExecutor worker = startedWith(adaptiveAlone(ownPool(), "rel02-invalid-" + invalid, seen));
+    worker.requestPickUp();
+    for (long id : healthy) {
+      awaitTrue(() -> ranOnce(id), "every healthy Flow ran once");
+    }
+
+    Map<String, Integer> tries = new HashMap<>();
+    for (ClusterObserver.Acquisition acquisition : seen.of(ClusterObserver.Acquisition.class)) {
+      if (broken.contains(acquisition.flowId())) {
+        tries.merge(acquisition.flowId(), 1, Integer::sum);
+        assertEquals(ClusterObserver.Acquisition.Outcome.FAILED, acquisition.outcome());
+        assertEquals(ClusterObserver.Acquisition.FailureClass.INVALID_RECORD, acquisition.failureClass());
+        InvalidFlowRecordException e =
+            assertInstanceOf(InvalidFlowRecordException.class, acquisition.failure());
+        assertEquals(acquisition.flowId(), e.flowId());
+        assertEquals("BEFORE_FLOW", e.checkpointName());
+      }
+    }
+    assertEquals(broken, tries.keySet(), "an invalid record not tried");
+    assertEquals(Set.of(1), new HashSet<>(tries.values()), "an invalid record tried more than once");
+    assertEquals(invalid, worker.deferredFlows());
+    // Rolled back: none has a resource, and none was started
+    assertEquals(invalid, count("SELECT COUNT(*) FROM {flow} WHERE `status` = 'SUBMITTED' AND `at` = 'BEFORE_FLOW'"));
+    assertEquals(
+        0,
+        count(
+            "SELECT COUNT(*) FROM {flocker_resource} r JOIN {flow} f ON f.flow_key = r.resource_id"
+                + " WHERE f.`status` = 'SUBMITTED'"));
+    if (invalid > 100) {
+      assertTrue(
+          seen.of(ClusterObserver.CandidatesRead.class).stream()
+              .anyMatch(read -> read.kind() == ClusterObserver.CandidatesRead.Kind.NEXT),
+          "never read past the first page");
+    }
+  }
+
+  /**
+   * An invalid record, RUNNING at a checkpoint this version doesn't know, is skipped for its deferral, though rounds
+   * read it meanwhile; tried again once the deferral expires; and once repaired, acquired at the next expiry and
+   * resumed from its checkpoint, once.
+   */
+  @Test
+  @Timeout(90)
+  void anInvalidRecordIsTriedAgainAfterItsDeferralAndRunsOnceRepaired() throws Exception {
+    String flowId = releasedFlow(200);
+    long flowKey = flowKey(flowId);
+    String savedAt = text("SELECT `at` FROM {flow} WHERE flow_key = ?", flowKey);
+    sql(TABLES.render("UPDATE {flow} SET `at` = 'NO_SUCH_CHECKPOINT' WHERE flow_key = " + flowKey));
+    ClusterItFlow.B_RUNS.set(0);
+    TimedPickUp seen = new TimedPickUp();
+    ClusterExecutor worker =
+        startedWith(
+            seen.observing(configured(ownPool(), "rel02-repair"))
+                .pollInterval(Duration.ofMillis(200))
+                .unresumableBackoff(Duration.ofSeconds(2))
+                .adaptivePickUp((id, members) -> new PickUpPeers.Position(0, 1)));
+    awaitTrue(() -> seen.attemptsOf(flowId).size() >= 2, "tried again after its deferral");
+    List<TimedPickUp.Seen> attempts = seen.attemptsOf(flowId);
+    for (TimedPickUp.Seen attempt : attempts.subList(0, 2)) {
+      ClusterObserver.Acquisition acquisition = (ClusterObserver.Acquisition) attempt.event();
+      assertEquals(ClusterObserver.Acquisition.FailureClass.INVALID_RECORD, acquisition.failureClass());
+      InvalidFlowRecordException e = assertInstanceOf(InvalidFlowRecordException.class, acquisition.failure());
+      assertEquals(flowId, e.flowId());
+      assertEquals("NO_SUCH_CHECKPOINT", e.checkpointName());
+    }
+    long first = attempts.get(0).at();
+    long second = attempts.get(1).at();
+    assertTrue(second - first >= TimeUnit.MILLISECONDS.toNanos(1_900), "tried again before its deferral expired");
+    // Skipped, not unseen: rounds read it meanwhile
+    assertTrue(
+        seen.seen(ClusterObserver.CandidatesRead.class).stream()
+            .anyMatch(s -> s.at() > first && s.at() < second && ((ClusterObserver.CandidatesRead) s.event()).candidates() > 0),
+        "no read during the deferral");
+
+    sql(TABLES.render("UPDATE {flow} SET `at` = '" + savedAt + "' WHERE flow_key = " + flowKey));
+    awaitTrue(() -> status(worker, flowId) == FlowStatus.FINISHED, "finished once repaired");
+    List<TimedPickUp.Seen> all = seen.attemptsOf(flowId);
+    TimedPickUp.Seen acquired = all.get(all.size() - 1);
+    assertEquals(
+        ClusterObserver.Acquisition.Outcome.ACQUIRED, ((ClusterObserver.Acquisition) acquired.event()).outcome());
+    assertTrue(acquired.at() - all.get(all.size() - 2).at() >= TimeUnit.MILLISECONDS.toNanos(1_900));
+    assertEquals("ab", finalState(Objects.requireNonNull(stored(worker, flowId))).trail);
+    assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b, resumed from its checkpoint");
+  }
+
+  /**
+   * The executor's node is lost for real, its heartbeats failing, while its round waits out a backoff of every
+   * acquisition failing: the round ends at the loss, without reading for the lost node. The node it rejoins as
+   * starts its failing batches from the first wait, and runs the Flows once acquisitions succeed.
+   */
+  @Test
+  @Timeout(90)
+  void aMembershipLostDuringTheBackoffEndsItsWaitAndTheNextNodeStartsAfresh() throws Exception {
+    Pool own = ownPool();
+    AtomicBoolean heartbeatsCut = new AtomicBoolean();
+    AcquisitionFaults faults = new AcquisitionFaults(0);
+    faults.failAll(PICK_UP);
+    TimedPickUp seen = new TimedPickUp();
+    ClusterExecutor worker =
+        startedWith(
+            adaptiveAlone(faults.wrap(own), "rel02-lost", seen).heartbeatPool(cuttable(own, heartbeatsCut)));
+    ClusterExecutor.Node old = Objects.requireNonNull(worker.currentNode());
+    long[] ids = rel02Ids(3);
+    for (long id : ids) {
+      String unused = loadFlow(id);
+    }
+    worker.requestPickUp();
+    awaitTrue(() -> seen.backoffs().stream().anyMatch(b -> b.get(1).equals(1_000L)), "waiting at the cap");
+
+    heartbeatsCut.set(true);
+    awaitTrue(() -> !seen.seen(EphemraObserver.Lost.class).isEmpty(), "the node lost, without heartbeats");
+    long lost = seen.seen(EphemraObserver.Lost.class).get(0).at();
+    // The round that read the Flows: it ran until the loss
+    awaitTrue(
+        () -> seen.seen(ClusterObserver.PickUpRound.class).stream()
+            .anyMatch(s -> ((ClusterObserver.PickUpRound) s.event()).candidatesRead() > 0),
+        "the round ended");
+    long ended =
+        seen.seen(ClusterObserver.PickUpRound.class).stream()
+            .filter(s -> ((ClusterObserver.PickUpRound) s.event()).candidatesRead() > 0)
+            .findFirst()
+            .orElseThrow()
+            .at();
+    assertTrue(
+        ended - lost < TimeUnit.MILLISECONDS.toNanos(300),
+        "the round ended " + TimeUnit.NANOSECONDS.toMillis(ended - lost) + " ms after the loss");
+    assertEquals(
+        List.of(),
+        seen.seen(ClusterObserver.CandidatesRead.class).stream().filter(s -> s.at() > lost && s.at() <= ended).toList(),
+        "read for the lost node");
+
+    heartbeatsCut.set(false);
+    awaitTrue(
+        () -> worker.currentNode() != null && !worker.currentNode().nodeId().equals(old.nodeId()),
+        "rejoined as a new node");
+    String rejoined = Objects.requireNonNull(worker.currentNode()).nodeId();
+    long established = seen.seenEstablished(rejoined);
+    worker.requestPickUp();
+    awaitTrue(() -> !seen.backoffsAfter(established).isEmpty(), "the new node's failing batches");
+    assertEquals(List.of(2, 10L), seen.backoffsAfter(established).get(0), "the lost node's count carried over");
+
+    faults.heal();
+    for (long id : ids) {
+      awaitTrue(() -> ranOnce(id), "every Flow ran, by the new node");
+    }
+  }
+
+  /**
+   * A shutdown while the round waits out a backoff at the cap: the wait ends with it, and nothing is read after.
+   * The shutdown is over before the wait would have been.
+   */
+  @Test
+  @Timeout(60)
+  void aShutdownDuringTheBackoffEndsTheWaitWithoutAnotherRead() throws Exception {
+    AcquisitionFaults faults = new AcquisitionFaults(0);
+    faults.failAll(PICK_UP);
+    TimedPickUp seen = new TimedPickUp();
+    CompletableFuture<Long> waiting = new CompletableFuture<>();
+    seen.onBackoff =
+        backoff -> {
+          if (backoff.delay().toMillis() == 1_000) {
+            waiting.complete(System.nanoTime());
+          }
+        };
+    ClusterExecutor worker = startedWith(adaptiveAlone(faults.wrap(ownPool()), "rel02-shutdown", seen));
+    long[] ids = rel02Ids(3);
+    for (long id : ids) {
+      String unused = loadFlow(id);
+    }
+    worker.requestPickUp();
+    long waitStarted = waiting.get(30, TimeUnit.SECONDS);
+    long shutdownStarted = System.nanoTime();
+    worker.shutdown().get(30, TimeUnit.SECONDS);
+    long shutDown = System.nanoTime();
+    executors.remove(worker);
+
+    assertTrue(
+        shutDown - waitStarted < TimeUnit.MILLISECONDS.toNanos(1_000),
+        "shut down " + TimeUnit.NANOSECONDS.toMillis(shutDown - waitStarted) + " ms into a 1 s wait");
+    assertEquals(
+        List.of(),
+        seen.seen(ClusterObserver.CandidatesRead.class).stream().filter(s -> s.at() > shutdownStarted).toList(),
+        "read after the shutdown started");
+    assertEquals(3, count("SELECT COUNT(*) FROM {flow} WHERE `status` = 'SUBMITTED'"));
+  }
+
+  /**
+   * A partial write: the first acquisition's checkpoint write fails, after its resource was inserted and its Flow's
+   * row read for update. Between the failing batches, with nothing in flight, nothing written is left, and no row
+   * stays locked. Once writes succeed, the Flow runs once, from the start. A {@link ClusterItFlow}: one whose first
+   * acquisition writes its checkpoint, as FIX-12C's tests show.
+   */
+  @Test
+  @Timeout(60)
+  void aPartialWriteFailureRollsBackAndLeavesNoRowLocked() throws Exception {
+    resetRuns();
+    AcquisitionFaults faults = new AcquisitionFaults(0);
+    faults.failAll(FIRST_CHECKPOINT);
+    TimedPickUp seen = new TimedPickUp();
+    CompletableFuture<Void> waiting = new CompletableFuture<>();
+    seen.onBackoff = backoff -> waiting.complete(null);
+    ClusterExecutor worker =
+        startedWith(
+            adaptiveAlone(faults.wrap(ownPool()), "rel02-partial", seen)
+                .flowTypes(ClusterItFlow.class)
+                .firstFailureWait(Duration.ofSeconds(1)));
+    String flowId = submitted(new ClusterItFlow(1));
+    long flowKey = flowKey(flowId);
+    worker.requestPickUp();
+    // Two failing batches settled; the round waits a second before the next
+    waiting.get(30, TimeUnit.SECONDS);
+    assertTrue(faults.injected.get() >= 2, "the checkpoint write wasn't what failed: " + faults.injected.get());
+    assertEquals(
+        1,
+        count(
+            "SELECT COUNT(*) FROM {flow} WHERE flow_key = ? AND `status` = 'SUBMITTED' AND `version` = 1"
+                + " AND `at` IS NULL",
+            flowKey),
+        "the failed transactions' writes are there");
+    assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+    assertLockableNow("SELECT flow_key FROM {flow} WHERE flow_key = ? FOR UPDATE NOWAIT", flowKey);
+    List<ClusterObserver.Acquisition> failed = seen.acquisitions(ClusterObserver.Acquisition.Outcome.FAILED);
+    assertTrue(failed.size() >= 2, failed.toString());
+    for (ClusterObserver.Acquisition acquisition : failed) {
+      assertEquals(ClusterObserver.Acquisition.FailureClass.INFRASTRUCTURE, acquisition.failureClass());
+      assertTrue(hasMySqlError(Objects.requireNonNull(acquisition.failure()), 1146), String.valueOf(acquisition));
+    }
+
+    assertEquals(0, ClusterItFlow.A_RUNS.get(), "step a, before an acquisition committed");
+
+    faults.heal();
+    awaitTrue(() -> status(worker, flowId) == FlowStatus.FINISHED, "finished once writes succeeded");
+    assertEquals(1, ClusterItFlow.A_RUNS.get(), "step a");
+    assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b");
+    assertEquals(List.of(false), ClusterItFlow.A_RESUMED, "started as new");
+    assertEquals(0, count("SELECT COUNT(*) FROM {flocker_resource} WHERE resource_id = ?", flowKey));
+  }
+
+  /**
+   * Section 9's partial write failure: the resource table refuses inserts, so no SUBMITTED Flow can be acquired, while
+   * its updates work, so a released RUNNING Flow could be. A full page of 100 SUBMITTED Flows, without a due time,
+   * sorts ahead of three RUNNING ones. Measured while it lasts, not asserted: C doesn't cover it, and B, which would,
+   * is deferred. Printed as one line, "REL-02 inserts refused". Once inserts work again, every Flow runs once.
+   */
+  @Test
+  @Timeout(180)
+  void insertsRefusedAheadOfRunningFlowsAreMeasuredAndRecover() throws Exception {
+    // Due well after the last is made: each releasedFlow starts an executor, which mustn't run the others' step b
+    ClusterItFlow.B_RUNS.set(0);
+    List<String> running = new ArrayList<>();
+    for (int i = 0; i < 3; i++) {
+      running.add(releasedFlow(10_000));
+    }
+    assertEquals(0, ClusterItFlow.B_RUNS.get(), "step b ran before the experiment");
+    for (String flowId : running) {
+      assertEquals(
+          1,
+          count(
+              "SELECT COUNT(*) FROM {flow} f JOIN {flocker_resource} r ON r.resource_id = f.flow_key"
+                  + " WHERE f.flow_id = ? AND f.`status` = 'RUNNING' AND r.lock_id IS NULL",
+              flowId),
+          "not RUNNING and released before the experiment");
+    }
+    awaitDue(running);
+    long[] ids = rel02Ids(100);
+    Set<String> submittedFlows = new HashSet<>();
+    for (long id : ids) {
+      submittedFlows.add(loadFlow(id));
+    }
+    AcquisitionFaults faults = new AcquisitionFaults(0);
+    faults.failAll(FIRST_ACQUISITION);
+    TimedPickUp seen = new TimedPickUp();
+    ClusterExecutor worker =
+        startedWith(
+            adaptiveAlone(faults.wrap(ownPool()), "rel02-inserts", seen)
+                .flowTypes(ClusterItFlow.class, ClusterItLoadFlow.class));
+    long started = System.nanoTime();
+    worker.requestPickUp();
+    Thread.sleep(5_000);
+    long refused = System.nanoTime();
+    List<ClusterObserver.Acquisition> during = seen.acquisitions(null);
+    long runningAcquired =
+        during.stream()
+            .filter(a -> running.contains(a.flowId()) && a.outcome() == ClusterObserver.Acquisition.Outcome.ACQUIRED)
+            .count();
+    System.out.printf(
+        "REL-02 inserts refused for %d ms: %d of %d RUNNING Flows acquired; %d attempts, %d reads, %d waits%n",
+        TimeUnit.NANOSECONDS.toMillis(refused - started),
+        runningAcquired,
+        running.size(),
+        during.size(),
+        seen.of(ClusterObserver.CandidatesRead.class).size(),
+        seen.of(ClusterObserver.PickUpBackoff.class).size());
+    assertTrue(faults.injected.get() > 0, "no insert was refused");
+    for (ClusterObserver.Acquisition acquisition : during) {
+      if (submittedFlows.contains(acquisition.flowId())) {
+        assertEquals(ClusterObserver.Acquisition.Outcome.FAILED, acquisition.outcome(), String.valueOf(acquisition));
+        assertEquals(ClusterObserver.Acquisition.FailureClass.INFRASTRUCTURE, acquisition.failureClass());
+      }
+    }
+
+    faults.heal();
+    for (String flowId : running) {
+      awaitTrue(() -> status(worker, flowId) == FlowStatus.FINISHED, "every RUNNING Flow finished");
+    }
+    for (long id : ids) {
+      awaitTrue(() -> ranOnce(id), "every SUBMITTED Flow ran once");
+    }
+    System.out.printf(
+        "REL-02 inserts refused: all finished %d ms after inserts worked again%n",
+        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - refused));
+    assertEquals(running.size(), ClusterItFlow.B_RUNS.get(), "step b, once each");
+  }
+
+  /**
+   * Another session holds the row lock of a released Flow's resource: each acquisition waits for it until the lock
+   * wait times out, 1205, and fails as INFRASTRUCTURE, and failing batches back off, while the node stays as it
+   * was. Once the lock is released, the Flow is acquired and resumed once.
+   */
+  @Test
+  @Timeout(90)
+  void aRowLockHeldElsewhereFailsAcquisitionsUntilItsReleased() throws Exception {
+    String flowId = releasedFlow(200);
+    long flowKey = flowKey(flowId);
+    ClusterItFlow.B_RUNS.set(0);
+    // Its executor polls only every 5 minutes: asked once it's due, its first read finds it
+    awaitDue(List.of(flowId));
+    SqlConnection holder = await(pool.getConnection());
+    TimedPickUp seen = new TimedPickUp();
+    ClusterExecutor worker = null;
+    Throwable failed = null;
+    try {
+      await(holder.query("BEGIN").execute());
+      await(
+          holder
+              .preparedQuery(TABLES.render("SELECT resource_id FROM {flocker_resource} WHERE resource_id = ? FOR UPDATE"))
+              .execute(Tuple.of(flowKey)));
+      AcquisitionFaults lockWaits = new AcquisitionFaults(1);
+      worker =
+          startedWith(
+              seen.observing(configured(lockWaits.wrap(ownPool()), "rel02-held"))
+                  .pollInterval(Duration.ofMinutes(5))
+                  .adaptivePickUp((id, members) -> new PickUpPeers.Position(0, 1)));
+      ClusterExecutor.Node node = Objects.requireNonNull(worker.currentNode());
+      worker.requestPickUp();
+      awaitTrue(() -> seen.attemptsOf(flowId).size() >= 3, "three attempts, each timing out");
+      for (TimedPickUp.Seen attempt : seen.attemptsOf(flowId)) {
+        ClusterObserver.Acquisition acquisition = (ClusterObserver.Acquisition) attempt.event();
+        assertEquals(ClusterObserver.Acquisition.Outcome.FAILED, acquisition.outcome(), String.valueOf(acquisition));
+        assertEquals(ClusterObserver.Acquisition.FailureClass.INFRASTRUCTURE, acquisition.failureClass());
+        assertTrue(hasMySqlError(Objects.requireNonNull(acquisition.failure()), 1205), String.valueOf(acquisition));
+      }
+      assertFalse(seen.backoffs().isEmpty(), "no backoff");
+      assertEquals(node, worker.currentNode(), "lost the node");
+    } catch (Throwable e) {
+      failed = e;
+    }
+    // A cleanup that fails too, e.g. as the connection idled out meanwhile, mustn't hide why the test failed
+    try {
+      await(holder.query("ROLLBACK").execute());
+      await(holder.close());
+    } catch (Exception e) {
+      if (failed == null) {
+        failed = e;
+      } else {
+        failed.addSuppressed(e);
+      }
+    }
+    if (failed instanceof Exception e) {
+      throw e;
+    }
+    if (failed instanceof Error e) {
+      throw e;
+    }
+    ClusterExecutor resumed = Objects.requireNonNull(worker);
+    long released = System.nanoTime();
+    awaitTrue(() -> status(resumed, flowId) == FlowStatus.FINISHED, "finished once the lock was released");
+    System.out.printf(
+        "REL-02 row lock held: %d failed attempts, %d waits; finished %d ms after its release%n",
+        seen.attemptsOf(flowId).size() - 1,
+        seen.of(ClusterObserver.PickUpBackoff.class).size(),
+        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - released));
+    assertEquals("ab", finalState(Objects.requireNonNull(stored(resumed, flowId))).trail);
+    assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b");
+  }
+
+  /** Waits until the database reports each of these Flows due, as pick-up's query compares. */
+  private static void awaitDue(List<String> flowIds) throws Exception {
+    for (String flowId : flowIds) {
+      awaitTrue(
+          () -> count(
+                  "SELECT COUNT(*) FROM {flow} WHERE flow_id = ? AND execute_at <= UTC_TIMESTAMP(3)", flowId)
+              == 1,
+          "due: " + flowId);
+    }
+  }
+
+  /** {@code ClusterItLoadFlow}s' ids, unused by any other test. */
+  private static long[] rel02Ids(int count) {
+    long first = REL02_IDS.getAndAdd(count);
+    long[] ids = new long[count];
+    for (int i = 0; i < count; i++) {
+      ids[i] = first + i;
+    }
+    return ids;
+  }
+
+  /** Submits a quick {@link ClusterItLoadFlow}, due now; its FlowId. */
+  private static String loadFlow(long id) {
+    return submitted(new ClusterItLoadFlow(id, 0, 1));
+  }
+
+  private static boolean ranOnce(long id) {
+    return Arrays.equals(new int[] {1, 1, 1}, ClusterItLoadFlow.runs(id));
+  }
+
+  /** An adaptive executor alone, of {@link ClusterItLoadFlow}s, picking up only when asked. */
+  private static ClusterExecutor.Builder adaptiveAlone(Pool pool, String executorId, TimedPickUp seen) {
+    return seen.observing(configured(pool, executorId))
+        .flowTypes(ClusterItLoadFlow.class)
+        .maxRunning(1000)
+        .pollInterval(Duration.ofMinutes(5))
+        .adaptivePickUp((id, members) -> new PickUpPeers.Position(0, 1));
+  }
+
+  private ClusterExecutor startedWith(ClusterExecutor.Builder builder) throws Exception {
+    ClusterExecutor executor = builder.build();
+    executors.add(executor);
+    executor.start().get(30, TimeUnit.SECONDS);
+    return executor;
+  }
+
+  /** A pool of the test's own, so its session settings and faults stay out of the shared one; closed after it. */
+  private Pool ownPool() {
+    Pool own =
+        TestDatabases.pool()
+            .with(new PoolOptions().setMaxSize(8))
+            .connectingTo(Objects.requireNonNull(options))
+            .using(Objects.requireNonNull(vertx))
+            .build();
+    testPools.add(own);
+    return own;
+  }
+
+  /** {@code pool}, whose checkouts fail while {@code cut}: as an executor's heartbeat pool, it stops heartbeats only. */
+  private static Pool cuttable(Pool pool, AtomicBoolean cut) {
+    return (Pool)
+        java.lang.reflect.Proxy.newProxyInstance(
+            Pool.class.getClassLoader(),
+            new Class<?>[] {Pool.class},
+            (proxy, method, args) -> {
+              if (method.getName().equals("getConnection") && (args == null || args.length == 0) && cut.get()) {
+                return Future.failedFuture(new java.net.ConnectException("injected: heartbeats cut"));
+              }
+              return AcquisitionFaults.invoke(pool, method, args);
+            });
+  }
+
+  /** {@code sql}, one column of one row, as text. */
+  private static String text(String template, Object... args) throws Exception {
+    RowSet<Row> rows = await(pool.preparedQuery(TABLES.render(template)).execute(Tuple.from(args)));
+    return rows.iterator().next().getString(0);
+  }
+
+  /**
+   * {@code lockingRead} of {@code key}, with NOWAIT, succeeds in a transaction of its own, within 300 ms: what a
+   * failed transaction locked was released, as its connection was rolled back or closed.
+   */
+  private static void assertLockableNow(String lockingRead, long key) throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300);
+    while (true) {
+      try {
+        await(
+            pool.withTransaction(
+                conn -> conn.preparedQuery(TABLES.render(lockingRead)).execute(Tuple.of(key)).mapEmpty()));
+        return;
+      } catch (ExecutionException e) {
+        if (System.nanoTime() > deadline) {
+          throw new AssertionError("still locked: " + lockingRead, e);
+        }
+        Thread.sleep(20);
+      }
+    }
+  }
+
+  /**
+   * Faults in a pool's acquisitions, sent to the database. Each statement of an acquisition's transaction that
+   * {@link #failNext} or {@link #failAll} picks, by its SQL, is sent as a query of a table that doesn't exist
+   * instead: the server refuses it, 1146, a real {@link MySQLException}, after the transaction's earlier statements
+   * ran. With {@code lockWaitSeconds}, acquisitions' connections wait that long at most for a row lock.
+   */
+  static final class AcquisitionFaults {
+    private static final String MISSING_TABLE = "SELECT 1 FROM rel02_no_such_table";
+
+    private final int lockWaitSeconds;
+    private volatile java.util.function.Predicate<String> failing = sql -> false;
+    final AtomicInteger injected = new AtomicInteger();
+
+    /** @param lockWaitSeconds the acquisitions' {@code innodb_lock_wait_timeout}; 0 for the server's */
+    AcquisitionFaults(int lockWaitSeconds) {
+      this.lockWaitSeconds = lockWaitSeconds;
+    }
+
+    /** The next {@code times} statements containing {@code marker} fail. */
+    void failNext(String marker, int times) {
+      AtomicInteger left = new AtomicInteger(times);
+      failing = sql -> sql.contains(marker) && left.getAndDecrement() > 0;
+    }
+
+    /** Every statement containing {@code marker} fails, until {@link #heal}. */
+    void failAll(String marker) {
+      failing = sql -> sql.contains(marker);
+    }
+
+    void heal() {
+      failing = sql -> false;
+    }
+
+    @SuppressWarnings("unchecked")
+    Pool wrap(Pool pool) {
+      return (Pool)
+          java.lang.reflect.Proxy.newProxyInstance(
+              Pool.class.getClassLoader(),
+              new Class<?>[] {Pool.class},
+              (proxy, method, args) -> {
+                Object result = invoke(pool, method, args);
+                if (method.getName().equals("getConnection") && (args == null || args.length == 0) && acquiring()) {
+                  return ((Future<SqlConnection>) result).compose(this::configured).map(this::faulty);
+                }
+                return result;
+              });
+    }
+
+    private Future<SqlConnection> configured(SqlConnection conn) {
+      if (lockWaitSeconds == 0) {
+        return Future.succeededFuture(conn);
+      }
+      return conn.query("SET SESSION innodb_lock_wait_timeout = " + lockWaitSeconds)
+          .execute()
+          .<SqlConnection>map(conn)
+          .recover(e -> conn.close().transform(closed -> Future.failedFuture(e)));
+    }
+
+    private SqlConnection faulty(SqlConnection conn) {
+      return (SqlConnection)
+          java.lang.reflect.Proxy.newProxyInstance(
+              SqlConnection.class.getClassLoader(),
+              new Class<?>[] {SqlConnection.class},
+              (proxy, method, args) -> {
+                if ((method.getName().equals("preparedQuery") || method.getName().equals("query"))
+                    && args != null
+                    && args.length > 0
+                    && args[0] instanceof String sql
+                    && failing.test(sql)) {
+                  injected.incrementAndGet();
+                  Object[] instead = args.clone();
+                  instead[0] = MISSING_TABLE;
+                  return invoke(conn, method, instead);
+                }
+                return invoke(conn, method, args);
+              });
+    }
+
+    static Object invoke(Object target, java.lang.reflect.Method method, @Nullable Object[] args)
+        throws Throwable {
+      try {
+        return method.invoke(target, args);
+      } catch (java.lang.reflect.InvocationTargetException e) {
+        throw e.getCause();
+      }
+    }
+  }
+
+  /** What an executor's pick-up and its Ephemra node reported, each with when it did, in nanoseconds. */
+  static final class TimedPickUp implements ClusterObserver {
+    record Seen(long at, Object event) {}
+
+    private final List<Seen> seen = new CopyOnWriteArrayList<>();
+    /** Told of each backoff as it's reported, before its wait. */
+    volatile Consumer<PickUpBackoff> onBackoff = backoff -> {};
+
+    private final EphemraObserver ephemra =
+        new EphemraObserver() {
+          @Override
+          public void onEstablished(String nodeId) {
+            add("established " + nodeId);
+          }
+
+          @Override
+          public void onLost(Lost event) {
+            add(event);
+          }
+        };
+
+    ClusterExecutor.Builder observing(ClusterExecutor.Builder builder) {
+      return builder.clusterObserver(this).ephemraObserver(ephemra);
+    }
+
+    private void add(Object event) {
+      seen.add(new Seen(System.nanoTime(), event));
+    }
+
+    @Override
+    public void onPickUpRound(PickUpRound event) {
+      add(event);
+    }
+
+    @Override
+    public void onCandidatesRead(CandidatesRead event) {
+      add(event);
+    }
+
+    @Override
+    public void onAcquisition(Acquisition event) {
+      add(event);
+    }
+
+    @Override
+    public void onPickUpBackoff(PickUpBackoff event) {
+      add(event);
+      onBackoff.accept(event);
+    }
+
+    List<Seen> seen(Class<?> type) {
+      return seen.stream().filter(s -> type.isInstance(s.event())).toList();
+    }
+
+    <T> List<T> of(Class<T> type) {
+      return seen.stream().map(Seen::event).filter(type::isInstance).map(type::cast).toList();
+    }
+
+    /** The acquisitions that ended so; all of them if null. */
+    List<Acquisition> acquisitions(@Nullable Acquisition.Outcome outcome) {
+      return of(Acquisition.class).stream().filter(a -> outcome == null || a.outcome() == outcome).toList();
+    }
+
+    List<Seen> attemptsOf(String flowId) {
+      return seen(Acquisition.class).stream()
+          .filter(s -> ((Acquisition) s.event()).flowId().equals(flowId))
+          .toList();
+    }
+
+    long lastAt(Class<?> type) {
+      List<Seen> its = seen(type);
+      return its.get(its.size() - 1).at();
+    }
+
+    /** Each backoff, as its failing batches and its wait in milliseconds. */
+    List<List<Object>> backoffs() {
+      return backoffsAfter(Long.MIN_VALUE);
+    }
+
+    List<List<Object>> backoffsAfter(long at) {
+      return seen(PickUpBackoff.class).stream()
+          .filter(s -> s.at() > at)
+          .map(s -> (PickUpBackoff) s.event())
+          .map(b -> List.<Object>of(b.failingBatches(), b.delay().toMillis()))
+          .toList();
+    }
+
+    /** When the node {@code nodeId} was established. */
+    long seenEstablished(String nodeId) {
+      return seen.stream()
+          .filter(s -> s.event().equals("established " + nodeId))
+          .findFirst()
+          .orElseThrow(() -> new AssertionError("never established: " + nodeId))
+          .at();
+    }
   }
 
   // ---------------- Galera: races across members ----------------

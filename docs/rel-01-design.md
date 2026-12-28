@@ -1,6 +1,6 @@
 # REL-01: persistent acquisition failures
 
-Status: **implemented, 28 December 2026, awaiting validation.** Interleaving is the default partition, and A, C and the failure classification are in. See [the implementation](#implementation-28-december-2026). REL-02 covers the integration tests and REL-03 the matched benchmarks.
+Status: **implemented, 28 December 2026, awaiting validation.** Interleaving is the default partition, and A, C and the failure classification are in. See [the implementation](#implementation-28-december-2026). REL-02's integration tests are done (see [REL-02](#rel-02-integration-tests-28-december-2026)); REL-03 covers the matched benchmarks.
 
 Sections 1–10 are the design as reviewed. They describe adaptive pick-up v1, before these changes. Every proposal there kept the following unless it said otherwise:
 - each fresh read is authoritative;
@@ -606,3 +606,75 @@ Its findings are addressed above:
 
 - **A win resetting the count, in a round.** The fake database can't commit an acquisition, so this is tested on the count itself. The integration tests should cover it.
 - **Pages of failures that aren't invalid records,** as section 3 describes under "What C doesn't cover": partial write failures, and Flow-table writes failing while heartbeats work. A spaces the reads, but healthy Flows behind a full page of such failures still wait. REL-02 and REL-03 measure whether that happens in practice.
+
+## REL-02 integration tests, 28 December 2026
+
+Status: **done, 28 December 2026.** All 88 runs pass: 11 tests on 4 databases, cache on and off. They're in `ClusterExecutorIT`, under "REL-02: pick-up failures against the database", and run on MariaDB and MySQL like the rest of it.
+
+### How failures are injected
+
+- **Database errors.** A pool wrapper hands acquisitions a connection that sends a chosen statement as a query of a table that doesn't exist. The server refuses it with error 1146, a real `MySQLException`, after the transaction's earlier statements ran. Only acquisitions' connections are affected, so heartbeats, reads and saves work. This stands in for section 9's revoked privileges, which the test user can't grant or revoke.
+- **Membership loss.** The executor's heartbeat pool fails its checkouts. Ephemra abandons the node for real, and the executor's `onLost` runs as in production.
+- **Row locks.** Another session holds a resource row with `SELECT … FOR UPDATE`. The acquisitions' connections set `innodb_lock_wait_timeout` to 1 s, so each attempt times out with 1205 rather than after the default 50 s.
+- Each test that changes session settings or injects faults uses a pool of its own, closed after the test.
+
+### The tests
+
+| Codex's item | Test | What it checks |
+|---|---|---|
+| 1. Transient failure | `aTransientAcquisitionFailureIsRetriedAtOnceAndRecovers` | One acquisition's read fails after its resource was inserted. It's `INFRASTRUCTURE`, retried in the same round without a wait, and every Flow runs once. |
+| 2. A win resets A | `aWinResetsTheFailureBackoff` | Four failing batches give waits of 10, 20 and 40 ms. After the Flow is acquired, the next Flow's failures start again at 10 ms. |
+| 3. Persistent failure | `persistentInfrastructureFailuresBackOffUpToTheCapAndRecover` | Every acquisition fails. Waits go 10 to 640 ms, then stay at 1 s. Attempts stay within three per batch, and the node stays the same. Once failures stop, the first acquisition comes within 1.5 s. |
+| 4. Invalid records | `aHundredInvalidRecords…`, `twoHundredInvalidRecords…` | Records that are `SUBMITTED` but saved at a checkpoint sit ahead of five healthy Flows. Each is tried exactly once, as `INVALID_RECORD`, and rolls back. The healthy Flows run, and 200 records need the next page. |
+| 5. Repair and expiry | `anInvalidRecordIsTriedAgainAfterItsDeferralAndRunsOnceRepaired` | A `RUNNING` record at an unknown checkpoint. It's skipped during a 2 s deferral, although polls read it. It's tried again after the deferral, then repaired, then acquired after the next deferral and resumed once. |
+| 6. Membership loss | `aMembershipLostDuringTheBackoffEndsItsWaitAndTheNextNodeStartsAfresh` | The round waiting at the cap ends within 300 ms of the loss, without a read for the lost node. The rejoined node's first wait is 10 ms. |
+| 7. Shutdown | `aShutdownDuringTheBackoffEndsTheWaitWithoutAnotherRead` | Shutdown starts as a 1 s wait does and finishes before that wait would have ended. Nothing is read after it starts. |
+| 8. Partial writes | `aPartialWriteFailureRollsBackAndLeavesNoRowLocked` | The first checkpoint write fails after the resource insert and the locking read. Between batches, the Flow's row is as submitted, there's no resource, and the row can be locked with `NOWAIT`. Afterwards the Flow runs once, as new. |
+| 8. Partial writes, section 9's case | `insertsRefusedAheadOfRunningFlowsAreMeasuredAndRecover` | Resource inserts are refused for 5 s, with 100 `SUBMITTED` Flows ahead of three released `RUNNING` ones. **Measured, not asserted**, printed as `REL-02 inserts refused …`. Afterwards everything runs once. |
+| 8. Held row locks | `aRowLockHeldElsewhereFailsAcquisitionsUntilItsReleased` | Each attempt fails with 1205 as `INFRASTRUCTURE`, and the round backs off. After the lock is released, the Flow is resumed once. The stall is printed as `REL-02 row lock held …`. |
+
+### What to expect from the measured case
+
+The inserts-refused case is section 3's "What C doesn't cover". Failures that aren't invalid records stay eligible, so each reread finds the same 100 `SUBMITTED` Flows, and the round doesn't reach the `RUNNING` Flows behind them while inserts are refused. I expect 0 of 3 acquired during the 5 s, with A spacing the attempts. That's the known gap B would close. It's reported for the decision, not treated as a failure.
+
+### First run, 28 December 2026
+
+Codex ran the 11 tests on MariaDB 11.4.5, MySQL 8.4.13, MariaDB Galera 11.4.5 and PXC 8.4.13, each with the prepared statement cache on and off. The Galera configurations had two synchronized members. 73 of 88 runs passed. The first nine tests passed in all 72 of their runs, including real membership loss, the backoff reset, shutdown, repair, rollback and both invalid-record backlogs. All 15 failures came from two test setups, not from production code:
+
+- **Inserts refused (8 of 8 failed).** Each `releasedFlow` starts an executor, which could run step b of a Flow released earlier before the experiment began. Now the three Flows are due 10 s after step a. The test checks that none ran step b, that all three are `RUNNING` and released, and waits until the database reports them due.
+- **Held row lock (7 of 8 failed).** The executor's first read came before the Flow was due, and its next poll was 5 minutes away. Now the test waits until the database reports the Flow due before starting. A cleanup that fails too, as the holder's connection did once it idled out, is added as suppressed rather than hiding the original failure.
+
+With the timing corrected in Codex's scratch copy, both passed on MariaDB. The measured case, in two trials:
+
+| Metric | Trial 1 | Trial 2 |
+|---|---:|---:|
+| Fault | 5 s | 5 s |
+| `RUNNING` Flows acquired during it | 0 of 3 | 0 of 3 |
+| Acquisition attempts | 603 | 603 |
+| Candidate reads | 9 | 9 |
+| Backoff waits | 8 | 8 |
+| All finished after recovery | 4.89 s | 3.78 s |
+
+So the gap is real: A bounds the retry load, but healthy work behind a full page of failures that aren't invalid records stays out of reach until the failure ends. The held-lock test showed three 1205 failures, two backoff waits and recovery.
+
+### Rerun, 28 December 2026
+
+Codex reran the two corrected tests in all eight configurations, and all 16 runs passed. Together with the 72 earlier passes, that's 44 of 44 with the cache on and 44 of 44 with it off. Measured across the eight configurations:
+
+| Metric | Range |
+|---|---:|
+| `RUNNING` Flows acquired while inserts were refused for 5 s | 0 of 3, every time |
+| Failed acquisition attempts in those 5 s | 584–670 |
+| Candidate reads | 9–10 |
+| Backoff waits | 7–9 |
+| All finished after inserts worked again | 1.86–4.38 s |
+| Held-lock timeouts (1205) | 3, every time |
+| Held-lock backoff waits | 2, every time |
+| Finished after the lock's release | 57–170 ms |
+
+The partial-write gap holds on every database. A bounds the retry load, and recovery is prompt, but healthy Flows behind a full page of such failures wait until the failure ends.
+
+### Differences from section 9
+
+- **Executors.** The invalid-record tests use one executor, not four, which isolates C's own behavior. The four-executor case belongs to REL-03's matched benchmarks.
+- **Privileges.** Section 9's revoked privileges are replaced by statements the server refuses, as described above.
