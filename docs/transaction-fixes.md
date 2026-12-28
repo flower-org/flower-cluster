@@ -1,6 +1,8 @@
 # Transaction overhead reduction — proposed fix backlog
 
-**Status — backlog approved in review. FIX-01, FIX-02, FIX-13, FIX-04, FIX-05, FIX-14, FIX-03, FIX-06, FIX-12, FIX-12C, FIX-07, FIX-11, FIX-08 and FIX-09 are done.**
+**Status — backlog approved in review. FIX-01, FIX-02, FIX-13, FIX-04, FIX-05, FIX-14, FIX-03, FIX-06, FIX-12, FIX-12C, FIX-07, FIX-11, FIX-08, FIX-09, FIX-10a and FIX-10b are done.**
+Track release readiness in the [Flower Cluster release checklist](release-checklist.md).
+
 See the [engineering notes](notes.md) for trade-offs and the
 [transaction inventory](transactions.md) for current SQL and operation numbers.
 
@@ -14,7 +16,7 @@ Savings are estimated uncached round trips unless stated otherwise.
 | FIX-02 | P0 | **Done.** Add a benchmark switch for prepared statement caching and compare both settings on unchanged SQL. | Up to 23 per Flow then, 13 since FIX-06 |
 | FIX-13 | P0 | **Done.** Recommend prepared statement caching for every production pool, and run the integration tests with it. | [18.8% more Flows/s on Vert.x 5.2.5](benchmark.md#prepared-statement-cache) |
 | FIX-14 | P0 | **Done.** Read a page of the backlog per pick-up query, not all of it (2). | [33.4% more Flows/s with 24,000 waiting](benchmark.md#pick-up-from-a-large-backlog) |
-| FIX-10a | P0 | **Query plans done.** Measure candidate refresh against a matched control and inspect discovery query plans (2). No code changes. | To measure |
+| FIX-10a | P0 | **Done.** Measured candidate refresh and the cost of reading the first and subsequent pages (2). | With four concurrent claims, refreshing after five attempts raised median throughput from 137.0 to 222.9 Transitions/s. No clear gain over unlimited claims. |
 | FIX-03 | P1 | **Done.** Replace generic resource deletion with a conditional DELETE during finalization (5). | 8 per completed Flow |
 | FIX-04 | P1 | **Done.** Eliminate the initial Flow SELECT before intermediate and final saves (4–5). | 10 per Flow |
 | FIX-05 | P1 | **Done.** Remove the hook savepoint pair only if rollback detection and retry behavior are preserved (4–5). | 10 per Flow |
@@ -23,9 +25,9 @@ Savings are estimated uncached round trips unless stated otherwise.
 | FIX-12C | P1 | **Done: `firstCheckpointInAcquisition`, on by default in `ClusterExecutor`.** Write the `BEFORE_FLOW` checkpoint in the acquisition (3a–3b). [Design and benchmark](fix-12c-design.md). | 1 transaction per Flow, measured: Transitions/s +15.6% MariaDB, +13.7% Galera |
 | FIX-07 | P2 | **Done, guarded only; release throughput doubled on MariaDB and PXC: [fix-07-design.md](fix-07-design.md).** Replace generic release with a conditional UPDATE (6). Autocommit deferred. | 14 per release (20 in autocommit, deferred) |
 | FIX-08 | P2 | **Done: [fix-08-design.md](fix-08-design.md).** Release all holdings with one UPDATE during node cleanup (11–12), through the forced `lock_id` index: no ceiling on holdings, and unrelated acquisitions no longer wait on a dense cleanup. | 8 per cleanup with holdings |
-| FIX-09 | P2 | **Done: [fix-09-design.md](fix-09-design.md).** A round remembers at most a page of tried keys, and each cursor gets a page's worth of attempts before it moves on (2). | Memory stability |
-| FIX-10b | P2 | [Opt-in adaptive pick-up](pickup-tuning.md#using-adaptive-pick-up) with preferred segments, bounded batches and local notifications. Discovery SQL unchanged. Observer events for peer hints, resumptions and batches. No cursor budget and no attempted-key memory: each batch reads again from the same cursor, and every read is authoritative ([retired](pickup-tuning.md#cursor-budget-retired)). | Integrated build matches the scratch benchmark ([results](pickup-tuning.md#integrated-adaptive-pick-up-27-december-2026)); gossip with a single recipient involves all executors 70% sooner ([results](pickup-tuning.md#gossip-and-notification-recipients-27-december-2026)); with gossip every executor joined every burst of 10, 100 and 500 Flows, and round-robin with gossip split work most evenly ([bursts](pickup-tuning.md#short-bursts-after-idle-27-december-2026)); the first and last page segments win more claims whichever executor holds them ([rank rotation](pickup-tuning.md#rank-rotation-27-december-2026)); at large capacity the budget was spent in every run of the [A/B/C screening](pickup-tuning.md#budget-screening-27-december-2026), and draining stale reads won 16% of its attempts; budget and strategies then [retired](pickup-tuning.md#cursor-budget-retired); the single algorithm then [lost 3,557 claims against C's 15,787](pickup-tuning.md#simplified-algorithm-27-december-2026) over the same four cells, with higher throughput than A and C in each, and a less even split than C. v1 is frozen. With 50 persistently failing Flows, discovery reads rose from 200 to 4,340 in 30 s and healthy throughput fell 7.7%, while the two executors whose segments held them did no other work ([follow-up](pickup-tuning.md#persistent-failures-27-december-2026)) |
-| Follow-up | Proposed | Adaptive pick-up and persistent acquisition failures: Flows that stay visible but keep failing can keep the executors whose segments hold them busy retrying, with a query per batch ([measured](pickup-tuning.md#persistent-failures-27-december-2026)). Design a remedy separately from v1, which is frozen; no thresholds or delays without discussion. | Healthy work not starved by failing Flows |
+| FIX-09 | P2 | **Done: [fix-09-design.md](fix-09-design.md).** With `refreshCandidatesAfter`, a round remembers at most a page of tried keys, and each cursor gets a page's worth of attempts before it moves on (2). | Memory stability |
+| FIX-10b | P2 | **Done.** [Opt-in adaptive pick-up](pickup-tuning.md#using-adaptive-pick-up) with preferred segments, bounded batches and local notifications. Discovery SQL unchanged. Observer events for peer hints, resumptions and batches. No cursor budget and no attempted-key memory: each batch reads again from the same cursor, and every read is authoritative ([retired](pickup-tuning.md#cursor-budget-retired)). | Integrated build matches the scratch benchmark ([results](pickup-tuning.md#integrated-adaptive-pick-up-27-december-2026)); gossip with a single recipient involves all executors 70% sooner ([results](pickup-tuning.md#gossip-and-notification-recipients-27-december-2026)); with gossip every executor joined every burst of 10, 100 and 500 Flows, and round-robin with gossip split work most evenly ([bursts](pickup-tuning.md#short-bursts-after-idle-27-december-2026)); the first and last page segments win more claims whichever executor holds them ([rank rotation](pickup-tuning.md#rank-rotation-27-december-2026)); at large capacity the budget was spent in every run of the [A/B/C screening](pickup-tuning.md#budget-screening-27-december-2026), and draining stale reads won 16% of its attempts; budget and strategies then [retired](pickup-tuning.md#cursor-budget-retired); the single algorithm then [lost 3,557 claims against C's 15,787](pickup-tuning.md#simplified-algorithm-27-december-2026) over the same four cells, with higher throughput than A and C in each, and a less even split than C. v1 is frozen. With repeated checkout failures while acquiring 50 Flows, discovery reads rose from 200 to 4,340 in 30 s and healthy throughput fell 7.7%, while the first two executors together started at most one healthy Flow per 30-second window ([follow-up](pickup-tuning.md#persistent-failures-27-december-2026)) |
+| Follow-up | Proposed | Persistent acquisition failures in adaptive pick-up. When checkout fails before execution, a Flow can remain eligible and trigger repeated claims, with one query per batch ([measured](pickup-tuning.md#persistent-failures-27-december-2026)). A Flow saved as `FAILED` after an execution error is terminal and excluded from pick-up. Design a remedy separately from frozen v1. Discuss any thresholds or delays first. | Healthy work continues during repeated acquisition failures |
 | Follow-up | Proposed | Explicit acquisition groups: an executor counts the peers competing for the same work, voters or not. `PickUpPeers.EPHEMRA` stays restricted until then. Also for UDP notifications. | Correct batch sizes across JVMs |
 | Follow-up | Proposed | [UDP submission notifications and executor endpoint discovery](#udp-notifications) via Ephemra node IDs, advertised IP or hostname and port. | Measure time to first step |
 | FIX-11 | P3 | **Done, option B; contended throughput +13% on PXC: [fix-11-design.md](fix-11-design.md).** The guard's statements packed into three queries a commit, two a rollback. | 12 per Flow, warm (34 → 22) |
@@ -60,11 +62,13 @@ Savings are estimated uncached round trips unless stated otherwise.
   with 24,000 Flows waiting raised median throughput from 305.3 to 407.4 Flows/s
   ([+33.4%](benchmark.md#pick-up-from-a-large-backlog)). Still to do: a trial with
   a higher cache SQL limit.
-- **FIX-10a.** Use existing settings with shuffle on, page size 100 and
-  concurrency 4. Alternate refresh off and refresh after 5 attempts on the
-  same backlog. Compare losses per win, candidate query count and latency,
-  and committed Transitions/s. Inspect the plan for both discovery queries,
-  including rows examined and sorting as the backlog grows.
+- **FIX-10a. Done.** On MariaDB 11.4.5 with shuffled pages of 100 and four
+  concurrent claims per executor, refreshing after five attempts beat refresh
+  off in all three pairs. Median candidate reads rose from 278 to 1,469.
+  A separate three-pair comparison found no clear throughput advantage over
+  the defaults (182.6 versus 186.4 median Transitions/s). Defaults stayed unchanged.
+  With 1,000 to 100,000 free submitted Flows, both the first and subsequent
+  page queries examined 300 rows and sorted 100 at every tested backlog size.
 
 ### Main path
 
@@ -243,15 +247,19 @@ below has A off.
   `lock` row first, in the cleanup's mapping read, may avoid it without an
   additional round trip; that order hasn't been validated. See
   [fix-08-design.md](fix-08-design.md#lock-ordering). Investigate separately.
-- **FIX-09. Done.** A Flow is attempted at most once while its key remains
-  present in consecutive candidate reads; once absent from a read, it may be
-  attempted again if it returns, which isn't progress. A cursor gets a page's
-  worth of attempts, re-reads included, then the round moves on. Bounding a
-  round's total length is left to FIX-10b.
-- **FIX-10b.** Proceed only after FIX-09 defines the tried-key rules and
-  FIX-10a shows a reason to change discovery. Retain a cursor fallback for
-  blocked candidates. Retrying a previously attempted Flow cannot count as
-  progress. Evaluate database sampling separately.
+- **FIX-09. Done.** With `refreshCandidatesAfter`, a round remembers at most
+  one page of attempted keys. A key stays excluded while it appears in
+  consecutive reads. After a page’s worth of attempts at the same starting
+  position, the executor finishes the current list and moves on.
+- **FIX-10b. Done.** [Adaptive pick-up v1](pickup-tuning.md#using-adaptive-pick-up)
+  is opt-in and frozen. Each executor prefers its segment and waits for
+  the batch to settle. If it attempted any claims and still has capacity,
+  it reads again from the same starting position. Each fresh read determines
+  eligibility, with no remembered attempts or cumulative attempt limit.
+  Both the single-Flow and three-Flow retry tests passed on MariaDB and MySQL.
+  The [simplified benchmark](pickup-tuning.md#simplified-algorithm-27-december-2026)
+  covered 30,000 Flows. [Persistent acquisition failures](pickup-tuning.md#persistent-failures-27-december-2026)
+  remain a separate reliability follow-up.
 - <a id="udp-notifications"></a>**Follow-up — notify executors across processes.** Evaluate a small optional
   UDP transport between `FlowSubmissionNotifier` and `requestPickUp()`.
   After a confirmed submission, send a nonblocking work hint to one eligible

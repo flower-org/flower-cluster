@@ -141,7 +141,7 @@ Flow 13 is attempted again at the third read because it falls in rank 0's segmen
 
 **What stays.** Batch sizes, segment order and shuffling, the limit of five claims, settling, gossip, notifications, resumption at capacity, local reservations, the unresumable-Flow backoff, ownership fencing, and the stops at shutdown and membership loss. Non-adaptive pick-up with `refreshCandidatesAfter` keeps FIX-09's budget and its memory of attempted keys unchanged. Adaptive pick-up remembers nothing across reads, so `peakRemembered` stays zero.
 
-**Persistent failures.** Flows that stay in the reads and keep failing to be acquired are tried again at every read. This happens under contention that keeps winning against this executor, or a database problem that fails acquisitions while reads succeed. The round then keeps reading, one query and one batch at a time, as fast as the database answers. There's no delay, no retry limit and no other budget. Peer hints are held back after the first read without a win, so peers aren't woken by it. Shutdown, membership loss and full capacity still end the round. Unit tests cover these cases: 20 reads retrying the same three Flows; shutdown, membership loss and capacity during such a run; and Flows leaving and coming back. What this cost in one run is [measured below](#persistent-failures-27-december-2026). A problem found there comes back for discussion, not a new threshold.
+**Persistent acquisition failures.** If a claim fails and the Flow remains available, the next read can return it again. Selection depends on the preferred segment and shuffle. While claims keep failing and reads succeed, the executor can repeat one query per batch as fast as the database answers. There is no retry delay or attempt limit. Peer hints are held back after a hint without a subsequent win. Shutdown, membership loss and full capacity still end the round. Unit tests cover 20 reads retrying the same three Flows, stopping during retries and Flows leaving and returning. See the [measured cost](#persistent-failures-27-december-2026).
 
 **Measured once.** One screening of this algorithm is [recorded below](#simplified-algorithm-27-december-2026). Every other result in this file is from the budgeted implementation, either FIX-09's built-in rule, called A below, or the strategies screened against it.
 
@@ -228,11 +228,13 @@ What it showed:
 Limitations:
 - A, B and C come from a different session. With one pass per cell, small differences in throughput aren't conclusive.
 - S removed both the budget and attempted-key memory at once, so these runs can't attribute the gain to either.
-- No persistent acquisition failure was injected, so that risk is still unmeasured.
+- These runs did not inject acquisition failures. The separate experiment below measures their cost.
 
 #### Persistent failures, 27 December 2026
 
-This run is for information only; v1 stays frozen. It used matched pairs of runs in one session, H for healthy and F for failing, in the order 1H, 1F, 2F, 2H, on MariaDB 11.4.5. Setup: four executors, each with 200 slots, 20 connections and five claims; k = −0.5, shuffled pages of 100, 1 s polls and hints on. All 5,000 Flows were due together, with no creator notifications.
+**Acquisition happens before execution.** In this experiment, checkout failed before the executor could claim the Flow or run a step. The Flow stayed `SUBMITTED` and eligible for pick-up. If an unhandled application exception occurs during execution and the failure is saved, the Flow becomes `FAILED`. That status is terminal. Candidate queries select only `SUBMITTED` and `RUNNING` Flows. If the failure cannot be saved, recovery may resume from the last committed checkpoint.
+
+This experiment is informational. Adaptive v1 stays frozen. The two matched pairs ran on MariaDB 11.4.5 in the order 1H, 1F, 2F, 2H. H is the healthy control and F injects acquisition failures. Four executors each had 200 slots, 20 connections and five concurrent claims. We used k = −0.5, shuffled pages of 100, one-second polls and peer hints. All 5,000 Flows were due together, with no creator notifications.
 
 In F, every acquisition of the first 50 Flows failed at the pool checkout, without sending SQL, for the first 30 s after the due time. Those 50 sat near the front of the backlog. The healthy figures exclude them in both arms. The artifacts are in `build/benchmark/fix10b-persistent/`.
 
@@ -241,18 +243,18 @@ The first 30 s, averaged over each pair:
 | | Candidate reads | Attempts | Healthy Transitions/s | DB CPU s | JVM CPU s |
 |---|---:|---:|---:|---:|---:|
 | Healthy | 200 | 4,225.5 | 365.30 | 15.28 | 37.73 |
-| Failing | 4,340 | 99,480.5 | 337.05 (−7.7%) | 23.98 | 40.38 |
+| Acquisition failures | 4,340 | 99,480.5 | 337.05 (−7.7%) | 23.98 | 40.38 |
 
 What it showed:
-- **Two executors did no useful work.** The 50 failing Flows filled the preferred segments of ranks 0 and 1, about 25 rows each. For the whole 30 s those two retried them, about 47,000 to 49,000 attempts each, and started no healthy Flow in 1F and one in 2F. Their batches of 23 never got past their own segments, so they never spilled into healthy work. Ranks 2 and 3 carried the load. The total fell only 7.7% because the run had spare capacity, not because the failing executors stayed productive.
-- **Recovery was quick.** Every failing Flow finished within 2.22 s (1F) and 2.02 s (2F) of the failures stopping.
-- **Correctness held.** All 20,000 Flows finished, with 60,000 Transitions and 80,000 checkpoints, after 191,783 injected failures. There were no replays, membership losses, abandoned heartbeats, unknown outcomes or discarded connections, and the batch counts reconciled.
+- **Two executors spent almost the entire window retrying acquisitions.** The 50 affected Flows occupied roughly the first two preferred segments, about 25 rows each. Ranks 0 and 1 each made about 47,000 to 49,000 attempts. Together they started zero healthy Flows in 1F and one in 2F during the 30 seconds. Together, ranks 2 and 3 started 3,301 healthy Flows in 1F and 3,466 in 2F.
+- **Recovery was quick.** Every affected Flow finished within 2.22 s (1F) and 2.02 s (2F) of the failures stopping.
+- **Correctness held.** All 20,000 Flows finished, with 60,000 Transitions and 80,000 checkpoints, after 191,783 injected acquisition failures. There were no replays, membership losses, abandoned heartbeats, unknown outcomes or discarded connections, and the batch counts reconciled.
 
 Limitations:
 - Two pairs on a shared host.
 - The failures were instant checkout failures concentrated at the front of the backlog. This run doesn't estimate how often failures happen in production, or what network timeouts or lock waits would cost.
 
-This is tracked as a separate reliability follow-up: failing Flows that stay in an executor's preferred segment can occupy that executor entirely.
+The separate reliability follow-up covers repeated acquisition failures that can occupy an executor while healthy work waits.
 
 ## Proposed local tuning tool
 
