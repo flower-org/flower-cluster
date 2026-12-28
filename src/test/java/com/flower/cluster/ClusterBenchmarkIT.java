@@ -54,6 +54,7 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import org.junit.jupiter.api.Test;
@@ -1679,6 +1680,8 @@ class BenchFlow {
   /** By the Flow's id: when c first ran, in nanoTime; its checkpoint, and the Flow's last, commit after. */
   static volatile AtomicLongArray finishedAt = new AtomicLongArray(0);
   private static final AtomicInteger FINISHED = new AtomicInteger();
+  /** Told of each step's run, by the Flow's id and the step's index: the executor-death benchmark's victim reports them. */
+  @Nullable static volatile BiConsumer<Long, Integer> onStep;
 
   @State @Persist long id;
   @State @Persist String trail = "";
@@ -1714,7 +1717,14 @@ class BenchFlow {
   /** Counts step {@code step}'s run of the Flow {@code id}; returns how many times it ran. -1 for the reference. */
   private static int ran(long id, int step, String letter, InOutPrm<String> trail) {
     trail.setOutValue(trail.getInValue() + letter);
-    return id < 0 ? -1 : stepRuns[(int) id].incrementAndGet(step);
+    if (id < 0) {
+      return -1;
+    }
+    BiConsumer<Long, Integer> listener = onStep;
+    if (listener != null) {
+      listener.accept(id, step);
+    }
+    return stepRuns[(int) id].incrementAndGet(step);
   }
 
   @SimpleStepFunction

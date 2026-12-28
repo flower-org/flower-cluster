@@ -14,6 +14,7 @@ import com.flower.ephemra.Ephemra;
 import com.flower.ephemra.EphemraConfig;
 import com.flower.ephemra.EphemraObserver;
 import com.flower.ephemra.LossReason;
+import com.flower.ephemra.NodeConfig;
 import com.flower.ephemra.WrapUpTimeoutPolicy;
 import com.flower.ephemra.mysql.EphemraStoreObserver;
 import com.flower.ephemra.mysql.MySqlEphemraStore;
@@ -169,6 +170,8 @@ public final class ClusterExecutor {
   @Nullable private final Supplier<? extends Random> pageShuffle;
   /** Which of an adaptive page's candidates are preferred: v1's contiguous slice, unless a benchmark chose another. */
   private final PickUpPartition partition;
+  /** For the benchmark: told of each adaptive read, its position and its FlowIds in SQL order; null for none. */
+  @Nullable private final BiConsumer<PickUpPeers.Position, List<String>> adaptiveReads;
   /** The most acquisitions outstanding at once; {@link Builder#UNLIMITED_ACQUISITIONS} for no limit. */
   private final int maxConcurrentAcquisitions;
   /** After how many of a page's candidates it's read again; {@link Builder#NO_REFRESH} for never. */
@@ -300,6 +303,7 @@ public final class ClusterExecutor {
     pickUpPageSize = builder.pickUpPageSize;
     pageShuffle = builder.shufflePickUpPage ? builder.pageRandom : null;
     partition = builder.partition;
+    adaptiveReads = builder.adaptiveReads;
     adaptivePeers = builder.adaptivePeers;
     adaptiveOffset = builder.adaptiveOffset;
     maxConcurrentAcquisitions =
@@ -983,6 +987,12 @@ public final class ClusterExecutor {
     return fallbackAttempts.get();
   }
 
+  /** For the benchmark: the members of this executor's last Ephemra snapshot, as adaptive pick-up is given them. */
+  List<NodeConfig> lastSeenMembers() {
+    EphemeralNode ephemeral = ephemeralNode;
+    return ephemeral == null ? List.of() : ephemeral.lastSeenConfigs();
+  }
+
   /** How many pick-up rounds have completed, each having read candidates and tried to acquire them. */
   long pickUpRounds() {
     return pickUpRounds.get();
@@ -1348,10 +1358,22 @@ public final class ClusterExecutor {
             rows -> {
               Row last = null;
               List<Row> ordered = pageShuffle == null && position == null ? null : new ArrayList<>(rows.size());
+              BiConsumer<PickUpPeers.Position, List<String>> reads = adaptiveReads;
+              List<String> readIds = reads == null || position == null ? null : new ArrayList<>(rows.size());
               for (Row row : rows) {
                 last = row;
                 if (ordered != null) {
                   ordered.add(row);
+                }
+                if (readIds != null) {
+                  readIds.add(row.getString("flow_id"));
+                }
+              }
+              if (reads != null && position != null && readIds != null) {
+                try {
+                  reads.accept(position, readIds);
+                } catch (RuntimeException e) {
+                  log(Level.WARNING, "The adaptive read listener threw; ignored", e);
                 }
               }
               // Without a position, every candidate is preferred: there's no fallback
@@ -1892,6 +1914,7 @@ public final class ClusterExecutor {
     /** Asked for each page: a {@link ThreadLocalRandom} belongs to the thread using it. */
     private Supplier<? extends Random> pageRandom = ThreadLocalRandom::current;
     private PickUpPartition partition = PickUpPartition.CONTIGUOUS;
+    @Nullable private BiConsumer<PickUpPeers.Position, List<String>> adaptiveReads;
     private Consumer<FlowFuture<?>> onExecution = execution -> {};
     private Set<Checkpoint> checkpoints = FlowerPersistence.DEFAULT_CHECKPOINTS;
     private boolean mergeLastStepSave = true;
@@ -2137,6 +2160,15 @@ public final class ClusterExecutor {
     /** For the benchmark: which of an adaptive page's candidates are preferred, in place of v1's contiguous slice. */
     Builder pickUpPartition(PickUpPartition value) {
       partition = Objects.requireNonNull(value, "partition");
+      return this;
+    }
+
+    /**
+     * For the benchmark: told of each adaptive read as it completes, before it's ordered: the executor's position for
+     * it, and its FlowIds in SQL order. Called on the read's thread; what it throws is logged and ignored.
+     */
+    Builder adaptiveReads(BiConsumer<PickUpPeers.Position, List<String>> value) {
+      adaptiveReads = Objects.requireNonNull(value, "adaptiveReads");
       return this;
     }
 

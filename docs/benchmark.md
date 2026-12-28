@@ -129,6 +129,38 @@ The report has, each on its own line:
   submissions. MariaDB doesn't digest prepared executions, so there check the server-wide prepared executions and the
   rows by table.
 
+## Executor death
+
+`ExecutorDeathBenchmarkIT` measures one executor's abrupt death under load, for [REL-01](rel-01-design.md#executor-loss--recovery-checks-and-next-validation). It needs `FLOWER_MYSQL_HOST` and `FLOWER_BENCHMARK`, and uses its own tables, prefixed `cluster_death_`.
+
+How a run goes:
+- **Processes.** The victim, `bench-<FLOWER_BENCHMARK_DEAD_RANK>`, runs in a JVM of its own (`DeathVictim`). The three survivors run in the test's JVM.
+- **Ranking.** Each executor ranks the members of its own Ephemra snapshot by executor ID (`OwnerRankedPeers`). That fixes which rank dies; membership itself is Ephemra's.
+- **No hints.** No executor sends peer hints, and submissions send no notifications.
+- **Agreement first.** The Flows are submitted only once every executor agrees on four members and on its own rank. They're all due together, `FLOWER_BENCHMARK_LEAD_SECONDS` (30) later, and the agreement is checked again at the due time.
+- **The kill.** After `FLOWER_BENCHMARK_KILL_AFTER` (1,000) distinct Flows have been seen to start, the victim gets SIGKILL. Its death is confirmed when the process exits.
+- **Replacement.** Once every survivor's snapshot has dropped the victim, a replacement with the same executor ID starts in the test's JVM.
+- **The end.** The run ends when every Flow is FINISHED. It then checks that every Flow ended at the expected version and that no F-Locker resource is left.
+
+Timing:
+- Everything is timed on the test JVM's monotonic clock.
+- The victim's events are timed as its stdout lines arrive.
+- Lines it wrote just before the kill may be lost, so its counts are lower bounds.
+
+What the report gives:
+- **Agreement and the kill:** how long the agreement took; at the kill, the observed starts (overshoot included), the victim's last reported state and last successful heartbeat, survivors' outstanding acquisitions, the backlog, and the Flows the victim owned.
+- **Membership:** for each survivor, when its snapshot dropped the victim, and separately its first read without it; the same for the replacement joining.
+- **Neglected Flows:** the dead rank's rows in each survivor's first adaptive read after the death, taken in SQL order and under that survivor's view, deduplicated.
+  - **Excluded:** Flows anyone had acquired by the death, since a read under way at the death may still list them, and Flows the victim owned. Both are counted.
+  - **Waiting:** for the rest, the accumulated waiting from the death to their acquisition, the longest wait, and how many are still not acquired at 1, 3, 5 and 7 s.
+  - **Timing source:** acquisitions are timed by `ACQUIRED` observer events. Execution starts and first steps are reported separately.
+- **Recovery:** when the victim's owned Flows were acquired again and when they resumed, and replays, split between owned and other Flows.
+- **Per phase** (due → death → converged → rejoined → finished): starts and lost claims for each executor, JVM CPU, backlog, and wall-clock bounds for aligning external CPU samples.
+
+The CSV files give each Flow, each snapshot change and each phase.
+
+Settings and defaults are those of the partition benchmark: `FLOWER_BENCHMARK_PARTITION`, `_FLOWS` (5,000), `_EXECUTORS` (4), `_CAPACITY` (200), `_PAGE` (100), `_POOL` (20), `_ACQUISITION_CONCURRENCY` (5), `_ADAPTIVE_OFFSET` (−0.5), `_POLL_MILLIS` (1,000) and `_SHUFFLE` (1). Ephemra uses its default timings.
+
 ## Prepared statement cache
 
 Five pairs of runs per Vert.x version in December 2026. Each pair compared the cache off and on with the same

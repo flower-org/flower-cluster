@@ -416,8 +416,97 @@ Prefer `hash(flow_key) % C`. Use a hash rather than the raw key, so the assignme
 - database and JVM CPU;
 - recovery time.
 
-**Decision criterion, proposed for agreement before the runs:** adopt interleaving only if:
+**Original stage 1 decision criterion.** Adoption required both conditions.
 - in healthy runs, lost claims and throughput are no worse than v1's own run-to-run spread; and
 - in the failure runs, healthy starts improve on the executors that stall under contiguous slices, or the retry storm is lower.
 
-Otherwise v1 stays.
+### Measured tradeoffs, 27 December 2026
+
+At `dbe65bb`, four executors shared one JVM against MariaDB 11.4.5 on NVMe.
+Each had 200 slots, 20 connections and five concurrent claims. Pages held 100
+rows, with shuffling, offset −0.5, gossip and a one-second poll. Each run
+processed 5,000 Flows. Values below are medians of three matched pairs per
+workload, with the strategy running first alternating between pairs. Local
+artifacts are in `build/benchmark/rel01-partition/`.
+
+**Interleaving distributed healthy work more evenly in all six pairs.**
+Gap counts how many more Flows the busiest executor won than the quietest.
+Moves counts the fewest Flows that would have to change hands for all four
+to win exactly 1,250. Both measures improved in every pair. These are counts
+of Flows of equal complexity. They say little about the division of CPU time
+when Flows vary in cost.
+
+| Healthy workload | Partition | Gap | Moves | Stale claims | Transitions/s | First step p50 / p99 |
+|---|---|---:|---:|---:|---:|---:|
+| Backlog | Contiguous | 165 | 101 | 739 (12.88%) | 370.8 | 20.09 / 39.84 s |
+| Backlog | Interleaved | 44 | 32 | 1,565 (23.84%) | 355.8 | 21.07 / 41.66 s |
+| Arrivals | Contiguous | 145 | 92 | 745 (12.97%) | 306.6 | 17.14 / 28.97 s |
+| Arrivals | Interleaved | 47 | 28 | 1,592 (24.15%) | 302.4 | 18.10 / 30.53 s |
+
+**Contiguous used fewer claims in every healthy pair.** Stale claims are
+`TAKEN_BY_ANOTHER` plus `NOT_RUNNING`, expressed as a share of attempts.
+The ranges across runs did not overlap for either workload. Interleaving
+therefore missed the original criterion. Its median throughput cost was 4.0%
+on the backlog and 1.4% on arrivals. A shift between reads can change the
+preferred rank of many rows at once. The overlap model predicts this effect,
+but these runs did not trace individual page shifts.
+
+**Interleaving kept all four executors productive under concentrated
+acquisition failures.** A temporary harness failed checkout immediately,
+before SQL, for the first 50 or 90 submitted IDs for 30 seconds from their
+common due time. Concurrent submission can change their exact positions.
+All four executors stayed up. Neither strategy used backoff or deferral.
+
+| Affected IDs | Partition | Failed checkouts | Reads | Healthy starts | Healthy Transitions/s | DB / JVM CPU seconds |
+|---:|---|---:|---:|---:|---:|---:|
+| 50 | Contiguous | 99,590 | 4,507 | 3,509 | 349.9 | 23.91 / 39.54 |
+| 50 | Interleaved | 4,471 | 465 | 3,625 | 359.8 | 15.84 / 38.81 |
+| 90 | Contiguous | 249,258 | 11,049 | 3,002 | 299.3 | 34.76 / 45.45 |
+| 90 | Interleaved | 36,048 | 2,204 | 3,568 | 356.0 | 18.75 / 36.95 |
+
+These are medians during the fault. With 50 affected IDs, contiguous ranks
+0 and 1 together started one healthy Flow across three trials. With 90,
+rank 3 did all the healthy work in every contiguous trial. Interleaved
+ranks each started at least 716 healthy Flows in each 90-ID trial.
+Interleaving won on healthy throughput in two of three pairs at 50 and
+three of three at 90. A plausible mechanism is that waiting for successful
+claims in a mixed batch slows retries. Even then, 36,048 failed checkouts
+in 30 seconds is about 1,200 per second across the cluster.
+
+After the fault cleared, all 90 targets finished in a median 2.64 s with
+contiguous and 1.95 s with interleaved. Across the 24 runs, 120,000 Flows
+finished with 360,000 committed Transitions and 480,000 committed checkpoints.
+There were no replays, membership losses, abandoned heartbeats, unknown
+outcomes or discarded connections. A full page of persistent failures,
+slow timeouts and process failures were outside this workload.
+
+### Executor loss — recovery checks and next validation
+
+All 12 integration checks passed on MariaDB 11.4.5 and MySQL 8.4. Scratch
+copies of the existing `ClusterExecutorIT` configuration selected adaptive
+pick-up with `PickUpPeers.EPHEMRA` and each partition in turn. Survivors
+resumed a killed process's three Flows, a frozen owner could not save
+after losing ownership, and an executor reconnected after a database
+partition with a new node ID and lock. These checks establish recovery
+in those cases. They do not compare recovery speed under sustained load.
+
+Contiguous remains the adaptive default. The release decision gives weight
+to even distribution and resilience. The measured healthy cost is acceptable
+if interleaving also consistently reduces disruption when an executor dies.
+
+Compare matched runs with four live executors, one abrupt process death under
+load, three survivors and a replacement. Vary the failed rank. Record when
+each survivor drops the dead member from its view and sees the replacement.
+Measure separately
+
+- still-free Flows, including the failed rank's preferred rows — healthy starts
+  per survivor, oldest wait, p99, maximum wait and throughput during the stale
+  view, after convergence and after rejoin
+- already-owned Flows — time to release, reacquire and resume from the last
+  committed checkpoint, plus replay and any overlapping execution
+- safety — no stranded Flows or accepted stale saves, including when a
+  paused owner returns after losing membership.
+
+Partitioning can affect access to free work. Owned Flows still require
+membership cleanup and fencing. A faster first group alone says nothing
+about the second.

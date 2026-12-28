@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.LongAccumulator;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
 import javax.annotation.Nullable;
 
 /**
@@ -42,6 +43,8 @@ final class BenchmarkObservers {
   /** The executor observed, for the timeline's rows. */
   private final String executor;
   private volatile Window window = new Window();
+  /** Told of each acquisition won, by FlowId, as its event arrives: the executor-death benchmark times claims by it. */
+  @Nullable volatile Consumer<String> onAcquired;
 
   BenchmarkObservers() {
     this("");
@@ -258,6 +261,10 @@ final class BenchmarkObservers {
           w.record("acquisition-latency|" + event.outcome(), event.latency());
           if (event.outcome() == Acquisition.Outcome.ACQUIRED) {
             w.firstAcquired.compareAndSet(NA, System.nanoTime());
+            Consumer<String> acquired = onAcquired;
+            if (acquired != null) {
+              acquired.accept(event.flowId());
+            }
           }
           if (event.firstCheckpoint()) {
             // A checkpoint, written by the acquisition: FIX-12C
