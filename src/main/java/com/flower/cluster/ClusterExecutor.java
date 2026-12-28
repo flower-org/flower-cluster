@@ -167,6 +167,8 @@ public final class ClusterExecutor {
   private final int pickUpPageSize;
   /** Shuffles a page's candidates; null to try them in due order. */
   @Nullable private final Supplier<? extends Random> pageShuffle;
+  /** Which of an adaptive page's candidates are preferred: v1's contiguous slice, unless a benchmark chose another. */
+  private final PickUpPartition partition;
   /** The most acquisitions outstanding at once; {@link Builder#UNLIMITED_ACQUISITIONS} for no limit. */
   private final int maxConcurrentAcquisitions;
   /** After how many of a page's candidates it's read again; {@link Builder#NO_REFRESH} for never. */
@@ -221,6 +223,8 @@ public final class ClusterExecutor {
   private final AtomicLong pickUpRounds = new AtomicLong();
   /** The most keys a round with pages read again remembered at once: see {@link RoundCandidates}. */
   private final AtomicInteger peakRemembered = new AtomicInteger();
+  /** Adaptive attempts on candidates outside this executor's preferred ones, for the benchmark. */
+  private final AtomicLong fallbackAttempts = new AtomicLong();
   private final AtomicBoolean sweeping = new AtomicBoolean();
   /** Guards starting against shutting down: {@link #shuttingDown} and {@link #ephemeralNode}. */
   private final Object lifecycle = new Object();
@@ -295,6 +299,7 @@ public final class ClusterExecutor {
     flowTypeNames = Collections.unmodifiableList(names);
     pickUpPageSize = builder.pickUpPageSize;
     pageShuffle = builder.shufflePickUpPage ? builder.pageRandom : null;
+    partition = builder.partition;
     adaptivePeers = builder.adaptivePeers;
     adaptiveOffset = builder.adaptiveOffset;
     maxConcurrentAcquisitions =
@@ -970,6 +975,14 @@ public final class ClusterExecutor {
     return peakRemembered.get();
   }
 
+  /**
+   * For the benchmark: adaptive attempts, over every round so far, on candidates the executor didn't prefer, taken
+   * from the rest of the page.
+   */
+  long fallbackAttempts() {
+    return fallbackAttempts.get();
+  }
+
   /** How many pick-up rounds have completed, each having read candidates and tried to acquire them. */
   long pickUpRounds() {
     return pickUpRounds.get();
@@ -1065,6 +1078,10 @@ public final class ClusterExecutor {
     private Iterator<Row> rest = Collections.emptyIterator();
     /** The next of {@link #rest}, looked at already. */
     @Nullable private Row next;
+    /** How many of {@link #rest} were looked at: {@link #next}'s place in the page is one less. */
+    private int lookedAt;
+    /** The place in the page of the candidate {@link #next()} returned last. */
+    private int returnedAt;
     /** How many of the page's were tried, since it was last read. */
     private int attempts;
     /**
@@ -1115,6 +1132,7 @@ public final class ClusterExecutor {
                 forgetAllBut(read);
                 page = read;
                 rest = read.candidates.iterator();
+                lookedAt = 0;
                 if (position != null && adaptivePeers != null) {
                   batchLimit = position.batchSize(read.size, remaining, adaptiveOffset);
                   startBatch(kind, read.size);
@@ -1208,6 +1226,11 @@ public final class ClusterExecutor {
     /** {@code row} is being tried, rather than skipped. */
     void attempted(Row row) {
       attempts++;
+      // Tried as soon as next() returns it, with nothing looked at in between
+      Page current = page;
+      if (adaptivePeers != null && current != null && returnedAt >= current.preferred) {
+        fallbackAttempts.incrementAndGet();
+      }
       if (refreshCandidatesAfter != Builder.NO_REFRESH) {
         attemptsAtCursor++;
         tried.add(row.getLong("flow_key"));
@@ -1245,6 +1268,7 @@ public final class ClusterExecutor {
       }
       Row row = Objects.requireNonNull(next);
       next = null;
+      returnedAt = lookedAt - 1;
       return row;
     }
 
@@ -1252,6 +1276,7 @@ public final class ClusterExecutor {
     private boolean hasLeft() {
       while (next == null && rest.hasNext()) {
         Row row = rest.next();
+        lookedAt++;
         if (tried.isEmpty() || !tried.contains(row.getLong("flow_key"))) {
           next = row;
         }
@@ -1267,15 +1292,18 @@ public final class ClusterExecutor {
   private static final class Page {
     final Iterable<Row> candidates;
     final int size;
+    /** How many of {@link #candidates}, from the first, are the executor's preferred; the rest are fallback. */
+    final int preferred;
     /** Whether it had all the rows it could: there may be more after it. */
     final boolean full;
     /** The due time and key of the last row as read; null if there was none. */
     @Nullable final LocalDateTime lastDue;
     final long lastKey;
 
-    Page(Iterable<Row> candidates, int size, boolean full, @Nullable Row last) {
+    Page(Iterable<Row> candidates, int size, int preferred, boolean full, @Nullable Row last) {
       this.candidates = candidates;
       this.size = size;
+      this.preferred = preferred;
       this.full = full;
       lastDue = last == null ? null : last.getLocalDateTime("due");
       lastKey = last == null ? 0 : last.getLong("flow_key");
@@ -1326,12 +1354,15 @@ public final class ClusterExecutor {
                   ordered.add(row);
                 }
               }
+              // Without a position, every candidate is preferred: there's no fallback
+              int preferred = rows.size();
               if (ordered != null && position != null) {
-                position.order(ordered, pageShuffle == null ? null : pageShuffle.get());
+                preferred = partition.order(position, ordered, pageShuffle == null ? null : pageShuffle.get());
               } else if (ordered != null && pageShuffle != null) {
                 Collections.shuffle(ordered, pageShuffle.get());
               }
-              return new Page(ordered != null ? ordered : rows, rows.size(), rows.size() == pickUpPageSize, last);
+              return new Page(
+                  ordered != null ? ordered : rows, rows.size(), preferred, rows.size() == pickUpPageSize, last);
             });
   }
 
@@ -1860,6 +1891,7 @@ public final class ClusterExecutor {
     private double adaptiveOffset = -0.5;
     /** Asked for each page: a {@link ThreadLocalRandom} belongs to the thread using it. */
     private Supplier<? extends Random> pageRandom = ThreadLocalRandom::current;
+    private PickUpPartition partition = PickUpPartition.CONTIGUOUS;
     private Consumer<FlowFuture<?>> onExecution = execution -> {};
     private Set<Checkpoint> checkpoints = FlowerPersistence.DEFAULT_CHECKPOINTS;
     private boolean mergeLastStepSave = true;
@@ -2099,6 +2131,12 @@ public final class ClusterExecutor {
     /** For tests: what shuffles each page, e.g. a seeded {@link Random}, in place of {@link ThreadLocalRandom}. */
     Builder pageRandom(Supplier<? extends Random> value) {
       pageRandom = Objects.requireNonNull(value, "pageRandom");
+      return this;
+    }
+
+    /** For the benchmark: which of an adaptive page's candidates are preferred, in place of v1's contiguous slice. */
+    Builder pickUpPartition(PickUpPartition value) {
+      partition = Objects.requireNonNull(value, "partition");
       return this;
     }
 

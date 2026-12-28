@@ -118,6 +118,10 @@ import org.junit.jupiter.api.Timeout;
  *   <li>{@code FLOWER_BENCHMARK_RANK_ROTATION}: with adaptive pick-up, 0, the default, to rank bench-i i in the local
  *       group, or r to rank it (i + r) mod the executor count. Only the preferred segments change: identities, pools,
  *       start order, notification recipients and counts stay by bench-i. The report gives each executor's rank
+ *   <li>{@code FLOWER_BENCHMARK_PARTITION}: with adaptive pick-up, which of a page's candidates each executor
+ *       prefers: {@code contiguous}, adaptive pick-up v1's slice and the default, or {@code interleaved}, the read's
+ *       positions {@code rank}, {@code rank + count}… (REL-01, section 10). The report says which, and each
+ *       executor's attempts on candidates it didn't prefer
  *   <li>{@code FLOWER_BENCHMARK_PEER_HINTS}: with adaptive pick-up, {@code 1}, the default, for executors to wake
  *       their peers as reads find work; {@code 0} for none. Independent of {@code FLOWER_BENCHMARK_NOTIFY}, which is
  *       the creator's
@@ -259,6 +263,11 @@ public class ClusterBenchmarkIT {
         "FLOWER_BENCHMARK_RANK_ROTATION must be from 0 to the executor count less one, not " + rankRotation);
     assertTrue(
         rankRotation == 0 || group != null, "FLOWER_BENCHMARK_RANK_ROTATION needs FLOWER_BENCHMARK_ADAPTIVE_OFFSET");
+    PickUpPartition partition =
+        PickUpPartition.named(TestDatabases.env("FLOWER_BENCHMARK_PARTITION", PickUpPartition.CONTIGUOUS.settingName()));
+    assertTrue(
+        partition == PickUpPartition.CONTIGUOUS || group != null,
+        "FLOWER_BENCHMARK_PARTITION needs FLOWER_BENCHMARK_ADAPTIVE_OFFSET");
     String hintSetting = TestDatabases.env("FLOWER_BENCHMARK_PEER_HINTS", "1");
     assertTrue(
         hintSetting.equals("0") || hintSetting.equals("1"),
@@ -346,6 +355,7 @@ public class ClusterBenchmarkIT {
               "bench-reference",
               null,
               0,
+              PickUpPartition.CONTIGUOUS,
               1,
               1,
               shuffle,
@@ -404,6 +414,7 @@ public class ClusterBenchmarkIT {
                 "bench-" + i,
                 peers,
                 adaptiveOffset,
+                partition,
                 capacity,
                 pageSize,
                 shuffle,
@@ -447,6 +458,7 @@ public class ClusterBenchmarkIT {
       }
       // Peer wake-ups over the same window as the observers': counted on, as the executors keep running after it
       long[] hintsAtStart = counting == null ? null : counting.snapshot();
+      long[] fallbackAtStart = pickers.stream().mapToLong(ClusterExecutor::fallbackAttempts).toArray();
       for (BenchmarkObservers observed : observers) {
         observed.startWindow();
       }
@@ -506,6 +518,10 @@ public class ClusterBenchmarkIT {
         for (int i = 0; i < hintsInWindow.length; i++) {
           hintsInWindow[i] -= hintsAtStart[i];
         }
+      }
+      long[] fallbackInWindow = new long[pickers.size()];
+      for (int i = 0; i < fallbackInWindow.length; i++) {
+        fallbackInWindow[i] = pickers.get(i).fallbackAttempts() - fallbackAtStart[i];
       }
       List<ClusterHealth> health = new ArrayList<>();
       for (ClusterExecutor picker : pickers) {
@@ -608,6 +624,21 @@ public class ClusterBenchmarkIT {
                   ? "immediate: submitted to running, idle executors, due at once"
                   : "backlog: submitted before any executor started, due together");
       line(report, "notifications: %s", notifier.describe());
+      line(
+          report,
+          "partitioning: %s (FLOWER_BENCHMARK_PARTITION)%s",
+          peers == null ? "none, not adaptive" : partition.settingName(),
+          peers == null
+              ? ""
+              : partition == PickUpPartition.CONTIGUOUS
+                  ? ": contiguous slices of each read, adaptive pick-up v1's"
+                  : ": each read's positions rank, rank + count…, before shuffling");
+      if (peers != null) {
+        line(
+            report,
+            "fallback attempts in the window, on candidates not preferred: %d",
+            Arrays.stream(fallbackInWindow).sum());
+      }
       if (group != null) {
         line(
             report,
@@ -720,6 +751,9 @@ public class ClusterBenchmarkIT {
                 // As the group ranks it now, not as configured: a check of the rotation
                 : ", rank " + group.position(node.nodeId(), List.of()).rank(),
             rejoined ? ", LOST ITS MEMBERSHIP" : "");
+        if (peers != null) {
+          line(report, "    fallback attempts in the window: %d", fallbackInWindow[i]);
+        }
         if (OBSERVING) {
           BenchmarkObservers.Window own = observedWindows.get(i);
           line(report, "    observed: %s", summary(own, "acquisition|"));
@@ -852,6 +886,7 @@ public class ClusterBenchmarkIT {
       String executorId,
       @Nullable PickUpPeers peers,
       double adaptiveOffset,
+      PickUpPartition partition,
       int capacity,
       int pageSize,
       boolean shuffle,
@@ -880,7 +915,7 @@ public class ClusterBenchmarkIT {
       builder.maxConcurrentAcquisitions(acquisitionLimit);
     }
     if (peers != null) {
-      builder.adaptivePickUp(peers, adaptiveOffset);
+      builder.adaptivePickUp(peers, adaptiveOffset).pickUpPartition(partition);
     }
     if (refreshAfter != ClusterExecutor.Builder.NO_REFRESH) {
       builder.refreshCandidatesAfter(refreshAfter);

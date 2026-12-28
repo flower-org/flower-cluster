@@ -386,7 +386,12 @@ Prefer `hash(flow_key) % C`. Use a hash rather than the raw key, so the assignme
 ### Approved benchmark: interleaved against frozen v1
 
 **Setup**
-- **No production setting.** The ordering is supplied through a package-private hook that only `ClusterBenchmarkIT` sets. There's no builder option and no runtime switch; the hook is removed or promoted once decided.
+- **No production setting.** The ordering is supplied through a package-private hook that only `ClusterBenchmarkIT` sets, from `FLOWER_BENCHMARK_PARTITION=contiguous|interleaved`. There's no public builder option and no runtime switch; the hook is removed or promoted once decided.
+- **Implemented as:**
+  - `PickUpPartition`, a package-private enum. `CONTIGUOUS` delegates to v1's unchanged `Position.order`.
+  - The package-private `Builder.pickUpPartition`.
+  - A package-private counter, `fallbackAttempts`, of adaptive attempts on candidates the executor didn't prefer. The report gives it for each executor over the measurement window.
+  - No public API changes.
 - **Partitioning measured alone.** No backoff (A) and no invalid-record deferral (C) in either strategy.
 - **Two strategies,** contiguous v1 and interleaved by position, with three matched pairs per scenario in alternating order.
 

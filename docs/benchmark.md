@@ -51,6 +51,12 @@ candidate counts and split page latency and returned rows by FIRST, NEXT and REF
 pools, start order, notification recipients and per-executor counts stay by bench-i. It needs
 `FLOWER_BENCHMARK_ADAPTIVE_OFFSET`. Each executor's report line gives its rank as the group sees it.
 
+`FLOWER_BENCHMARK_PARTITION` chooses which of a read's candidates each adaptive executor prefers. It's an experiment for [REL-01](rel-01-design.md#10-interleaved-partitioning-architects-proposal) and needs `FLOWER_BENCHMARK_ADAPTIVE_OFFSET`.
+- `contiguous`, the default, is adaptive pick-up v1's slice.
+- `interleaved` takes the positions `rank`, `rank + count`, … of the page as read, before shuffling.
+
+Either way the executor shuffles its preferred candidates, then the rest, and pages from the read's last row. The report names the partitioning, and gives each executor's fallback attempts in the window: its attempts on candidates it didn't prefer.
+
 `FLOWER_BENCHMARK_PEER_HINTS=0` turns off the hints executors send each other while draining. The group then only
 ranks them. It's independent of `FLOWER_BENCHMARK_NOTIFY`, which is the creator's. The report's `notifications`
 line counts submission notifications and the requests they made.

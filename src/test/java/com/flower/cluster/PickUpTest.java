@@ -1242,6 +1242,83 @@ public class PickUpTest {
       here.forEach(executor::removeReservation);
     }
 
+    /** Interleaved, the benchmark's experiment: the same read and cursor as v1, whatever the preferred candidates. */
+    @Test
+    void interleavedMovesOnFromAFullReadAllSkippedHereFromTheOriginalSqlCursor() {
+      database.candidates(12, i -> DUE);
+      triedAreTaken();
+      Random random = new Random(SEED);
+      ClusterExecutor executor = start(builder(100, 8).shufflePickUpPage(shuffle).pageRandom(() -> random)
+          .pickUpPartition(PickUpPartition.INTERLEAVED)
+          .adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(1, 3), 0));
+      List<Reservations.Reservation> here = reservedHere(executor, flowIds(1, 8));
+      executor.pickUp(() -> NODE);
+      database.failAcquisitions();
+      assertEquals(1, executor.pickUpRounds());
+      // Rank 1 of three, unshuffled, would end its reordered page with 7: the cursor is the read's last row, 8.
+      // Batches of 2, 1 and 1 from it, each read again from the same cursor, until it has none
+      assertEquals(List.of("first", "after 8", "after 8", "after 8", "after 8"), database.pages);
+      assertEquals(new HashSet<>(flowIds(9, 12)), new HashSet<>(tried()));
+      here.forEach(executor::removeReservation);
+    }
+
+    /**
+     * Interleaved, rank 0 of three: each batch is the read's positions 0, 3, 6…, as many as the batch takes, from
+     * every read again. Nothing is taken from the rest while there are preferred candidates to take.
+     */
+    @Test
+    void interleavedTakesEveryThirdPositionOfEachRead() {
+      database.candidates(9, i -> DUE.plusSeconds(i));
+      triedAreTaken();
+      Random random = new Random(SEED);
+      ClusterExecutor executor = start(builder(50, 9).shufflePickUpPage(shuffle).pageRandom(() -> random)
+          .pickUpPartition(PickUpPartition.INTERLEAVED)
+          .adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(0, 3)));
+      executor.pickUp(() -> NODE);
+      database.failAcquisitions();
+      assertEquals(1, executor.pickUpRounds());
+      // Read 9: 1 4 7; then 2 3 5 6 8 9: 2 6, a batch of two; then 3 5 8 9: 3 9; then 5 8: 5; then 8
+      List<String> tried = tried();
+      assertEquals(9, tried.size());
+      List<Set<String>> batches = new ArrayList<>();
+      int from = 0;
+      for (int size : List.of(3, 2, 2, 1, 1)) {
+        batches.add(new HashSet<>(tried.subList(from, from += size)));
+      }
+      assertEquals(List.of(flows(1, 4, 7), flows(2, 6), flows(3, 9), flows(5), flows(8)), batches);
+      assertEquals(0, executor.fallbackAttempts());
+    }
+
+    /** Fewer candidates than executors: rank 3 of four prefers none when interleaved, so it attempts from the rest. */
+    @Test
+    void interleavedCountsAttemptsFromTheRestAsFallback() {
+      database.candidates(2, i -> DUE.plusSeconds(i));
+      triedAreTaken();
+      Random random = new Random(SEED);
+      ClusterExecutor executor = start(builder(50, 9).shufflePickUpPage(shuffle).pageRandom(() -> random)
+          .pickUpPartition(PickUpPartition.INTERLEAVED)
+          .adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(3, 4)));
+      executor.pickUp(() -> NODE);
+      database.failAcquisitions();
+      assertEquals(1, executor.pickUpRounds());
+      assertEquals(2, tried().size());
+      assertEquals(2, executor.fallbackAttempts());
+    }
+
+    /** The default is v1's contiguous slice: rank 3 of four prefers the last of two, then the only one left. */
+    @Test
+    void contiguousByDefaultCountsNoFallbackWhereItsSliceHasTheCandidates() {
+      database.candidates(2, i -> DUE.plusSeconds(i));
+      triedAreTaken();
+      Random random = new Random(SEED);
+      ClusterExecutor executor = start(builder(50, 9).shufflePickUpPage(shuffle).pageRandom(() -> random)
+          .adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(3, 4)));
+      executor.pickUp(() -> NODE);
+      database.failAcquisitions();
+      assertEquals(List.of("flow-2", "flow-1"), tried());
+      assertEquals(0, executor.fallbackAttempts());
+    }
+
     @Test
     void adaptiveDefaultHasFiveSlotsAndTwentyThreeAttemptsOnAFullPage() {
       database.candidates(100, i -> DUE);
