@@ -62,34 +62,44 @@ after an execution error is terminal and excluded from pick-up.
     `PickUpTest$RandomOrder` case skipped by design, as the order decides it). No failures.
   - Open: flower-cluster's REL-03f docs commit moves its candidate (docs only, same code),
     and the parent's submodule pointers for both modules.
-- [ ] **REL-05** Run the applicable database integration suites in isolated Podman
+- [x] **REL-05** Run the applicable database integration suites in isolated Podman
   databases. Use two members for each Galera configuration and verify that
   cross-member tests actually ran. See the [cluster test settings](../README.md#tests).
 
 | Database | Statement cache on | Statement cache off |
 |---|---|---|
-| MariaDB | Pending | Pending |
-| MySQL | Pending | Pending |
-| MariaDB Galera | Pending | Pending |
-| Percona XtraDB Cluster | Pending | Pending |
+| MariaDB | 222/222 | 222/222 |
+| MySQL | 222/222 | 222/222 |
+| MariaDB Galera | 262/262 | 262/262 |
+| Percona XtraDB Cluster | 262/262 | 262/262 |
 
-- [ ] **REL-06** Record versions, pass/fail/skip counts and report locations for each
+  Codex, on big50, on parent `08cc8fa`, flower-cluster `59f7d50` and flower-persistence-mysql
+  `ec804ec`: 1,936 passed, no final failures; all 160 cross-member tests ran and passed. Three
+  cleanup tests first failed on the test database's permissions and passed after those were
+  corrected. Versions, counts and report locations are in Codex's REL-05 report.
+
+- [x] **REL-06** Record versions, pass/fail/skip counts and report locations for each
   cell. Investigate unexpected skips and failures. Recheck affected cells
-  after any fixes.
-- [ ] **REL-07** Verify acquisition and checkpoint fencing, rollback detection,
+  after any fixes. All 160 standalone skips accounted for (Codex).
+- [x] **REL-07** Verify acquisition and checkpoint fencing, rollback detection,
   recovery after lost commit replies, node cleanup, and adaptive retry
-  behavior against the final candidate.
+  behavior against the final candidate. Confirmed by Codex.
 
 ## 3. Review release notes and sign off
 
 - [ ] **REL-08** Document at-least-once execution, possible overlapping steps after
   membership loss, and the need for idempotent external effects. Explain
   that fencing can reject a stale save but cannot undo an external request.
+  Drafted in the README, for review.
 - [ ] **REL-09** Document adaptive pick-up as opt-in, the peer membership assumptions,
   and the behavior of non-voters and executors serving different Flow types.
+  Already covered in the README and pickup-tuning. Added: failure handling (A, C, E, C1a) and
+  the F90 limitation. For review.
 - [ ] **REL-10** Check defaults and upgrade requirements against the shipped code,
   including checkpoint optimizations, multi-statement query support and
   the required F-Locker resource index.
+  Defaults checked against the code. Added the README's database requirements: multi-statement
+  queries, the two indexes the queries name, foreign key checks. For review.
 - [ ] **REL-11** Review outstanding risks and test evidence. Record the release decision
   and the approved revisions.
 

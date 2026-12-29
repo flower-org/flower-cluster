@@ -105,7 +105,11 @@ creator.create(new OrderFlow(...), Instant.now().plus(Duration.ofHours(1)));  //
   serves, stale ones included, and a non-voter has no snapshot and counts itself alone. Use it only for voting
   executors that all serve the same Flow types. Both modes default to five concurrent claims and offset
   −0.5. Set `maxConcurrentAcquisitions(n)` to override the limit. Fixed `refreshCandidatesAfter` and adaptive
-  pick-up are mutually exclusive. See [configuration and measurements](docs/pickup-tuning.md).
+  pick-up are mutually exclusive. Executors prefer interleaved rows of each page by default, back off from reads
+  while acquisitions keep failing, and skip for a while Flows whose records can't be used and Flows that keep
+  failing. **Known limitation:** when most of every page keeps failing, 90% in the benchmark, healthy work runs
+  about 13% slower than with no failures. See [configuration and measurements](docs/pickup-tuning.md) and
+  [failures](docs/pickup-tuning.md#partition-failure-backoff-and-invalid-records).
 - **Starting.** By default the acquisition of a Flow that never started also writes its `BEFORE_FLOW` checkpoint, in
   the same transaction, one transaction less: in the
   [FIX-12C benchmark](docs/fix-12c-design.md#benchmark), throughput rose and database CPU per Flow fell on MariaDB
@@ -124,6 +128,22 @@ creator.create(new OrderFlow(...), Instant.now().plus(Duration.ofHours(1)));  //
   the pool only once it completes successfully. If it fails with `IncompleteShutdownException`, the node may still
   be closing, and still need the database: call `shutdown()` again to wait for it.
 
+**Execution is at least once.** When a Flow is picked up again, its work since its last committed checkpoint runs
+again: after its process dies or loses its node, or after a save whose outcome is unknown. So a step can run more than
+once, and so can its external effects: requests to other services, messages, payments. Make those idempotent, e.g.
+with a key derived from the FlowId and the step that the other system deduplicates.
+
+**Steps can overlap after a membership loss.** A process whose node is lost, as when its heartbeats can't reach the
+database in time (see Heartbeats below) or the voters delete it, has its Flows released, and other processes may
+acquire and resume them at once. The process itself isn't stopped: its executions run on until their next save, which
+is refused. Stopping them at the loss is deferred work (POST-01). Until then, a Flow can run a step in two processes at
+once: the new owner from its last checkpoint, and the old one from wherever it was.
+
+**Fencing protects the store, not the outside world.** Every write is checked against the execution's ownership
+token, so a stale execution can't overwrite the new owner's checkpoint or finish a Flow it no longer owns. It can't
+undo what that execution already did elsewhere: a request sent before its save was refused has been sent. Idempotent
+external effects cover this case too. See [flower-persistence-mysql's design](../flower-persistence-mysql/docs/design.md#executor-process-loss).
+
 The FlowTypes given to `flowTypes(...)` must be `@Persistent`.
 
 **Upgrading.** Executors of versions before `ClusterFlowCreator` ignore SUBMITTED Flows: they leave them to newer
@@ -131,6 +151,16 @@ ones. The tables are the same. `executor.start(flow)` is gone: create the Flow, 
 
 The executor owns its Flower engine (`executor.engine()`): register global functions and EventProfiles on it
 before `start()`.
+
+**Database requirements.**
+- Connections must allow several statements per query. Every guarded transaction sends its framing that way. Vert.x's
+  MySQL client allows it by default. A connection with multi-statements turned off, or a proxy that refuses them,
+  fails every guarded transaction: see [flower-mysql-transactions](../flower-mysql-transactions/README.md).
+- Indexes the queries name, so they must exist under these names: F-Locker's `idx_resource_lock` on the resource
+  table's `lock_id`, which node cleanup forces, and flower-persistence-mysql's `idx_status_type_due` on the Flows,
+  which pick-up forces. Without them those queries fail. `createStatements()` creates both. Check them if you create
+  the tables with migrations of your own.
+- Foreign key checks on, for the reasons under Acquiring.
 
 **Connections.** The caller builds every pool: the executor's, the heartbeat pool and the creators'. Configure each
 one's connections with an idle timeout, and with the driver's prepared statement cache on
