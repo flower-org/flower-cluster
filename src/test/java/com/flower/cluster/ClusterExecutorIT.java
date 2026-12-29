@@ -1395,6 +1395,35 @@ public class ClusterExecutorIT {
     return count("SELECT COALESCE(lock_id, 0) FROM {flocker_resource} WHERE resource_id = ?", flowKey);
   }
 
+  /**
+   * Runs every step, whatever fails. If the test failed ({@code failure} isn't null), the steps' failures are suppressed
+   * in it, and the test's own is reported. Otherwise the first step's failure is thrown, with the later ones suppressed.
+   */
+  private static void cleanUp(@Nullable Throwable failure, List<org.junit.jupiter.api.function.Executable> steps)
+      throws Exception {
+    Throwable first = failure;
+    for (org.junit.jupiter.api.function.Executable step : steps) {
+      try {
+        step.execute();
+      } catch (Throwable e) {
+        if (first == null) {
+          first = e;
+        } else {
+          first.addSuppressed(e);
+        }
+      }
+    }
+    if (failure == null && first != null) {
+      if (first instanceof Exception e) {
+        throw e;
+      }
+      if (first instanceof Error e) {
+        throw e;
+      }
+      throw new AssertionError(first);
+    }
+  }
+
   private static long mappings(ClusterExecutor.Node node) {
     return count("SELECT COUNT(*) FROM {executor_node} WHERE ephemeral_node_id = ?", node.nodeId());
   }
@@ -1414,18 +1443,33 @@ public class ClusterExecutorIT {
     MySQLConnectOptions direct = Objects.requireNonNull(options);
     try (FaultProxy first = new FaultProxy(direct.getHost(), direct.getPort())) {
       Pool firstPool = proxiedPool(direct, first);
+      FaultProxy.Hold held = first.holdCommit(CLEANUP);
+      List<Future<Void>> cleanups = new ArrayList<>();
+      Throwable failure = null;
       try {
-        FaultProxy.Hold held = first.holdCommit(CLEANUP);
         Future<Void> one = GuardedTransactions.run(firstPool, tx -> executor.releaseNode(tx, node.nodeId()));
+        cleanups.add(one);
         held.reached.get(30, TimeUnit.SECONDS);
         Future<Void> other = GuardedTransactions.run(pool, tx -> executor.releaseNode(tx, node.nodeId()));
+        cleanups.add(other);
         awaitLockWait();
         assertFalse(other.isComplete(), "the second waits for the first's row lock");
         held.release();
         await(one);
         await(other);
+      } catch (Throwable e) {
+        failure = e;
+        throw e;
       } finally {
-        await(firstPool.close());
+        // POST-05: whatever failed above, let the held COMMIT through and both transactions settle before the pool
+        // closes. Otherwise the close waits on them, and its timeout is reported instead of the failure.
+        List<org.junit.jupiter.api.function.Executable> steps = new ArrayList<>();
+        steps.add(held::release);
+        for (Future<Void> cleanup : cleanups) {
+          steps.add(() -> await(cleanup.transform(settled -> Future.<Void>succeededFuture())));
+        }
+        steps.add(() -> await(firstPool.close()));
+        cleanUp(failure, steps);
       }
     }
     for (long key : List.of(910_001L, 910_002L, 910_003L)) {

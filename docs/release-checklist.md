@@ -134,7 +134,8 @@ after an execution error is terminal and excluded from pick-up.
       [pickup-tuning](pickup-tuning.md#partition-failure-backoff-and-invalid-records).
     - C2, keeping deferred Flows out of the page, is deferred until after the release:
       [design](c2-design.md).
-    - The unconfirmed MariaDB test-harness timeout above, tracked as POST-05.
+    - The MariaDB test-harness timeout above: since confirmed as the test masking its own
+      failure, and fixed in POST-05. The original exception wasn't observed.
     - POST-01 to POST-04 deferred, including stopping running steps at membership loss
       (POST-01): until then, steps can overlap after a loss, as the README documents.
   - **Recommendations:** Codex: GO. Claude: GO, no reservations.
@@ -149,4 +150,9 @@ Track these separately in the [follow-up backlog](transaction-fixes.md#rare-path
 - [ ] **POST-02** Explicit acquisition groups.
 - [ ] **POST-03** UDP notifications, peer discovery and cross-process gossip.
 - [ ] **POST-04** Cleanup lock ordering and deadlock avoidance.
-- [ ] **POST-05** Preserve the original cleanup-test failure when pool closure also fails.
+- [x] **POST-05** Preserve the original cleanup-test failure when pool closure also fails.
+  Reproduced by Codex on big50 (MariaDB 11.4.5, test account without `PROCESS`): error 1227
+  in the server log, JUnit reporting only the pool-closure timeout. Fixed in the test. Validated
+  by Codex, eight trials, with and without `PROCESS` and with the statement cache on and off:
+  the correct error in 1.76–1.84 s without `PROCESS`, passing in 1.78–1.91 s with it, and no
+  transactions left open.
