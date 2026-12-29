@@ -130,6 +130,9 @@ import org.junit.jupiter.api.Timeout;
  *       prefers: {@code contiguous}, adaptive pick-up v1's slice and the default, or {@code interleaved}, the read's
  *       positions {@code rank}, {@code rank + count}… (REL-01, section 10). The report says which, and each
  *       executor's attempts on candidates it didn't prefer
+ *   <li>{@code FLOWER_BENCHMARK_ELIGIBLE_BATCHES}: with adaptive pick-up, {@code 1}, the default, to size each batch
+ *       from the rows read that the executor would try (C1); {@code 0} from every row read, as before, for matched
+ *       pairs on one build. The report says which
  *   <li>{@code FLOWER_BENCHMARK_PEER_HINTS}: with adaptive pick-up, {@code 1}, the default, for executors to wake
  *       their peers as reads find work; {@code 0} for none. Independent of {@code FLOWER_BENCHMARK_NOTIFY}, which is
  *       the creator's
@@ -205,6 +208,8 @@ public class ClusterBenchmarkIT {
   private static final EphemraConfig EPHEMRA = STRESS ? AGGRESSIVE : EphemraConfig.DEFAULTS;
   /** Whether the competing executors have observers: unless {@code FLOWER_BENCHMARK_OBSERVERS=0}. */
   private static final boolean OBSERVING = !"0".equals(System.getenv("FLOWER_BENCHMARK_OBSERVERS"));
+  /** C1: adaptive batches sized from eligible rows; 0 for every row read, as before, for matched pairs. */
+  private static final boolean ELIGIBLE_BATCHES = !"0".equals(System.getenv("FLOWER_BENCHMARK_ELIGIBLE_BATCHES"));
   /** How often each executor sweeps for Flows it holds without running them: its own default, as in production. */
   private static final Duration SWEEP_INTERVAL = ClusterExecutor.Builder.SWEEP_INTERVAL;
   /** The executor's own default, as {@code FLOWER_BENCHMARK_SHUFFLE} has it. */
@@ -677,6 +682,10 @@ public class ClusterBenchmarkIT {
       if (peers != null) {
         line(
             report,
+            "batch sizing: from %s (FLOWER_BENCHMARK_ELIGIBLE_BATCHES)",
+            ELIGIBLE_BATCHES ? "the eligible rows of each read, C1" : "every row read, before C1");
+        line(
+            report,
             "fallback attempts in the window, on candidates not preferred: %d",
             Arrays.stream(fallbackInWindow).sum());
       }
@@ -982,7 +991,11 @@ public class ClusterBenchmarkIT {
       builder.maxConcurrentAcquisitions(acquisitionLimit);
     }
     if (peers != null) {
-      builder.adaptivePickUp(peers, adaptiveOffset).pickUpPartition(partition).countSkippedRows();
+      builder
+          .adaptivePickUp(peers, adaptiveOffset)
+          .pickUpPartition(partition)
+          .countSkippedRows()
+          .eligibleBatchSizing(ELIGIBLE_BATCHES);
     }
     if (refreshAfter != ClusterExecutor.Builder.NO_REFRESH) {
       builder.refreshCandidatesAfter(refreshAfter);

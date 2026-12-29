@@ -275,6 +275,11 @@ public final class ClusterExecutor {
 
   private final AtomicInteger peakFailingDeferred = new AtomicInteger();
   private final AtomicInteger peakFailureStreaks = new AtomicInteger();
+  /**
+   * C1a: adaptive batches sized from the eligible candidates of each read while batches aren't failing; false, for
+   * the benchmark, always from them all.
+   */
+  private final boolean eligibleBatchSizing;
   /** Per-Flow deferral's timings: {@link Builder#FAILING_DEFERRAL} and the rest, but for tests. */
   private final long failingDeferralNanos;
 
@@ -322,6 +327,7 @@ public final class ClusterExecutor {
     firstFailureWaitMillis = builder.firstFailureWait.toMillis();
     maxFailureWaitMillis = Math.min(pollInterval.toMillis(), MAX_FAILURE_WAIT_MILLIS);
     skippedRows = builder.countSkippedRows ? new AtomicLongArray(Skip.values().length) : null;
+    eligibleBatchSizing = builder.eligibleBatchSizing;
     failingDeferralNanos = builder.failingDeferral.toNanos();
     streakExpiryNanos = builder.failureStreakExpiry.toNanos();
     failingPurgeNanos = builder.failingPurgeInterval.toNanos();
@@ -1610,7 +1616,11 @@ public final class ClusterExecutor {
                 rest = read.candidates.iterator();
                 lookedAt = 0;
                 if (position != null && adaptivePeers != null) {
-                  batchLimit = position.batchSize(read.size, remaining, adaptiveOffset);
+                  // C1a: sized from what this executor would try, not the whole page, while its batches aren't
+                  // failing. None eligible: the page's, as before; nothing is tried either way, but every row is
+                  // looked at, so its skip is counted
+                  int eligible = eligibleBatchSizing && !batchesFailing() ? eligible(read) : read.size;
+                  batchLimit = position.batchSize(eligible > 0 ? eligible : read.size, remaining, adaptiveOffset);
                   batchOpen = true;
                   winsAtRead = acquisitions.get();
                   failuresAtRead = failedAcquisitions.get();
@@ -1703,6 +1713,37 @@ public final class ClusterExecutor {
       lastHintNanos = now;
       winsAtHint = wins;
       signal(ClusterObserver.PickUpSignal.Kind.HINT_SENT, asked);
+    }
+
+    /**
+     * C1a: whether this membership instance's batches are failing: A's count isn't zero. It's counted as each batch
+     * settles, before the next read, so the read after the first failing batch already sees it, though A doesn't wait
+     * yet. Then batches are sized from the whole page, as before C1: E defers locally, so each executor has to fail
+     * every row of a failing page twice itself to pass it, and smaller batches would make that walk many more failing
+     * batches, each paced by A. A win, or option 4's restore to none, sets it back to zero; losses to others don't
+     * change it.
+     */
+    private boolean batchesFailing() {
+      FailureBackoff backoff = failureBackoff.get();
+      return backoff != null && backoff.node.equals(owner) && backoff.failingBatches() > 0;
+    }
+
+    /**
+     * C1: how many of {@code read}'s candidates this executor would try now: not deferred, here or by this round, nor
+     * reserved or run here. As many as were read when nothing is skipped, so healthy batches are sized as before.
+     * When most of a page is skipped, every executor's batch would otherwise cover all of the rest, and they'd compete
+     * for the same few rows (REL-03c, F90).
+     */
+    private int eligible(Page read) {
+      Instant now = Instant.now();
+      int eligible = 0;
+      for (Row row : read.candidates) {
+        String flowId = row.getString("flow_id");
+        if (deferredThisRound(flowId) == null && ClusterExecutor.this.skipped(flowId, now) == null && !reservations.isReserved(flowId)) {
+          eligible++;
+        }
+      }
+      return eligible;
     }
 
     /** Why {@code flowId} is skipped for the rest of this round, as it deferred it while reading this page; or null. */
@@ -2766,6 +2807,7 @@ public final class ClusterExecutor {
     private Duration failureStreakExpiry = FAILURE_STREAK_EXPIRY;
     private Duration failingPurgeInterval = FAILING_PURGE_INTERVAL;
     private boolean countSkippedRows;
+    private boolean eligibleBatchSizing = true;
     @Nullable private BiConsumer<PickUpPeers.Position, List<String>> adaptiveReads;
     private Consumer<FlowFuture<?>> onExecution = execution -> {};
     private Set<Checkpoint> checkpoints = FlowerPersistence.DEFAULT_CHECKPOINTS;
@@ -2962,7 +3004,9 @@ public final class ClusterExecutor {
     }
 
     /**
-     * Try up to ceil(visible rows / (participants − offset)) per batch, within remaining capacity. Prefer
+     * Try up to ceil(eligible rows / (participants − offset)) per batch, within remaining capacity: the rows read that
+     * this executor would try, not deferred, reserved or run here; all those read if none is, or while its batches
+     * keep failing. Prefer
      * this executor's slice before the rest of the page. Wait for each batch to settle before refreshing.
      * Peer hints are sent at most once per 100 ms when reads find work. The offset must be finite and below one.
      *
@@ -3057,6 +3101,15 @@ public final class ClusterExecutor {
       failingDeferral = requireNonNegative(deferral, "deferral");
       failureStreakExpiry = requireNonNegative(streakExpiry, "streakExpiry");
       failingPurgeInterval = requireNonNegative(purgeInterval, "purgeInterval");
+      return this;
+    }
+
+    /**
+     * For the benchmark's matched pairs: false sizes adaptive batches from every candidate read, as before C1. True,
+     * the default, from those this executor would try.
+     */
+    Builder eligibleBatchSizing(boolean value) {
+      eligibleBatchSizing = value;
       return this;
     }
 

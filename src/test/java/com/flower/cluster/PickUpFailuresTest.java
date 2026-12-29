@@ -258,8 +258,13 @@ class PickUpFailuresTest {
   @Test
   void aNewMembershipStartsWithoutTheOldOnesFailures() {
     database.candidates(9, i -> DUE.plusSeconds(i));
+    // Failure backoff alone: E's deferrals, the executor's, would outlive the membership, and C1a sizes the new
+    // instance's first batch from the rows left, not yet failing
     ClusterExecutor executor =
-        start(adaptive(9, new PickUpPeers.Position(0, 3)).firstFailureWait(Duration.ofMillis(300)));
+        start(
+            adaptive(9, new PickUpPeers.Position(0, 3))
+                .firstFailureWait(Duration.ofMillis(300))
+                .perFlowDeferral(OFF, OFF, OFF));
     AtomicReference<ClusterExecutor.Node> node = new AtomicReference<>(NODE);
     executor.pickUp(node::get);
     failBatch(3, flowId -> null);
@@ -294,7 +299,9 @@ class PickUpFailuresTest {
         start(
             adaptive(9, new PickUpPeers.Position(0, 3))
                 .pollInterval(Duration.ofSeconds(10))
-                .firstFailureWait(Duration.ofSeconds(1)));
+                .firstFailureWait(Duration.ofSeconds(1))
+                // Failure backoff alone, as aNewMembershipStartsWithoutTheOldOnesFailures
+                .perFlowDeferral(OFF, OFF, OFF));
     AtomicReference<ClusterExecutor.Node> node = new AtomicReference<>(NODE);
     executor.pickUp(node::get);
     failBatch(3, flowId -> null);
@@ -805,14 +812,24 @@ class PickUpFailuresTest {
     Thread.sleep(450);
     assertEquals(1, executor.failingDeferred(), "flow-1's expired deferral");
     database.candidates = keys(2, 2);
-    runFailing(executor, PickUpFailuresTest::infrastructure);
-    long deferred = System.nanoTime();
+    // When flow-2's second failure is reported: its deferral starts after this, so its expiry is at least 300 ms on
+    long[] deferredAt = {0};
+    int[] attempt = {0};
+    runFailing(
+        executor,
+        flowId -> {
+          if (++attempt[0] == 2) {
+            deferredAt[0] = System.nanoTime();
+          }
+          return infrastructure(flowId);
+        });
+    long deferred = deferredAt[0];
     int reads = readTimes.size();
 
     await(() -> database.checkouts.size() == 1, "flow-2 tried again at its expiry");
     List<Long> after = List.copyOf(readTimes.subList(reads, readTimes.size()));
     assertEquals(1, after.size(), "reads before flow-2's expiry: " + after.size());
-    assertTrue(after.get(0) - deferred >= TimeUnit.MILLISECONDS.toNanos(250), "woken before flow-2's expiry");
+    assertTrue(after.get(0) - deferred >= TimeUnit.MILLISECONDS.toNanos(300), "woken before flow-2's expiry");
     database.candidates = List.of();
     database.failAcquisition(0, PickUpFailuresTest::infrastructure);
   }
@@ -1359,6 +1376,132 @@ class PickUpFailuresTest {
     runFailing(executor, PickUpFailuresTest::invalid);
     assertEquals(count, executor.failingBatches());
     assertEquals(5, acquisitions().size());
+  }
+
+  // ---------------- C1a: batches sized from the eligible rows while they're not failing ----------------
+
+  /**
+   * C1a: six of a page of nine are deferred here (C, from the round before), three are eligible, and batches aren't
+   * failing. Rank 0 of three sizes its batch from the three: ceil(3 / 3.5) = 1, not ceil(9 / 3.5) = 3, so it doesn't
+   * reach into the others' rows.
+   */
+  @Test
+  void aBatchIsSizedFromTheRowsItWouldTry() {
+    assertEquals(List.of(1), firstBatchesWithSixOfNineDeferred(true));
+  }
+
+  /** The benchmark's comparison arm: sized from every row read, as before C1. */
+  @Test
+  void withoutC1ABatchIsSizedFromEveryRowRead() {
+    assertEquals(List.of(3), firstBatchesWithSixOfNineDeferred(false));
+  }
+
+  /** Nothing skipped: every row is eligible, and the batch is sized as before. */
+  @Test
+  void aHealthyPageIsSizedAsBefore() {
+    database.candidates = keys(1, 9);
+    ClusterExecutor executor = start(adaptive(9, new PickUpPeers.Position(0, 3)));
+    runFailing(executor, flowId -> null);
+    assertEquals(3, observer.of(ClusterObserver.PickUpBatch.class).get(0).planned());
+  }
+
+  /** Every row skipped: sized from the page, as before, and the page is still passed with each skip counted. */
+  @Test
+  void aPageWithNothingEligibleIsStillPassed() {
+    database.candidates = keys(1, 9);
+    ClusterExecutor executor = start(adaptive(9, new PickUpPeers.Position(0, 3)).countSkippedRows());
+    runToTheEnd(executor, key -> true);
+    database.candidates = keys(1, 18);
+    int batches = observer.of(ClusterObserver.PickUpBatch.class).size();
+    runFailing(executor, flowId -> null);
+    ClusterObserver.PickUpBatch first = observer.of(ClusterObserver.PickUpBatch.class).get(batches);
+    assertEquals(3, first.planned());
+    assertEquals(0, first.attempted());
+    assertTrue(database.pages.contains("after 9"), database.pages.toString());
+    assertEquals(flows(10, 18), tried(10, 18));
+    assertTrue(executor.skippedRows()[ClusterExecutor.Skip.UNUSABLE.ordinal()] >= 9);
+  }
+
+  /**
+   * C1a, both ways: flow-1 to flow-6 deferred, flow-7 to flow-12 eligible, on a page of 12. Not failing, the first
+   * batch is sized from the six: ceil(6 / 3.5) = 2. It fails, so the next is sized from the page, at once, though A
+   * doesn't wait after one failing batch: ceil(12 / 3.5) = 4. That one wins, so the one after is sized from what's
+   * eligible again: the two that failed, ceil(2 / 3.5) = 1, rather than ceil(8 / 3.5) = 3.
+   */
+  @Test
+  void aBatchIsSizedFromThePageOnceBatchesFailAndFromTheEligibleRowsAgainAfterAWin() {
+    ClusterExecutor executor = start(adaptive(12, new PickUpPeers.Position(0, 3)));
+    deferSixWithoutFailingBatches(executor, 12);
+    database.candidates = keys(1, 12);
+    int batches = observer.of(ClusterObserver.PickUpBatch.class).size();
+    int[] attempt = {0};
+    runFailing(
+        executor,
+        flowId -> {
+          int n = ++attempt[0];
+          if (n <= 2) {
+            return infrastructure(flowId);
+          }
+          if (n == 3) {
+            recordWin(executor);
+          }
+          return null;
+        });
+    List<ClusterObserver.PickUpBatch> round = observer.of(ClusterObserver.PickUpBatch.class);
+    List<Integer> planned = round.subList(batches, round.size()).stream().map(b -> b.planned()).toList();
+    assertEquals(List.of(2, 4, 1), planned.subList(0, 3), planned.toString());
+    assertEquals(2, round.get(batches).attempted());
+  }
+
+  /**
+   * C1a keeps the outage walk: a page whose rows all fail is passed in as many reads as without C1, as the batches
+   * are sized from the page once they fail. C1 alone took 31 reads to pass a page of 100 as rank 0 of 4, against 11.
+   */
+  @Test
+  void aPageOfFailingFlowsIsWalkedAsFastAsWithoutC1() {
+    List<Integer> reads = new ArrayList<>();
+    for (boolean eligibleSizing : new boolean[] {false, true}) {
+      database.pages.clear();
+      database.candidates = keys(1, 18);
+      ClusterExecutor executor =
+          start(adaptive(9, new PickUpPeers.Position(0, 3)).eligibleBatchSizing(eligibleSizing));
+      runFailing(executor, flowId -> key(flowId) <= 9 ? infrastructure(flowId) : null);
+      reads.add(database.pages.indexOf("after 9"));
+    }
+    assertTrue(reads.get(0) > 0, reads.toString());
+    assertEquals(reads.get(0), reads.get(1), "reads to pass the page, without C1 and with C1a");
+  }
+
+  /**
+   * Flow-1 to flow-6 deferred by C, on {@code executor}, and A's count at none again: their failing batches, and
+   * then a batch that wins, a Flow taken elsewhere ahead of them on a page of {@code pageSize}.
+   */
+  private void deferSixWithoutFailingBatches(ClusterExecutor executor, int pageSize) {
+    database.candidates = keys(1, 6);
+    runToTheEnd(executor, key -> true);
+    assertEquals(6, executor.deferredFlows());
+    assertTrue(executor.failingBatches() > 0);
+    database.candidates = keys(100, 100);
+    runFailing(
+        executor,
+        flowId -> {
+          recordWin(executor);
+          return null;
+        });
+    assertEquals(0, executor.failingBatches(), "a win starts A's count over");
+  }
+
+  /** The planned size of round two's first batch, with flow-1 to flow-6 deferred by C, and batches not failing. */
+  private List<Integer> firstBatchesWithSixOfNineDeferred(boolean eligibleSizing) {
+    ClusterExecutor executor =
+        start(adaptive(9, new PickUpPeers.Position(0, 3)).eligibleBatchSizing(eligibleSizing));
+    deferSixWithoutFailingBatches(executor, 9);
+    database.candidates = keys(1, 9);
+    int batches = observer.of(ClusterObserver.PickUpBatch.class).size();
+    runFailing(executor, flowId -> null);
+    ClusterObserver.PickUpBatch first = observer.of(ClusterObserver.PickUpBatch.class).get(batches);
+    assertEquals(9, first.visible());
+    return List.of(first.planned());
   }
 
   // ---------------- Partition ----------------

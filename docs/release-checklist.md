@@ -43,10 +43,11 @@ after an execution error is terminal and excluded from pick-up.
 - [x] **REL-03c** Measured on the workstation and big50: the retry storm and stalls are gone,
   I200 improved, but F90 lost about a quarter of its healthy throughput to contention.
   [Analysis](rel-03c-analysis.md).
-- [ ] **REL-03d** P1, P3, P4 and P5 implemented with regression tests. Awaiting Codex's
-  review and the integration matrix on big50.
-- [ ] **REL-03e** C1: size batches from eligible rows; measure F90 on big50. C2 only after
-  C1's results.
+- [x] **REL-03d** P1, P3, P4 and P5: committed in `560dfe0` after Codex's review.
+- [x] **REL-03e** C1a: batches sized from eligible rows while not failing. Validated on big50:
+  interleaved F90 +12.4%, outage unchanged. [Results](rel-03c-analysis.md).
+- [ ] **REL-03f** Decide whether F90's remaining 13.1% deficit warrants C2; if so, a C2 design
+  review before implementation.
 
 ## 2. Validate the release candidate
 

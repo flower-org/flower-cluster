@@ -175,7 +175,73 @@ Integration tests (`ClusterExecutorIT`), for big50:
 - `aSparsePollLeavesADeferredFlowUntilTheNextRequest` becomes **`aSparsePollStillRetriesADeferredFlowAtItsExpiry`**: with a 5-minute poll and no request, the Flow is tried again at least 1.9 s after its second failure, and runs.
 - New **`failuresSlowerThanTheStreakExpiryStillDefer`**: a held row lock, with acquisitions' `innodb_lock_wait_timeout` at 11 s. Two failures more than 10 s apart still defer the Flow, and it runs once the lock is released. It takes about 25 s.
 
-## 10. Suggested order
+## 10. C1, first implementation: an outage tradeoff found, 28 December 2026
+
+**Uncommitted, held for a decision.** As approved, each adaptive batch is sized from the read's *eligible* rows: not deferred here or by the round, not reserved or run here. With none eligible, it's sized from the whole page, as before. A package-private switch, used by the benchmark as `FLOWER_BENCHMARK_ELIGIBLE_BATCHES=0`, sizes from every row read, for matched pairs on one build. A healthy page is sized as before. Unit tests: a page with 6 of 9 rows deferred gets a batch of 1, not 3; a healthy page gets 3; a page with nothing eligible is still passed.
+
+**What it costs during an outage.** E is local, so each executor has to fail every row of a failing page twice itself before it can pass it. Before C1, the batch stayed at the page's size, and fallback rows filled it. With C1 the batch shrinks as rows are deferred, so walking the page takes more failing batches, and A paces each one, up to 1 s. Measured in the unit harness: one executor walking a page whose rows all fail, deferral and A as in production.
+
+| Page of 100 failing | Before C1 | C1 |
+|---|---|---|
+| As rank 0 of 4 | 11 reads, 9 waits, **3.4 s** | 31 reads, 29 waits, **23.3 s** |
+| Alone | 5 reads, 3 waits, 0.08 s | 11 reads, 9 waits, 3.3 s |
+
+Each full page of failures ahead of healthy work would delay that work by about 20 s per executor. That works against requirement 1 of the per-Flow deferral design, and the sustained outage and refused inserts would show it.
+
+The same mechanism also breaks five unit tests. Four failure backoff tests wait for batches of 3 while E defers their Flows. Another asserts that 9 deferrals are still held at the end, when the walk now outlasts the first ones.
+
+**Options:**
+
+| | Change | F90 (contention) | Outage walk | Notes |
+|---|---|---|---|---|
+| **C1a** | Size from the eligible rows only while A's count is 0, i.e. the executor's batches aren't failing. Otherwise from the page, as before. | Batches mostly win, so they're sized from eligible rows | As before: failing batches are page-sized | No new value: A's existing state. A failing batch in F90 makes the next one page-sized until a win. |
+| C1b | Size from the eligible rows, but not below what's still eligible in the executor's own preferred slice | Little fallback | Still slower once the own slice is deferred | Partial |
+| C2 | Leave deferred FlowIds out of the query | Full pages of eligible rows | Deferred rows leave the page, so it refills | Query change, as in §4 |
+
+**Recommendation: C1a.** It keeps C1's effect where it was meant to apply, when executors win and compete, and leaves outage pacing to A as before, with no new value. It needs your approval: it's a change to C1's sizing rule. If approved, the four A unit tests and the deferral-count assertion pass again unchanged under C1a, and a test of the outage walk is added.
+
+A fix that doesn't depend on C1 is included: `anExpiredDeferralOfAFlowGoneDoesntHurryTheWakeUp` (P3) now records the deferral when the failure is reported, not after the round returns. It failed once under a full-suite load.
+
+## 11. C1a, implemented 28 December 2026
+
+Approved, with Codex's conditions. Uncommitted, for review and measurement on big50.
+
+**The rule:** a batch is sized from the read's eligible rows only while A's count for the **current membership instance** is 0. Otherwise it's sized from the page, as before C1. The count is updated as each batch settles, before the next read, so the read after the *first* failing batch is already page-sized, though A doesn't wait yet. A win, or option 4's restore to none, makes it 0 again. `TAKEN_BY_ANOTHER` and `NOT_RUNNING` don't change it. The benchmark switch, `FLOWER_BENCHMARK_ELIGIBLE_BATCHES=0`, is kept.
+
+**Codex's five affected tests:**
+- `aPageOfFailingFlowsIsPassedAndTheFlowsBehindItAreTried`, `theWaitsDontNeedAnObserver` and `wakeUpsDuringAWaitStartNoReadBeforeItsEnd` pass **unchanged**.
+- `aNewMembershipStartsWithoutTheOldOnesFailures` and `aMembershipLossEndsTheWaitAtOnce` conflict with the first condition. E's deferrals belong to the executor and outlive a membership instance, while A's count doesn't. So the new instance's first batch, with a count of 0, is sized from the rows left: 2, where the test waits for 3. That's C1a as specified, and in production it costs one smaller batch, which is page-sized again if it fails. Both tests test A across a membership change, so, as with step 1's A tests, they run **without E**, with every assertion unchanged.
+
+**New tests:**
+- sized from the page at once after one failing batch, and from the eligible rows again after a win: 2, 4, then 1;
+- a page of failing Flows is walked in as many reads as without C1;
+- the C1 tests, with A's count back to none first.
+
+Putting C1's sizing back without the failing check fails five tests.
+
+**To measure (Codex's caveat):** a count of 0 doesn't mean the executor is winning. Losses to others leave it unchanged. Under contention without failures, C1a sizes from the eligible rows, which is what C1 meant to do. Its effect, alongside A, should show in F50 and F90.
+
+## 12. REL-03e: C1a validated on big50, 28 December 2026
+
+Codex: 471 unit tests (116 skipped), 104/104 integration tests, 36/36 benchmark trials and 538,800 Flows completed. No replays, membership losses or unknown outcomes. The backlog was 20,000 Flows. Healthy Transitions/s, median of the first 30 s:
+
+| Workload | C1a off | C1a on | Change |
+|---|---:|---:|---:|
+| Healthy | 1,763 | 1,790 | +1.5% |
+| Interleaved F50 | 1,642 | 1,679 | +2.3% |
+| Interleaved F90 | 1,377 | 1,547 | **+12.4%** |
+| Contiguous F90 | 1,580 | 1,675 | +6.0% |
+
+Interleaved F90: lost acquisitions 32,247 → 9,440 (−70.7%), fallback attempts 37,778 → 10,291. Reads during the fault rose 4,615 → 7,235, and recovery 1.20 → 2.07 s. The outage was identical either way: 400 Flows reached, 156 reads, 2,975 failed attempts, 140 waits, recovery 11.46 vs 11.38 s. So C1's outage regression doesn't occur.
+
+**Remaining:**
+- F90 is still 13.1% below healthy;
+- contiguous F90 has single executors stalling for up to 20.5 s, against under 345 ms interleaved (the default);
+- C1a trades reads for fewer competing acquisitions.
+
+Codex accepted the two membership tests' fixtures. **Decision pending:** whether the remaining F90 deficit warrants C2. Codex asks for a C2 design review before any implementation.
+
+## 13. Suggested order
 
 1. **Fixtures (§3), P6 and the new unit tests.** No production change; the integration matrix comes back.
 2. **P1, P5, P4 and P3(a)**, once you approve them: small, each with its own unit test.
