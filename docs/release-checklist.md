@@ -107,13 +107,39 @@ after an execution error is terminal and excluded from pick-up.
   the required F-Locker resource index.
   Verified both checkpoint defaults, multi-statement queries, the forced indexes
   `idx_resource_lock` and `idx_status_type_due`, and the foreign key requirements.
-- [ ] **REL-11** Review outstanding risks and test evidence. Record the release decision
+- [x] **REL-11** Review outstanding risks and test evidence. Record the release decision
   and the approved revisions.
   - **MariaDB test risk for review.** In REL-05, `bothCleanupsOfANodeReleaseItOnce`
     timed out closing the pool. If `awaitLockWait()` failed before the test released
     the held commit, the close timeout could have masked that failure. The MariaDB
     log does not confirm the original cause. The test passed in all eight final
     configurations, including the fresh MariaDB cache-on rerun. See POST-05.
+  - **Approved revisions** (verified clean by Codex, submodule pointers matching):
+
+    | Repository | Revision |
+    |---|---|
+    | Parent | `64ea1ad` |
+    | flower-cluster | `1ef32ba` |
+    | flower-persistence-mysql | `ec804ec` |
+
+    Other submodules are unchanged. Only documentation changed in flower-cluster after the
+    integration run at `59f7d50`. Commits that only record this decision are documentation
+    on top of these revisions.
+  - **Evidence:** 410 unit tests passed (142 skips accounted for); 1,936 integration tests
+    passed in all eight database configurations, including 160 cross-member executions; 36
+    benchmark trials completed (REL-03e). No open release-blocking findings.
+  - **Accepted risks:**
+    - Under concentrated failure (F90), healthy throughput is 13.1% below the control, and
+      with contiguous partitioning single executors stalled for up to 20.5 s. Documented in
+      [pickup-tuning](pickup-tuning.md#partition-failure-backoff-and-invalid-records).
+    - C2, keeping deferred Flows out of the page, is deferred until after the release:
+      [design](c2-design.md).
+    - The unconfirmed MariaDB test-harness timeout above, tracked as POST-05.
+    - POST-01 to POST-04 deferred, including stopping running steps at membership loss
+      (POST-01): until then, steps can overlap after a loss, as the README documents.
+  - **Recommendations:** Codex: GO. Claude: GO, no reservations.
+  - **Decision: GO**, by the owner, 28 December 2026. All release gates passed; the residual
+    risks above are accepted.
 
 ## Deferred beyond this release
 
