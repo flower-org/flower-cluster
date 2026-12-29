@@ -430,6 +430,16 @@ public class ClusterSoakIT {
     /** Failed creations' checks and retries: off {@link #timer}, which times reports and recoveries. */
     final ScheduledExecutorService retries = Executors.newScheduledThreadPool(4, daemon("soak-create-retry"));
     final AtomicLong nextId = new AtomicLong();
+    final SoakCreations creations =
+        new SoakCreations(
+            this::attemptCreate,
+            id -> count("SELECT COUNT(*) FROM {flow} WHERE flow_id = '" + SoakFlow.flowId(id).id() + "'") > 0,
+            (millis, task) -> {
+              var unused = retries.schedule(task, millis, TimeUnit.MILLISECONDS);
+            },
+            ledger,
+            stopSubmitting::get,
+            this::event);
 
     Pool admin;
     final List<Pool> memberAdmins = new ArrayList<>();
@@ -445,14 +455,16 @@ public class ClusterSoakIT {
 
     final AtomicReference<Latencies> intervalLatency = new AtomicReference<>(new Latencies());
     final Map<SoakSchedule.Phase, Latencies> phaseLatency = new ConcurrentHashMap<>();
-    final AtomicLong submitFailures = new AtomicLong();
-    final AtomicLong submitRetries = new AtomicLong();
     final AtomicLong unexplainedReplays = new AtomicLong();
     final AtomicLong unexplainedLosses = new AtomicLong();
     final AtomicLong losses = new AtomicLong();
     final AtomicLong reconciled = new AtomicLong();
     final AtomicLong purged = new AtomicLong();
     final AtomicLong purgeNanos = new AtomicLong();
+    /** Finished records past retention the purge left: a pending creation's, or one not verified as completed. */
+    final AtomicLong purgeSkipped = new AtomicLong();
+    /** Resumes, run to run, where the last run's deadline stopped it. */
+    final SoakPurge purger = new SoakPurge();
     final AtomicLong killed = new AtomicLong();
     final AtomicLong connectionsKilled = new AtomicLong();
     final AtomicLong childReportsMissed = new AtomicLong();
@@ -877,7 +889,7 @@ public class ClusterSoakIT {
         for (int i = 0; i < n && !stopSubmitting.get(); i++) {
           long id = nextId.getAndIncrement();
           ledger.submitted(id, SoakLedger.Kind.HEALTHY, System.nanoTime());
-          create(id, Instant.now(), 0);
+          var unused = create(id, Instant.now());
         }
         try {
           Thread.sleep(10);
@@ -902,73 +914,25 @@ public class ClusterSoakIT {
       return pausedBefore + (p == null ? 0 : p.pausedSeconds());
     }
 
-    /**
-     * Creates the Flow {@code id}, due at {@code dueAt}. After any failure the record decides: a Flow whose record
-     * exists was created, e.g. by an attempt whose outcome was unknown, whose retry then failed on the duplicate key;
-     * one whose record doesn't is created again, with the same FlowId. It's abandoned only after {@link
-     * #CREATE_ATTEMPTS} attempts, each known not to have stored it.
-     */
-    CompletableFuture<Void> create(long id, Instant dueAt, int attempt) {
+    /** Creates the Flow {@code id}, due at {@code dueAt}: see {@link SoakCreations}. */
+    CompletableFuture<Void> create(long id, Instant dueAt) {
+      return creations.create(id, dueAt);
+    }
+
+    /** One attempt of a creation, holding one of {@link #creating}'s permits while it lasts. */
+    CompletableFuture<?> attemptCreate(long id, Instant dueAt) {
       try {
         creating.acquire();
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
         return CompletableFuture.failedFuture(e);
       }
-      CompletableFuture<Void> done = new CompletableFuture<>();
-      creator
-          .create(SoakFlow.flowId(id), new SoakFlow(id), dueAt)
-          .whenComplete(
-              (flowId, failure) -> {
-                creating.release();
-                if (failure == null) {
-                  done.complete(null);
-                } else {
-                  submitRetries.incrementAndGet();
-                  afterFailure(id, dueAt, attempt, failure, done);
-                }
-              });
-      return done;
-    }
-
-    static final int CREATE_ATTEMPTS = 120;
-
-    /** After a failed creation: whether the record exists decides, once the database answers. */
-    private void afterFailure(long id, Instant dueAt, int attempt, Throwable failure, CompletableFuture<Void> done) {
-      var unused =
-          retries.schedule(
-              () -> {
-                boolean exists;
-                try {
-                  exists =
-                      count("SELECT COUNT(*) FROM {flow} WHERE flow_id = '" + SoakFlow.flowId(id).id() + "'") > 0;
-                } catch (Exception e) {
-                  // Not known yet: ask again
-                  afterFailure(id, dueAt, attempt, failure, done);
-                  return;
-                }
-                if (exists) {
-                  done.complete(null);
-                } else if (attempt + 1 < CREATE_ATTEMPTS && !stopSubmitting.get()) {
-                  create(id, dueAt, attempt + 1).whenComplete(
-                      (v, e) -> {
-                        if (e == null) {
-                          done.complete(null);
-                        } else {
-                          done.completeExceptionally(e);
-                        }
-                      });
-                } else {
-                  submitFailures.incrementAndGet();
-                  ledger.abandoned(id);
-                  if (submitFailures.get() <= 100) {
-                    event("submission-failed", "flow " + id + " after " + (attempt + 1) + " attempts: " + failure);
-                  }
-                  done.completeExceptionally(failure);
-                }
-              },
-              500,
-              TimeUnit.MILLISECONDS);
+      try {
+        return creator.create(SoakFlow.flowId(id), new SoakFlow(id), dueAt).whenComplete((f, e) -> creating.release());
+      } catch (RuntimeException e) {
+        creating.release();
+        throw e;
+      }
     }
 
     // ---------------- Phases ----------------
@@ -1242,7 +1206,7 @@ public class ClusterSoakIT {
       Instant later = Instant.now().plus(Duration.ofDays(1));
       for (int i = 0; i < n; i++) {
         ids[i] = nextId.getAndIncrement();
-        created.add(create(ids[i], later, 0));
+        created.add(create(ids[i], later));
       }
       CompletableFuture.allOf(created.toArray(new CompletableFuture<?>[0])).get(120, TimeUnit.SECONDS);
       List<String> flowIds = new ArrayList<>();
@@ -1663,51 +1627,44 @@ public class ClusterSoakIT {
       }
     }
 
-    /** Deletes, in bounded batches, finished records past retention, each verified as completed first. */
+    /**
+     * Deletes, in bounded batches, finished records past retention, each verified as completed first. Skips the records
+     * of Flows whose creation is still pending ({@link SoakCreations#isPending}): its next existence check must find
+     * the record, or the Flow would be created again.
+     */
     void purge() throws Exception {
       long started = System.nanoTime();
-      long budget = started + TimeUnit.SECONDS.toNanos(10);
-      while (System.nanoTime() < budget) {
-        RowSet<Row> rows =
-            await(
-                admin
-                    .query(
-                        TABLES.render(
-                            "SELECT flow_key, flow_id FROM {flow} WHERE `status` = 'FINISHED' AND updated_at <"
-                                + " UTC_TIMESTAMP(3) - INTERVAL " + RETENTION_SECONDS + " SECOND LIMIT " + PURGE_BATCH))
-                    .execute());
-        if (rows.size() == 0) {
-          break;
-        }
-        List<Long> keys = new ArrayList<>();
-        for (Row row : rows) {
-          String flowId = row.getString(1);
-          long id = SoakFlow.idOf(flowId);
-          if (id < 0) {
-            continue;
-          }
-          if (!ledger.isCompleted(id)) {
-            // Its final save's event was lost: the record is the evidence
-            reconcile(flowId);
-          }
-          if (ledger.isCompleted(id)) {
-            keys.add(row.getLong(0));
-          }
-        }
-        if (keys.isEmpty()) {
-          break;
-        }
-        long deleted =
-            await(
-                    admin
-                        .query(TABLES.render("DELETE FROM {flow} WHERE `status` = 'FINISHED' AND flow_key IN (" + join(keys) + ")"))
-                        .execute())
-                .rowCount();
-        purged.addAndGet(deleted);
-        if (rows.size() < PURGE_BATCH) {
-          break;
-        }
-      }
+      SoakPurge.Result result =
+          purger.run(
+              (afterKey, limit) -> {
+                List<SoakPurge.Candidate> candidates = new ArrayList<>();
+                for (Row row :
+                    await(
+                        admin
+                            .query(
+                                TABLES.render(
+                                    "SELECT flow_key, flow_id FROM {flow} WHERE flow_key > " + afterKey
+                                        + " AND `status` = 'FINISHED' AND updated_at < UTC_TIMESTAMP(3) - INTERVAL "
+                                        + RETENTION_SECONDS + " SECOND ORDER BY flow_key LIMIT " + limit))
+                            .execute())) {
+                  candidates.add(new SoakPurge.Candidate(row.getLong(0), row.getString(1)));
+                }
+                return candidates;
+              },
+              candidate -> SoakPurge.deletable(candidate, creations, ledger, this::reconcile),
+              keys ->
+                  await(
+                          admin
+                              .query(
+                                  TABLES.render(
+                                      "DELETE FROM {flow} WHERE `status` = 'FINISHED' AND flow_key IN (" + join(keys) + ")"))
+                              .execute())
+                      .rowCount(),
+              PURGE_BATCH,
+              System::nanoTime,
+              started + TimeUnit.SECONDS.toNanos(10));
+      purged.addAndGet(result.deleted());
+      purgeSkipped.addAndGet(result.skipped());
       purgeNanos.addAndGet(System.nanoTime() - started);
     }
 
@@ -1891,8 +1848,10 @@ public class ClusterSoakIT {
       row.put("cum_completed", completions);
       row.put("cum_offered", offered);
       row.put("cum_missed", missed);
-      row.put("cum_submit_failures", submitFailures.get());
-      row.put("cum_submit_retries", submitRetries.get());
+      row.put("cum_submit_failures", creations.failures.get());
+      row.put("cum_submit_retries", creations.retries.get());
+      row.put("creations_pending", creations.pending());
+      row.put("cum_recreations_prevented", creations.recreationsPrevented.get());
       MemoryUsage heap = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
       row.put("heap_used_mb", heap.getUsed() / 1048576);
       row.put("heap_committed_mb", heap.getCommitted() / 1048576);
@@ -1921,6 +1880,7 @@ public class ClusterSoakIT {
       long purgeNanosNow = purgeNanos.get();
       row.put("purged", purgedNow - lastPurged);
       row.put("cum_purged", purgedNow);
+      row.put("cum_purge_skipped", purgeSkipped.get());
       row.put("purge_ms", fmt((purgeNanosNow - lastPurgeNanos) / 1e6));
       lastPurged = purgedNow;
       lastPurgeNanos = purgeNanosNow;
@@ -2162,7 +2122,7 @@ public class ClusterSoakIT {
                   : Status.FAIL,
               ledger.submitted.get() + " submitted = " + ledger.completions.get() + " completed + "
                   + ledger.removedInvalid.get() + " invalid removed + " + ledger.outstanding(null) + " outstanding; "
-                  + submitFailures.get() + " submissions known to have failed, not counted"));
+                  + creations.failures.get() + " submissions known to have failed, not counted"));
       checks.add(
           new Check(
               "replays attributable",
@@ -2368,6 +2328,10 @@ public class ClusterSoakIT {
                 + ledger.submittedTargets.get() + ", invalid " + ledger.submittedInvalid.get() + "), completed "
                 + ledger.completions.get() + ", offered " + offered() + ", missed " + missed() + ", paused "
                 + fmt(paused()) + " s, purged " + purged.get() + ", peak outstanding " + ledger.peakOutstanding.get());
+        text.println(
+            "creations: " + creations.retries.get() + " failed attempts, " + creations.failures.get() + " abandoned, "
+                + creations.recreationsPrevented.get() + " re-creations prevented (a record deleted while its"
+                + " creation was pending: a harness defect); purge skipped " + purgeSkipped.get() + " records");
         text.println();
         text.println("Correctness:");
         csv.println("check,status,detail");
@@ -2931,10 +2895,11 @@ public class ClusterSoakIT {
             "invalid_deferred", "membership_losses", "cum_membership_losses", "abandoned", "anomalies",
             "ownership_lost", "cum_replays", "cum_unexplained_replays", "cum_late_steps", "cum_duplicates",
             "cum_unexpected", "cum_invalid_steps", "cum_reconciled", "cum_submitted", "cum_completed", "cum_offered",
-            "cum_missed", "cum_submit_failures", "cum_submit_retries", "heap_used_mb", "heap_committed_mb",
+            "cum_missed", "cum_submit_failures", "cum_submit_retries", "creations_pending",
+            "cum_recreations_prevented", "heap_used_mb", "heap_committed_mb",
             "old_gen_after_gc_mb", "gc_count", "gc_ms", "tx_checkout_max_ms", "tx_checkout_mean_ms", "db_ok",
             "db_submitted", "db_running", "db_finished", "db_failed", "db_resources", "db_locked_resources",
-            "db_locks", "db_node_mappings", "db_threads_connected", "db_connection_limit_errors", "purged", "cum_purged", "purge_ms", "fault_active", "disturbed",
+            "db_locks", "db_node_mappings", "db_threads_connected", "db_connection_limit_errors", "purged", "cum_purged", "cum_purge_skipped", "purge_ms", "fault_active", "disturbed",
             "children_killed"));
     return List.copyOf(c);
   }

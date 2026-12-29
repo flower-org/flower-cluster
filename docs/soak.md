@@ -67,13 +67,17 @@ Three-step persistent Flows (`SoakFlow`) with no application work. Their FlowIds
 
 **Submission failures.** After any failed creation, the soak waits 500 ms and asks the database whether the FlowId's record exists.
 - If it does, the Flow was created. This covers an attempt whose outcome was unknown and whose retry then failed on the duplicate key.
-- If it doesn't, the Flow is created again with the same FlowId, so it's stored once at most.
+- If it doesn't, and the ledger has never seen the Flow run or complete, it's created again with the same FlowId, so it's stored once at most.
+- If it doesn't, but the ledger has seen it run or complete, it was stored and its record has since been deleted. It isn't created again: that would run it again. This is recorded as `recreation-prevented`, with the soak id, FlowId and attempt, and counted in `cum_recreations_prevented`. Since the purge protects pending creations (below), it means a harness defect.
 - If the database can't answer, it's asked again.
 - Only after 120 attempts, each known not to have stored the Flow, is it abandoned. It's then recorded (`submission-failed`) and left out of the accounting. Abandonment also happens to a retry still pending when submissions stop at the end.
+- A creation is **pending** from its first attempt until its chain ends, through every delayed check and retry. `creations_pending` reports how many there are.
+
+"No record" means "never stored" only while nothing deletes records. In the overnight Galera soak, Flow 614282 was submitted in the report interval that contained connection cut #0, which had 41,333 failed creation attempts; whether the cut was active at its exact submission time is unknown. It ran all three steps a second time 337–397 s after its submission: three unexplained replays and a duplicate completion. The likeliest explanation is a harness defect, not an engine one. An attempt stored the Flow but its outcome was unknown. Its existence check, delayed behind the retry backlog, ran only after the Flow had completed and been purged. Finding no record, the check created the Flow again. Both original records had been purged, so this couldn't be confirmed from the database.
 
 **Memory.** The ledger (`SoakLedger`) keeps an entry only per outstanding Flow, removed at completion, plus one bit per Flow ever submitted. At 300 Flows/s for eight hours that's about 1 MB. Latencies go to bounded histograms (`RawHistogram`, about 3% resolution).
 
-**Purge.** Every 30 s, for at most 10 s, `FINISHED` records more than five minutes old are deleted in batches of 2,000. Each is first checked against the ledger. A record the ledger hasn't seen complete, because its final save's event was lost, for example to an unknown outcome, is reconciled as complete by its record first. It's counted in `cum_reconciled`, without a latency. The cumulative evidence lives in the ledger, not in the records.
+**Purge.** Every 30 s, for at most 10 s, `FINISHED` records more than five minutes old are deleted in batches of 2,000, in `flow_key` order. A record whose Flow's creation is pending is skipped, so the creation's next existence check finds it. Each batch starts after the previous batch's last key, so skipped records never hold up the purge of the rest. A run stopped by its 10 s budget leaves the next run to resume there; the scan starts over from the lowest key only once it reaches the end. Skipped records are counted in `cum_purge_skipped`, and purged by a later run once their creation ends. Each record is first checked against the ledger. A record the ledger hasn't seen complete, because its final save's event was lost, for example to an unknown outcome, is reconciled as complete by its record first. It's counted in `cum_reconciled`, without a latency. The cumulative evidence lives in the ledger, not in the records.
 
 ## Phases
 
@@ -148,14 +152,14 @@ All in `FLOWER_SOAK_OUTPUT`, each flushed as it's written, so an interrupted run
   - **Pick-up and acquisition:** `candidate_reads`, `candidate_read_failures`, `acquisition_attempts`, `acq_<outcome>` for each outcome, `failure_<class>` for each class, `fallback_attempts`, `discarded_connections`.
   - **Backoff and deferral:** `backoff_waits`, `backoff_ms`, `cum_backoff_ms`, `flow_deferrals`, `deferral_map`, `deferral_map_peak`, `failure_streaks`, `failure_streaks_peak`, `invalid_deferred`.
   - **Membership:** `membership_losses`, `cum_membership_losses`, `abandoned`, `anomalies`, `ownership_lost`.
-  - **Correctness counters:** `cum_replays`, `cum_unexplained_replays`, `cum_late_steps`, `cum_duplicates`, `cum_unexpected`, `cum_invalid_steps`, `cum_reconciled`, `cum_submitted`, `cum_completed`, `cum_offered`, `cum_missed`, `cum_submit_failures`, `cum_submit_retries`.
+  - **Correctness counters:** `cum_replays`, `cum_unexplained_replays`, `cum_late_steps`, `cum_duplicates`, `cum_unexpected`, `cum_invalid_steps`, `cum_reconciled`, `cum_submitted`, `cum_completed`, `cum_offered`, `cum_missed`, `cum_submit_failures`, `cum_submit_retries`, `creations_pending`, `cum_recreations_prevented`.
   - **JVM** (the coordinator's): `heap_used_mb`, `heap_committed_mb`, `old_gen_after_gc_mb` (the tenured pools after their last collection; no GC is forced), `gc_count`, `gc_ms`.
   - **Pool:** `tx_checkout_max_ms`, `tx_checkout_mean_ms`, the time transactions waited for a connection. That's the closest available sign of pool exhaustion, as the pool has no utilization gauge.
   - **Database** (`db_ok` 0 when unreachable, as during a connection cut): `db_submitted`, `db_running`, `db_finished`, `db_failed`, `db_resources`, `db_locked_resources`, `db_locks`, `db_node_mappings`, and, summed over members, `db_threads_connected` (every client's connections) and `db_connection_limit_errors` (connections refused at the server's limit in the interval).
-  - **Purge:** `purged`, `cum_purged`, `purge_ms`.
+  - **Purge:** `purged`, `cum_purged`, `cum_purge_skipped`, `purge_ms`.
   - **Disturbance:** `fault_active`, `disturbed` (1 during a fault, churn event or loss, or its grace), `children_killed`.
 - `events.csv`: `time_utc,elapsed_s,phase,phase_t_s,kind,detail`. Kinds:
-  - **Phases and submissions:** `phase-start`, `phase-end`, `submission-paused`, `submission-resumed` (an episode: resumed once submission has run unpaused for a second; the paused time itself is `paused_s`), `submission-failed` (the first 100), `submissions-stopped`.
+  - **Phases and submissions:** `phase-start`, `phase-end`, `submission-paused`, `submission-resumed` (an episode: resumed once submission has run unpaused for a second; the paused time itself is `paused_s`), `submission-failed` (the first 100), `recreation-prevented`, `submissions-stopped`.
   - **Faults:** `fault-start`, `fault-end`, `fault-recovered`, `fault-not-recovered`, `fault-skipped`.
   - **Fault setup:** `row-lock-attempt-failed`, `row-lock-holder-lost`, `control-connection-failed`.
   - **Churn:** `child-node-changed` (the child's new node and lock after a loss), `graceful-restart`, `forced-termination`, `forced-termination-idle`, `child-restarted`, `voter-cleanup`, `reacquired`, `kill-recovered`, `kill-not-recovered`.
@@ -163,7 +167,7 @@ All in `FLOWER_SOAK_OUTPUT`, each flushed as it's written, so an interrupted run
   - **Coverage:** `coverage-gap`, `fault-recovered-excluded`, `forced-termination-skipped`, `reacquired-excluded` and `kill-recovered-excluded` (a kill's victim owned nothing: its `voter-cleanup` is still measured).
   - **Problems:** `unexplained-replay` (the first 100), `completion-DUPLICATE`, `completion-UNEXPECTED`, `anomaly`.
   - **End of run:** `drained`, `drain-timeout`, `diagnostics`, `interrupted`.
-- `summary.txt`, `summary.csv`: each correctness check PASS, FAIL or UNVERIFIED, then the provisional performance warnings. The first line says `COMPLETED`, `FAILED` (the harness itself threw: its error, nothing after checked) or `INTERRUPTED` (the JVM shut down first).
+- `summary.txt`, `summary.csv`: each correctness check PASS, FAIL or UNVERIFIED, then the provisional performance warnings. The first line says `COMPLETED`, `FAILED` (the harness itself threw: its error, nothing after checked) or `INTERRUPTED` (the JVM shut down first). The third line counts failed creation attempts, abandoned creations, re-creations prevented and records the purge skipped.
 - `diagnostics-<reason>-<millis>.txt`, written before teardown on a failed drain or any failure:
   - up to 200 outstanding Flows;
   - each executor's state;

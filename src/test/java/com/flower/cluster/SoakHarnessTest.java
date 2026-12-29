@@ -6,10 +6,13 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.vertx.sqlclient.Tuple;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.Test;
 
 /** SOAK-01's harness, without a database: its schedule, accounting, pacing and fault matching. */
@@ -417,5 +420,345 @@ class SoakHarnessTest {
     progress.progressed(start + 6_000_000_000L);
     assertTrue(progress.takeMaxGap(start + 6_500_000_000L) >= 4_999_000_000L);
     assertEquals(1_000_000_000L, progress.takeMaxGap(start + 7_000_000_000L), "the open gap only, after a report");
+  }
+
+  // ---------------- Creations and the purge ----------------
+
+  /** A Flow table: finished records past retention, by key, and the soak's creations' inserts. */
+  static final class FakeTable {
+    final TreeMap<Long, String> records = new TreeMap<>();
+    long nextKey = 1;
+    int inserts;
+
+    void insert(long id) {
+      if (records.containsValue(SoakFlow.flowId(id).id())) {
+        throw new IllegalStateException("duplicate key");
+      }
+      inserts++;
+      records.put(nextKey++, SoakFlow.flowId(id).id());
+    }
+
+    boolean exists(long id) {
+      return records.containsValue(SoakFlow.flowId(id).id());
+    }
+
+    /** Kept across purges, as the soak's is. */
+    final SoakPurge purger = new SoakPurge();
+
+    /** One purge, every record past retention and finished, as the soak's does, until the scan's end. */
+    SoakPurge.Result purge(SoakCreations creations, SoakLedger ledger, int batchSize) throws Exception {
+      return purge(creations, ledger, batchSize, Integer.MAX_VALUE);
+    }
+
+    /** One purge whose deadline passes after {@code batches} batches. */
+    SoakPurge.Result purge(SoakCreations creations, SoakLedger ledger, int batchSize, int batches) throws Exception {
+      int[] clock = {0};
+      return purger.run(
+          (afterKey, limit) -> {
+            List<SoakPurge.Candidate> batch = new ArrayList<>();
+            for (var e : records.tailMap(afterKey, false).entrySet()) {
+              if (batch.size() == limit) {
+                break;
+              }
+              batch.add(new SoakPurge.Candidate(e.getKey(), e.getValue()));
+            }
+            return batch;
+          },
+          candidate -> SoakPurge.deletable(candidate, creations, ledger, flowId -> {}),
+          keys -> {
+            keys.forEach(records::remove);
+            return keys.size();
+          },
+          batchSize,
+          () -> clock[0]++,
+          batches);
+    }
+  }
+
+  /** The soak's creations over {@code table}, their delayed checks held in {@code delayed} until run. */
+  static SoakCreations creations(
+      FakeTable table, SoakLedger ledger, SoakCreations.Attempt attempt, List<Runnable> delayed, List<String> events) {
+    return new SoakCreations(
+        attempt, table::exists, (millis, task) -> delayed.add(task), ledger, () -> false, (kind, detail) -> events.add(kind + " " + detail));
+  }
+
+  /** Stores the Flow, but its outcome is unknown: as at a connection cut after the INSERT committed. */
+  static SoakCreations.Attempt storedButUnknown(FakeTable table) {
+    return (id, dueAt) -> {
+      table.insert(id);
+      return CompletableFuture.failedFuture(new RuntimeException("outcome unknown"));
+    };
+  }
+
+  static void runSteps(SoakLedger ledger, long id) {
+    for (int step = 0; step < 3; step++) {
+      assertFalse(ledger.step(id, step, 1, null));
+    }
+    assertEquals(SoakLedger.Completion.FIRST, ledger.completed(id, 2, null));
+  }
+
+  @Test
+  void aPendingCreationsRecordOutlivesThePurgeUntilItsDelayedCheckFindsIt() throws Exception {
+    // Overnight on Galera, Flow 614282: stored with an unknown outcome, completed and purged before its check ran
+    FakeTable table = new FakeTable();
+    SoakLedger ledger = new SoakLedger();
+    List<Runnable> delayed = new ArrayList<>();
+    List<String> events = new ArrayList<>();
+    SoakCreations creations = creations(table, ledger, storedButUnknown(table), delayed, events);
+    ledger.submitted(614282, SoakLedger.Kind.HEALTHY, 0);
+
+    CompletableFuture<Void> done = creations.create(614282, Instant.EPOCH);
+    assertEquals(1, table.inserts);
+    assertEquals(1, delayed.size(), "its existence check waits");
+    assertTrue(creations.isPending(614282));
+
+    // It runs and completes; its record passes retention while the check still waits
+    runSteps(ledger, 614282);
+    SoakPurge.Result first = table.purge(creations, ledger, 2000);
+    assertEquals(0, first.deleted());
+    assertEquals(1, first.skipped());
+    assertTrue(table.exists(614282), "a pending creation's record isn't purged");
+
+    // The check finds it: created once
+    delayed.remove(0).run();
+    assertTrue(done.isDone() && !done.isCompletedExceptionally());
+    assertFalse(creations.isPending(614282));
+    assertEquals(1, table.inserts);
+    assertEquals(0, creations.recreationsPrevented.get());
+    assertEquals(List.of(), events);
+    assertTrue(delayed.isEmpty());
+
+    // Its chain over, the next purge deletes it; nothing runs again
+    assertEquals(1, table.purge(creations, ledger, 2000).deleted());
+    assertFalse(table.exists(614282));
+    assertEquals(0, ledger.duplicates.get());
+    assertEquals(0, ledger.lateSteps.get());
+  }
+
+  @Test
+  void aFlowTheLedgerHasSeenRunIsntCreatedAgainWhenItsRecordIsGone() {
+    FakeTable table = new FakeTable();
+    SoakLedger ledger = new SoakLedger();
+    List<Runnable> delayed = new ArrayList<>();
+    List<String> events = new ArrayList<>();
+    SoakCreations creations = creations(table, ledger, storedButUnknown(table), delayed, events);
+    ledger.submitted(5, SoakLedger.Kind.HEALTHY, 0);
+    ledger.submitted(6, SoakLedger.Kind.HEALTHY, 0);
+    CompletableFuture<Void> completed = creations.create(5, Instant.EPOCH);
+    CompletableFuture<Void> running = creations.create(6, Instant.EPOCH);
+    runSteps(ledger, 5);
+    assertFalse(ledger.step(6, 0, 1, null));
+    // Deleted all the same, as by the purge before the fix
+    table.records.clear();
+
+    delayed.remove(0).run();
+    delayed.remove(0).run();
+    assertTrue(completed.isDone() && !completed.isCompletedExceptionally());
+    assertTrue(running.isDone() && !running.isCompletedExceptionally());
+    assertEquals(2, table.inserts, "neither created again");
+    assertTrue(delayed.isEmpty());
+    assertEquals(2, creations.recreationsPrevented.get());
+    assertEquals(
+        List.of(
+            "recreation-prevented flow 5 (" + SoakFlow.flowId(5).id()
+                + ") after attempt 1: no record, but the ledger has seen it complete",
+            "recreation-prevented flow 6 (" + SoakFlow.flowId(6).id()
+                + ") after attempt 1: no record, but the ledger has seen it run"),
+        events);
+    assertEquals(0, ledger.duplicates.get());
+  }
+
+  @Test
+  void aFlowNeverStoredIsCreatedAgainAndAbandonedOnlyAfterEveryAttempt() {
+    FakeTable table = new FakeTable();
+    SoakLedger ledger = new SoakLedger();
+    List<Runnable> delayed = new ArrayList<>();
+    List<String> events = new ArrayList<>();
+    int[] attempts = {0};
+    // Fails twice, storing nothing, then stores it
+    SoakCreations retried =
+        creations(
+            table,
+            ledger,
+            (id, dueAt) -> {
+              if (++attempts[0] < 3) {
+                return CompletableFuture.failedFuture(new RuntimeException("refused"));
+              }
+              table.insert(id);
+              return CompletableFuture.completedFuture(null);
+            },
+            delayed,
+            events);
+    ledger.submitted(1, SoakLedger.Kind.HEALTHY, 0);
+    CompletableFuture<Void> done = retried.create(1, Instant.EPOCH);
+    while (!delayed.isEmpty()) {
+      delayed.remove(0).run();
+    }
+    assertTrue(done.isDone() && !done.isCompletedExceptionally());
+    assertEquals(3, attempts[0]);
+    assertEquals(1, table.inserts);
+    assertEquals(2, retried.retries.get());
+    assertFalse(retried.isPending(1));
+
+    // Never stored: abandoned after every attempt, and no longer outstanding
+    SoakCreations failing =
+        creations(
+            table, ledger, (id, dueAt) -> CompletableFuture.failedFuture(new RuntimeException("refused")), delayed, events);
+    ledger.submitted(2, SoakLedger.Kind.HEALTHY, 0);
+    CompletableFuture<Void> abandoned = failing.create(2, Instant.EPOCH);
+    while (!delayed.isEmpty()) {
+      delayed.remove(0).run();
+    }
+    assertTrue(abandoned.isCompletedExceptionally());
+    assertEquals(SoakCreations.ATTEMPTS, failing.retries.get());
+    assertEquals(1, failing.failures.get());
+    assertFalse(failing.isPending(2));
+    assertEquals(1, ledger.outstanding(null), "only Flow 1");
+    assertEquals(0, failing.recreationsPrevented.get());
+  }
+
+  @Test
+  void anUnansweredCheckAsksAgainAndTheChainStaysPending() {
+    FakeTable table = new FakeTable();
+    SoakLedger ledger = new SoakLedger();
+    List<Runnable> delayed = new ArrayList<>();
+    int[] checks = {0};
+    SoakCreations creations =
+        new SoakCreations(
+            storedButUnknown(table),
+            id -> {
+              if (++checks[0] < 4) {
+                throw new IllegalStateException("no connection");
+              }
+              return table.exists(id);
+            },
+            (millis, task) -> delayed.add(task),
+            ledger,
+            () -> false,
+            (kind, detail) -> {});
+    ledger.submitted(3, SoakLedger.Kind.HEALTHY, 0);
+    CompletableFuture<Void> done = creations.create(3, Instant.EPOCH);
+    for (int i = 0; i < 3; i++) {
+      delayed.remove(0).run();
+      assertTrue(creations.isPending(3));
+      assertEquals(1, delayed.size());
+    }
+    delayed.remove(0).run();
+    assertTrue(done.isDone() && !done.isCompletedExceptionally());
+    assertFalse(creations.isPending(3));
+    assertEquals(1, table.inserts);
+  }
+
+  @Test
+  void protectedRecordsFillingABatchDontHoldUpThePurgeOfTheRest() throws Exception {
+    FakeTable table = new FakeTable();
+    SoakLedger ledger = new SoakLedger();
+    List<Runnable> delayed = new ArrayList<>();
+    SoakCreations creations = creations(table, ledger, storedButUnknown(table), delayed, new ArrayList<>());
+    // 2,000 pending creations' records first, by key, then 2,500 records to purge
+    for (long id = 0; id < 2000; id++) {
+      ledger.submitted(id, SoakLedger.Kind.HEALTHY, 0);
+      var unused = creations.create(id, Instant.EPOCH);
+      runSteps(ledger, id);
+    }
+    for (long id = 2000; id < 4500; id++) {
+      ledger.submitted(id, SoakLedger.Kind.HEALTHY, 0);
+      table.insert(id);
+      runSteps(ledger, id);
+    }
+    SoakPurge.Result result = table.purge(creations, ledger, 2000);
+    assertEquals(2500, result.deleted());
+    assertEquals(2000, result.skipped());
+    assertEquals(3, result.batches());
+    assertEquals(2000, table.records.size());
+    for (long id = 0; id < 2000; id++) {
+      assertTrue(table.exists(id));
+    }
+  }
+
+  @Test
+  void aPurgeStoppedByItsDeadlineResumesWhereItStoppedAndStartsOverAtTheEnd() throws Exception {
+    FakeTable table = new FakeTable();
+    SoakLedger ledger = new SoakLedger();
+    List<Runnable> delayed = new ArrayList<>();
+    SoakCreations creations = creations(table, ledger, storedButUnknown(table), delayed, new ArrayList<>());
+    for (long id = 0; id < 2000; id++) {
+      ledger.submitted(id, SoakLedger.Kind.HEALTHY, 0);
+      var unused = creations.create(id, Instant.EPOCH);
+      runSteps(ledger, id);
+    }
+    for (long id = 2000; id < 4500; id++) {
+      ledger.submitted(id, SoakLedger.Kind.HEALTHY, 0);
+      table.insert(id);
+      runSteps(ledger, id);
+    }
+    // A batch a run: the protected batch takes the first run's whole budget
+    SoakPurge.Result first = table.purge(creations, ledger, 2000, 1);
+    assertEquals(0, first.deleted());
+    assertEquals(2000, first.skipped());
+    assertFalse(first.reachedEnd());
+    SoakPurge.Result second = table.purge(creations, ledger, 2000, 1);
+    assertEquals(2000, second.deleted(), "resumed after the protected records");
+    assertEquals(0, second.skipped());
+    SoakPurge.Result third = table.purge(creations, ledger, 2000, 1);
+    assertEquals(500, third.deleted());
+    assertTrue(third.reachedEnd());
+    // Their creations over, the scan, started over, finds the protected records
+    while (!delayed.isEmpty()) {
+      delayed.remove(0).run();
+    }
+    SoakPurge.Result fourth = table.purge(creations, ledger, 2000, 1);
+    assertEquals(2000, fourth.deleted());
+    assertTrue(table.records.isEmpty());
+  }
+
+  @Test
+  void hasRunNeverMissesAFlowCompletingConcurrently() throws Exception {
+    // Checked apart, completion's bit then the entry, a completion in between was neither
+    int flows = 20_000;
+    for (int round = 0; round < 5; round++) {
+      SoakLedger ledger = new SoakLedger();
+      for (long id = 0; id < flows; id++) {
+        ledger.submitted(id, SoakLedger.Kind.HEALTHY, 0);
+        assertFalse(ledger.step(id, 0, 1, null));
+      }
+      java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+      java.util.concurrent.atomic.AtomicLong missed = new java.util.concurrent.atomic.AtomicLong();
+      Thread completer =
+          new Thread(
+              () -> {
+                try {
+                  start.await();
+                } catch (InterruptedException e) {
+                  return;
+                }
+                for (long id = 0; id < flows; id++) {
+                  ledger.completed(id, 2, null);
+                }
+              });
+      Thread checker =
+          new Thread(
+              () -> {
+                try {
+                  start.await();
+                } catch (InterruptedException e) {
+                  return;
+                }
+                for (int pass = 0; pass < 4; pass++) {
+                  for (long id = 0; id < flows; id++) {
+                    if (!ledger.hasRun(id)) {
+                      missed.incrementAndGet();
+                    }
+                  }
+                }
+              });
+      completer.start();
+      checker.start();
+      start.countDown();
+      completer.join();
+      checker.join();
+      assertEquals(0, missed.get(), "round " + round);
+      assertEquals(flows, ledger.completions.get());
+    }
   }
 }

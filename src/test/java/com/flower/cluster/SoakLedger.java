@@ -216,6 +216,24 @@ final class SoakLedger {
     }
   }
 
+  /** Whether the Flow {@code id} completed, or one of its steps ran: then it was stored. */
+  boolean hasRun(long id) {
+    Entry entry;
+    // Under completion's lock: a completion sets the bit and removes the entry together, so never neither
+    synchronized (completed) {
+      if (completed.get(Math.toIntExact(id))) {
+        return true;
+      }
+      entry = outstanding.get(id);
+    }
+    if (entry == null) {
+      return false;
+    }
+    synchronized (entry) {
+      return entry.runs[0] > 0 || entry.runs[1] > 0 || entry.runs[2] > 0;
+    }
+  }
+
   boolean isInvalid(long id) {
     synchronized (invalid) {
       return invalid.get(Math.toIntExact(id));
