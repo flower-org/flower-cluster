@@ -1,6 +1,6 @@
 # REL-01: persistent acquisition failures
 
-Status: **implemented, 28 December 2026, awaiting validation.** Interleaving is the default partition, and A, C and the failure classification are in. See [the implementation](#implementation-28-december-2026). REL-02's integration tests are done (see [REL-02](#rel-02-integration-tests-28-december-2026)); REL-03 covers the matched benchmarks.
+Status: **implemented, 28 December 2026; release sign-off held.** Interleaving is the default partition, and A, C and the failure classification are in. See [the implementation](#implementation-28-december-2026). REL-02's integration tests are done (see [REL-02](#rel-02-integration-tests-28-december-2026)). REL-03's matched benchmarks found a progress regression with 90 failing Flows, so sign-off is held (see [REL-03](#rel-03-matched-benchmarks-28-december-2026)). Per-Flow deferral is implemented, as [its own design](per-flow-deferral-design.md) says, awaiting review and REL-03c.
 
 Sections 1–10 are the design as reviewed. They describe adaptive pick-up v1, before these changes. Every proposal there kept the following unless it said otherwise:
 - each fresh read is authoritative;
@@ -23,6 +23,7 @@ Every delay or threshold below is a proposal, with its reasoning.
 | Observer: classify `FAILED` | **Implemented**: `FAILED` kept, with a classification backed by exception types (section 6). The invalid-record type is in `flower-persistence-mysql`: approved |
 | Interleaved partitioning (architect) | **The default**, after the healthy, failure and executor-death series. Contiguous stays available as an option |
 | **Progress with ≥ 100 broken records** | **Release-blocking for adaptive pick-up.** C answers invalid records; section 3 lists what's left |
+| E: defer Flows that keep failing, per Flow | **Implemented** after REL-03 ([design](per-flow-deferral-design.md)), with option 4 for A's count; release held until REL-03c |
 
 ## 1. The problem as measured
 
@@ -678,3 +679,82 @@ The partial-write gap holds on every database. A bounds the retry load, and reco
 
 - **Executors.** The invalid-record tests use one executor, not four, which isolates C's own behavior. The four-executor case belongs to REL-03's matched benchmarks.
 - **Privileges.** Section 9's revoked privileges are replaced by statements the server refuses, as described above.
+
+## REL-03 matched benchmarks, 28 December 2026
+
+Status: **done; release sign-off held** for the regression with 90 failing Flows.
+
+Codex ran three matched pairs per scenario, 18 runs in all, at flower-cluster `2fbf3fb`. The setup was:
+- MariaDB 11.4.5, four executors, the settings of S9 and the 27 December persistent-failure run;
+- 5,000 Flows due together;
+- the first N submitted Flows refused at the acquisition checkout for 30 s, as `UNCLASSIFIED` failures;
+- the partition set explicitly in each arm.
+
+The artifacts are in `build/benchmark/rel03/`: `report.md`, `methods.md`, `runs.csv`, `medians.csv`, `starts.csv` and `checks.csv`.
+
+Medians, first 30 s:
+
+| Scenario | Healthy, H | Healthy during the fault | Reads | Failed attempts | Recovery |
+|---|---:|---:|---:|---:|---:|
+| Interleaved, 50 failing | 355.7/s | 356.2/s | 464 | 4,477 | 2.13 s |
+| Interleaved, 90 failing | 362.7/s | 317.5/s | 1,800 | 29,672 | 2.98 s |
+| Contiguous, 50 failing | 357.1/s | 386.3/s | 268 | 1,656 | 2.56 s |
+
+- **Correctness held.** All 18 runs finished 5,000 Flows, with 15,000 Transitions and 20,000 checkpoints. There were no replays, membership losses, abandoned heartbeats, unknown outcomes or discarded connections, and the batch counts reconciled.
+- **Healthy cost passes.** Interleaving cost 0.14% at 50 failing, within the historical 0–8%. A made no waits in the healthy runs.
+- **50 failing passes.** Interleaving repeated S9: 4,471 failures, 465 reads and 359.8/s then.
+- **90 failing regressed.** Compared with S9:
+  - failures fell 17.7% and reads 18.3%;
+  - healthy throughput fell 10.8% from S9, and 12.5% from the matched controls;
+  - recovery rose from 1.95 s to 2.93–3.86 s;
+  - in every run, at least one executor went 9.4–12.0 s without a healthy start, where S9's longest gap was 0.84 s;
+  - healthy starts by rank were 398, 597, 795 and 1,188, against 740–1,045 in S9;
+  - the executors waited 201 times, 55 s in all over the run, about 14 s each.
+- **Contiguous shows A bounding load without restoring progress.** Failed attempts fell 98.3% from S9's 99,590, but ranks 0 and 1 started no healthy Flow during any fault.
+
+**Probable cause, consistent with the data but not measured directly.** The harness records no time for each wait.
+1. With 90 failing Flows on the first page, about 22 of each executor's 25 preferred rows fail at every attempt.
+2. Without A, an executor reread every few milliseconds, and each shuffled read gave it another chance at the few healthy rows.
+3. A spaces those rereads up to 1 s, so the executor also wins healthy rows less often.
+4. Neither A nor C takes the failing Flows out of the reads, since C defers only `INVALID_RECORD`.
+
+It's the gap REL-02 measured with refused inserts.
+
+**Decision, 28 December 2026.** Hold sign-off. Keep interleaving, and keep A for failures across the cluster. The next steps are:
+1. Validate C at scale with matched 100 and 200 invalid-record runs, which REL-03 left out.
+2. Review a design for deferring, per Flow, the Flows that keep failing, before any implementation. It must let pick-up reach healthy Flows beyond a full page of failures.
+3. Once it's implemented, rerun REL-02's refused-insert test and REL-03's 50- and 90-failing pairs.
+
+## REL-03a: invalid records at scale, 28 December 2026
+
+Status: **done.** C works as designed. Two pages of invalid records add a startup delay, kept as a regression benchmark.
+
+Codex ran three matched pairs each with 100 and with 200 invalid records ahead of the backlog. The setup:
+- the REL-03 settings, interleaved, four executors;
+- the records made invalid during the lead time with `FLOWER_BENCHMARK_INVALID`;
+- a temporary measurement probe outside the repository for per-rank gaps and 30 s figures.
+
+Medians, first 30 s:
+
+| Metric | H100 | I100 | H200 | I200 |
+|---|---:|---:|---:|---:|
+| Candidate reads | 226 | 256 | 218 | 263 |
+| Acquisition attempts | 4,735 | 4,898 | 4,523 | 4,881 |
+| `INVALID_RECORD` failures | 0 | 400 | 0 | 800 |
+| Backoff waits | 0 | 16 | 0 | 36 |
+| Total backoff | 0 | 0.6 s | 0 | 13.08 s |
+| Healthy starts | 3,522 | 3,525 | 3,317 | 3,001 |
+| Healthy Transitions/s | 349.7 | 349.5 | 329.0 | 297.5 |
+| Full-run healthy Transitions/s | 354.4 | 352.1 | 337.5 | 317.1 |
+
+- **Correctness held.** 59,100 healthy Flows finished, with 177,300 Transitions and 236,400 checkpoints. Every invalid record failed exactly four times, once per executor, and none ran. There were no replays, membership losses, abandoned heartbeats, unknown outcomes or discarded connections, and the batch counts reconciled.
+- **100 invalid records: no measurable cost.** All failures and waits came in the first two seconds.
+- **200 invalid records: a startup delay.**
+  - Healthy throughput was 9.6% lower over the first 30 s and 6.0% lower over the whole run.
+  - Healthy starts were delayed by up to 5.73 s.
+  - 11 of 12 executor observations had 9 waits, 3,270 ms in all: 10, 20, 40, 80, 160, 320, 640, 1,000 and 1,000 ms.
+  - Once healthy work began, no executor went more than 0.48 s without a healthy start.
+
+**Cause, confirmed in the code.** A's failure count carries over when the round moves to the next page. The read that moves on attempted nothing, since every row was deferred, so its batch neither wins nor fails and leaves the count as it was. On the second page, the waits keep climbing toward the 1 s cap. The same applies to per-Flow deferral (E), which moves through pages of failing Flows; see [its design](per-flow-deferral-design.md#as-count-when-the-round-moves-on).
+
+**Decision.** REL-03a is done. I200 stays in the regression benchmarks, and release sign-off stays held until E is implemented and validated (REL-03c).

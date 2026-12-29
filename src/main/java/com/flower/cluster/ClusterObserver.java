@@ -52,6 +52,13 @@ public interface ClusterObserver {
    */
   default void onPickUpBackoff(PickUpBackoff event) {}
 
+  /**
+   * Adaptive pick-up only: a Flow whose acquisition failed here twice or more in a row, other than as an invalid
+   * record, is skipped here for a while (per-Flow deferral). Called at each deferral: the first, and each one after a
+   * deferral expired and the Flow failed again.
+   */
+  default void onFlowDeferred(FlowDeferral event) {}
+
   /** Observes nothing: the default. No event is built for it, and no clock read. */
   ClusterObserver NONE = new ClusterObserver() {};
 
@@ -162,6 +169,25 @@ public interface ClusterObserver {
   record PickUpBackoff(int failingBatches, Duration delay) {
     public PickUpBackoff {
       Objects.requireNonNull(delay, "delay");
+    }
+  }
+
+  /**
+   * A Flow skipped by this executor's pick-up for a while, as its acquisitions here keep failing, for a reason other than
+   * an invalid record (per-Flow deferral). Other executors decide for themselves.
+   *
+   * <ul>
+   *   <li>{@code flowId}: the Flow
+   *   <li>{@code failures}: its consecutive failures here, two or more
+   *   <li>{@code delay}: how long it's skipped here
+   *   <li>{@code failureClass}: its last failure's class, {@code INFRASTRUCTURE} or {@code UNCLASSIFIED}
+   * </ul>
+   */
+  record FlowDeferral(String flowId, int failures, Duration delay, Acquisition.FailureClass failureClass) {
+    public FlowDeferral {
+      Objects.requireNonNull(flowId, "flowId");
+      Objects.requireNonNull(delay, "delay");
+      Objects.requireNonNull(failureClass, "failureClass");
     }
   }
 

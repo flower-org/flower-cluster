@@ -253,6 +253,12 @@ final class BenchmarkObservers {
         }
 
         @Override
+        public void onFlowDeferred(FlowDeferral event) {
+          // Per-Flow deferral: each Flow deferred, the first time and again after one expired
+          window.count("flow-deferral");
+        }
+
+        @Override
         public void onPickUpBatch(PickUpBatch event) {
           Window w = window;
           String source = event.read().toString();

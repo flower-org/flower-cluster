@@ -20,16 +20,29 @@ together started zero healthy Flows in one run and one in the other.
 Average candidate reads rose from 200 to 4,340. A Flow saved as `FAILED`
 after an execution error is terminal and excluded from pick-up.
 
-- [ ] **REL-01** Review a separate reliability change ([design](rel-01-design.md)). Distinguish acquisition errors
+- [x] **REL-01** Review a separate reliability change ([design](rel-01-design.md)). Distinguish acquisition errors
   from ordinary competition for a Flow. Agree on the behavior before
-  introducing any delay or threshold.
-- [ ] **REL-02** Test that a transient failure still allows an immediate retry, healthy
+  introducing any delay or threshold. Implemented: interleaving by default,
+  failure backoff (A), invalid-record deferral (C).
+- [x] **REL-02** Test that a transient failure still allows an immediate retry, healthy
   work progresses during persistent failures, and affected Flows recover
   when failures stop. Cover shutdown and membership loss during retries.
-- [ ] **REL-03** In a quiet window, repeat the matched healthy and failure runs.
+  [88 of 88 runs passed](rel-01-design.md#rel-02-integration-tests-28-december-2026)
+  on MariaDB, MySQL, MariaDB Galera and PXC.
+- [x] **REL-03** In a quiet window, repeat the matched healthy and failure runs.
   Compare reads, attempts, healthy starts per executor, throughput,
   first-step latency, database and JVM CPU, and recovery time. Record
   the results and the decision on the remedy.
+  [Recorded](rel-01-design.md#rel-03-matched-benchmarks-28-december-2026):
+  **sign-off held** for the regression with 90 failing Flows.
+- [x] **REL-03a** Validate C at scale: matched healthy runs against 100 and 200
+  invalid records. [Done](rel-01-design.md#rel-03a-invalid-records-at-scale-28-december-2026):
+  C works. A startup delay with 200 invalid records is kept as a regression benchmark.
+- [ ] **REL-03b** [Per-Flow deferral](per-flow-deferral-design.md): design and option 4
+  approved, implemented with unit tests. Awaiting Codex's code review.
+- [ ] **REL-03c** Rerun REL-02's database tests, the refused-insert one now asserting,
+  REL-03's 50- and 90-failing pairs, REL-03a's 200 invalid records, and a sustained
+  acquisition outage. Then the user's final approval of option 4.
 
 ## 2. Validate the release candidate
 

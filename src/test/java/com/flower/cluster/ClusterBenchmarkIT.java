@@ -54,6 +54,7 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import javax.annotation.Nullable;
@@ -108,6 +109,12 @@ import org.junit.jupiter.api.Timeout;
  *       database: not representative throughput
  *   <li>{@code FLOWER_BENCHMARK_LEAD_SECONDS}: for {@code backlog}, from the first submission to when every Flow
  *       is due, 120: submitting must finish, and the executors join, within it
+ *   <li>{@code FLOWER_BENCHMARK_INVALID}: for {@code backlog}, how many of the first Flows submitted to make invalid
+ *       records during the lead, before they're due: SUBMITTED but saved at a checkpoint, so every acquisition fails
+ *       with {@code InvalidFlowRecordException}, {@code INVALID_RECORD} (REL-01 C, REL-03a). 0 by default. They never
+ *       run: they're left out of the completion wait, the checkpoint and Transition counts, the replay check and the
+ *       latencies, which are of the healthy Flows; their acquisitions stay in the observers' counts, by executor and
+ *       class. The benchmark checks they're still SUBMITTED, at version 1, and never ran
  *   <li>{@code FLOWER_BENCHMARK_SHUFFLE}: {@code 1} for the competing executors to try each pick-up page's Flows in
  *       random order, {@code 0} for due order; the executor's default otherwise. The report says which
  *   <li>{@code FLOWER_BENCHMARK_ACQUISITION_CONCURRENCY}: each competing executor's maxConcurrentAcquisitions; no
@@ -221,6 +228,12 @@ public class ClusterBenchmarkIT {
     boolean burst = workload.equals("burst");
     // Submitted to running executors, due at once: bursts too, only on a schedule
     boolean immediate = workload.equals("immediate") || burst;
+    int invalid = intEnv("FLOWER_BENCHMARK_INVALID", 0);
+    assertTrue(
+        invalid == 0 || (!immediate && invalid > 0 && invalid < flowCount),
+        "FLOWER_BENCHMARK_INVALID needs FLOWER_BENCHMARK_WORKLOAD=backlog, and fewer than FLOWER_BENCHMARK_FLOWS");
+    // The Flows that run, and are measured: those after the invalid ones
+    int healthy = flowCount - invalid;
     int burstSize = burst ? intEnv("FLOWER_BENCHMARK_BURST_SIZE", 100) : 0;
     int burstIntervalMillis = burst ? intEnv("FLOWER_BENCHMARK_BURST_INTERVAL_MILLIS", 2000) : 0;
     assertTrue(
@@ -393,6 +406,7 @@ public class ClusterBenchmarkIT {
         for (Pool member : memberPools) {
           submittingAfter.add(activity.snapshot(member));
         }
+        makeInvalid(admin, submissions, invalid);
       }
 
       List<ClusterExecutor> pickers = new ArrayList<>();
@@ -460,6 +474,7 @@ public class ClusterBenchmarkIT {
       // Peer wake-ups over the same window as the observers': counted on, as the executors keep running after it
       long[] hintsAtStart = counting == null ? null : counting.snapshot();
       long[] fallbackAtStart = pickers.stream().mapToLong(ClusterExecutor::fallbackAttempts).toArray();
+      long[][] skippedAtStart = pickers.stream().map(ClusterExecutor::skippedRows).toArray(long[][]::new);
       for (BenchmarkObservers observed : observers) {
         observed.startWindow();
       }
@@ -477,9 +492,9 @@ public class ClusterBenchmarkIT {
       }
 
       long deadline = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(30);
-      while (BenchFlow.finished() < flowCount) {
+      while (BenchFlow.finished() < healthy) {
         assertTrue(
-            System.currentTimeMillis() < deadline, BenchFlow.finished() + " of " + flowCount + " Flows finished");
+            System.currentTimeMillis() < deadline, BenchFlow.finished() + " of " + healthy + " Flows finished");
         Thread.sleep(50);
       }
 
@@ -489,7 +504,7 @@ public class ClusterBenchmarkIT {
       awaitTrue(
           () ->
               count(admin, finishedSql, BenchFlow.NAME, FlowStatus.FINISHED.name(), finalVersion)
-                  == flowCount + 1L,
+                  == healthy + 1L,
           "every Flow FINISHED with " + (finalVersion - 1) + " committed checkpoints, the reference included",
           Duration.ofSeconds(60));
       long windowEnd = System.nanoTime();
@@ -524,6 +539,13 @@ public class ClusterBenchmarkIT {
       for (int i = 0; i < fallbackInWindow.length; i++) {
         fallbackInWindow[i] = pickers.get(i).fallbackAttempts() - fallbackAtStart[i];
       }
+      long[][] skippedInWindow = new long[pickers.size()][];
+      for (int i = 0; i < skippedInWindow.length; i++) {
+        skippedInWindow[i] = pickers.get(i).skippedRows();
+        for (int k = 0; k < skippedInWindow[i].length; k++) {
+          skippedInWindow[i][k] -= skippedAtStart[i][k];
+        }
+      }
       List<ClusterHealth> health = new ArrayList<>();
       for (ClusterExecutor picker : pickers) {
         health.add(picker.health());
@@ -531,27 +553,44 @@ public class ClusterBenchmarkIT {
       // From the executors, not their rounds' events: a round still running hasn't reported yet
       int peakAcquiring = pickers.stream().mapToInt(ClusterExecutor::peakAcquiring).max().orElse(0);
       assertEquals(0, count(admin, "SELECT COUNT(*) FROM {flocker_resource}"), "Flows' resources left");
-      long transitions = checkpoints - (long) checkpointsWithoutTransition * flowCount;
+      long transitions = checkpoints - (long) checkpointsWithoutTransition * healthy;
+      if (invalid > 0) {
+        assertEquals(
+            invalid,
+            count(
+                admin,
+                "SELECT COUNT(*) FROM {flow} WHERE flow_type_name = ? AND `status` = 'SUBMITTED' AND `version` = 1"
+                    + " AND `at` = 'BEFORE_FLOW'",
+                BenchFlow.NAME),
+            "invalid records changed");
+        for (int id = 0; id < invalid; id++) {
+          assertTrue(Arrays.equals(new int[] {0, 0, 0}, BenchFlow.runs(id)), "invalid record " + id + " ran");
+        }
+      }
       int replays = 0;
-      for (int id = 0; id < flowCount; id++) {
+      for (int id = invalid; id < flowCount; id++) {
         int[] runs = BenchFlow.runs(id);
         assertTrue(runs[0] >= 1 && runs[1] >= 1 && runs[2] >= 1, "steps of Flow " + id);
         replays += runs[0] - 1 + runs[1] - 1 + runs[2] - 1;
       }
 
       long[] submitting = new long[flowCount];
-      long[] submittedToStarted = new long[flowCount];
-      long[] eligibleToStarted = new long[flowCount];
-      long[] eligibleToLastStep = new long[flowCount];
-      long[] eligibleAts = new long[flowCount];
       for (int id = 0; id < flowCount; id++) {
         submitting[id] = submissions.acknowledgedAt.get(id) - submissions.calledAt.get(id);
-        submittedToStarted[id] = BenchFlow.startedAt.get(id) - submissions.calledAt.get(id);
+      }
+      // Of the healthy Flows, by their id less the invalid ones'
+      long[] submittedToStarted = new long[healthy];
+      long[] eligibleToStarted = new long[healthy];
+      long[] eligibleToLastStep = new long[healthy];
+      long[] eligibleAts = new long[healthy];
+      for (int id = invalid; id < flowCount; id++) {
+        int at = id - invalid;
+        submittedToStarted[at] = BenchFlow.startedAt.get(id) - submissions.calledAt.get(id);
         long eligibleAt = immediate ? submissions.acknowledgedAt.get(id) : windowStart;
-        eligibleAts[id] = eligibleAt;
+        eligibleAts[at] = eligibleAt;
         // An executor may see the committed Flow before the creator hears of its commit
-        eligibleToStarted[id] = Math.max(0, BenchFlow.startedAt.get(id) - eligibleAt);
-        eligibleToLastStep[id] = Math.max(0, BenchFlow.finishedAt.get(id) - eligibleAt);
+        eligibleToStarted[at] = Math.max(0, BenchFlow.startedAt.get(id) - eligibleAt);
+        eligibleToLastStep[at] = Math.max(0, BenchFlow.finishedAt.get(id) - eligibleAt);
       }
       double seconds = Math.max(1_000_000, windowEnd - windowStart) / 1e9;
 
@@ -560,8 +599,9 @@ public class ClusterBenchmarkIT {
       line(report, "database: %s%s", host, host2 == null ? "" : " and " + host2 + " (Galera, executors alternating)");
       line(
           report,
-          "flows %d, executors %d, capacity %d, page size %d, connections %d each",
+          "flows %d%s, executors %d, capacity %d, page size %d, connections %d each",
           flowCount,
+          invalid == 0 ? "" : " (" + invalid + " of them invalid records)",
           executorCount,
           capacity,
           pageSize,
@@ -679,7 +719,15 @@ public class ClusterBenchmarkIT {
       line(report, "committed Transitions: %.1f/s (%d)", transitions / seconds, transitions);
       line(report, "committed checkpoints: %.1f/s (%d)", checkpoints / seconds, checkpoints);
       line(report, "successful acquisitions: %.1f/s (%d)", acquisitions / seconds, acquisitions);
-      line(report, "finished Flows: %.1f/s (%d)", flowCount / seconds, flowCount);
+      line(report, "finished Flows: %.1f/s (%d)", healthy / seconds, healthy);
+      if (invalid > 0) {
+        line(
+            report,
+            "invalid records: the first %d submitted, never run, left out of the figures above and the latencies;"
+                + " deferred by each executor at the end: %s",
+            invalid,
+            pickers.stream().map(picker -> String.valueOf(picker.deferredFlows())).toList());
+      }
       if (immediate) {
         line(report, "create() to step a's first run: %s", percentiles(submittedToStarted));
       }
@@ -711,8 +759,8 @@ public class ClusterBenchmarkIT {
               windowStart,
               immediate ? submissions.endedAt() : windowStart,
               eligibleAts,
-              toArray(BenchFlow.startedAt),
-              toArray(BenchFlow.finishedAt),
+              Arrays.copyOfRange(toArray(BenchFlow.startedAt), invalid, flowCount),
+              Arrays.copyOfRange(toArray(BenchFlow.finishedAt), invalid, flowCount),
               TimeUnit.MILLISECONDS.toNanos(WAITING_STEP_MILLIS));
       for (String waitingLine : waiting.lines()) {
         line(report, "%s", waitingLine);
@@ -754,6 +802,13 @@ public class ClusterBenchmarkIT {
             rejoined ? ", LOST ITS MEMBERSHIP" : "");
         if (peers != null) {
           line(report, "    fallback attempts in the window: %d", fallbackInWindow[i]);
+          // Benchmark-only counters: rows read and skipped without an attempt, by why
+          line(
+              report,
+              "    rows skipped in the window: %d as unusable (C), %d as failing (E), %d as reserved or run here",
+              skippedInWindow[i][ClusterExecutor.Skip.UNUSABLE.ordinal()],
+              skippedInWindow[i][ClusterExecutor.Skip.FAILING.ordinal()],
+              skippedInWindow[i][ClusterExecutor.Skip.HERE.ordinal()]);
         }
         if (OBSERVING) {
           BenchmarkObservers.Window own = observedWindows.get(i);
@@ -764,6 +819,11 @@ public class ClusterBenchmarkIT {
               "    failed by class: %s; failure backoff: %d waits, %d ms in all",
               failureClasses.isEmpty() ? "none" : failureClasses, own.sum("pickup-backoff"),
               own.sum("pickup-backoff-millis"));
+          line(
+              report,
+              "    per-Flow deferral: %d deferrals in the window; at the end %d deferred, %d streaks; at most %d and %d",
+              own.sum("flow-deferral"), picker.failingDeferred(), picker.failureStreaks(),
+              picker.peakFailingDeferred(), picker.peakFailureStreaks());
           line(report, "    observed: %s", summary(own, "heartbeat|"));
           String losses = summary(own, "lost|");
           line(report, "    observed: %s", losses.isEmpty() ? "no loss" : losses);
@@ -922,7 +982,7 @@ public class ClusterBenchmarkIT {
       builder.maxConcurrentAcquisitions(acquisitionLimit);
     }
     if (peers != null) {
-      builder.adaptivePickUp(peers, adaptiveOffset).pickUpPartition(partition);
+      builder.adaptivePickUp(peers, adaptiveOffset).pickUpPartition(partition).countSkippedRows();
     }
     if (refreshAfter != ClusterExecutor.Builder.NO_REFRESH) {
       builder.refreshCandidatesAfter(refreshAfter);
@@ -1353,6 +1413,28 @@ public class ClusterBenchmarkIT {
     }
   }
 
+  /**
+   * Makes the first {@code invalid} Flows submitted invalid records, before they're due: SUBMITTED, saved at a
+   * checkpoint, which the store refuses to read as a Flow (REL-03a).
+   */
+  private static void makeInvalid(Pool admin, Submissions submissions, int invalid) throws Exception {
+    String update = TABLES.render("UPDATE {flow} SET `at` = 'BEFORE_FLOW' WHERE `status` = 'SUBMITTED' AND flow_id = ?");
+    List<Tuple> batch = new ArrayList<>();
+    for (int id = 0; id < invalid; id++) {
+      batch.add(Tuple.of(Objects.requireNonNull(submissions.flowIds.get(id))));
+    }
+    if (!batch.isEmpty()) {
+      await(admin.preparedQuery(update).executeBatch(batch));
+      assertEquals(
+          invalid,
+          count(
+              admin,
+              "SELECT COUNT(*) FROM {flow} WHERE flow_type_name = ? AND `status` = 'SUBMITTED' AND `at` = 'BEFORE_FLOW'",
+              BenchFlow.NAME),
+          "invalid records made");
+    }
+  }
+
   private static long[] toArray(AtomicLongArray values) {
     long[] array = new long[values.length()];
     for (int i = 0; i < array.length; i++) {
@@ -1473,6 +1555,8 @@ public class ClusterBenchmarkIT {
     final AtomicLongArray acknowledgedAt;
     /** Each Flow's id, to know it by when it runs. */
     private final Map<String, Integer> byFlowId = new ConcurrentHashMap<>();
+    /** By the Flow's id: its FlowId. */
+    final AtomicReferenceArray<String> flowIds;
     /** By the Flow's id: the competing executor that ran it, by position; -1 for none yet. */
     final AtomicIntegerArray ranBy;
     private long startedAt;
@@ -1487,6 +1571,7 @@ public class ClusterBenchmarkIT {
       this.calledAt = new AtomicLongArray(flowCount);
       this.acknowledgedAt = new AtomicLongArray(flowCount);
       this.ranBy = new AtomicIntegerArray(flowCount);
+      this.flowIds = new AtomicReferenceArray<>(flowCount);
       for (int i = 0; i < flowCount; i++) {
         ranBy.set(i, -1);
       }
@@ -1529,6 +1614,7 @@ public class ClusterBenchmarkIT {
         FlowerId flowerId = new FlowerId();
         // Known before it's created: an executor may run it before the creator hears of its commit
         byFlowId.put(flowerId.toString(), flow);
+        flowIds.set(flow, flowerId.toString());
         calledAt.set(flow, System.nanoTime());
         CompletableFuture<?> unused =
             creators

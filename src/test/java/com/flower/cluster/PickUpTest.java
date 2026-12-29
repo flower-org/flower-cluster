@@ -1545,8 +1545,9 @@ public class PickUpTest {
     }
 
     /**
-     * Adaptive pick-up as v1 had it, which these cases pin down: contiguous slices, and no failure backoff, so a round
-     * runs on the caller's thread. {@code PickUpBackoffTest} and the interleaved cases here set their own.
+     * Adaptive pick-up as v1 had it, which these cases pin down: contiguous slices, no failure backoff, so a round
+     * runs on the caller's thread, and no per-Flow deferral, so a Flow that keeps failing is tried at every read. {@code
+     * PickUpFailuresTest} and the interleaved cases here set their own.
      */
     ClusterExecutor.Builder builder(int maxRunning, int pageSize) {
       return ClusterExecutor.builder(database.pool, "unit")
@@ -1556,6 +1557,7 @@ public class PickUpTest {
           .pickUpPageSize(pageSize)
           .pickUpPartition(PickUpPartition.CONTIGUOUS)
           .firstFailureWait(Duration.ZERO)
+          .perFlowDeferral(Duration.ZERO, Duration.ZERO, Duration.ZERO)
           .clusterObserver(observer);
     }
 

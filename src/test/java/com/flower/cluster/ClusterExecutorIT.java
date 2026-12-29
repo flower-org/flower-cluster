@@ -2807,13 +2807,15 @@ public class ClusterExecutorIT {
   /**
    * Failing batches back off, 10 ms doubling; an acquisition that succeeds resets the count, in the database as in
    * the unit tests: the next Flow's failures start over at the first wait, rather than carrying on from the last.
+   *
+   * <p>Failure backoff alone, without per-Flow deferral: it needs the same Flows failing batch after batch.
    */
   @Test
   @Timeout(60)
   void aWinResetsTheFailureBackoff() throws Exception {
     AcquisitionFaults faults = new AcquisitionFaults(0);
     TimedPickUp seen = new TimedPickUp();
-    ClusterExecutor worker = startedWith(adaptiveAlone(faults.wrap(ownPool()), "rel02-reset", seen));
+    ClusterExecutor worker = startedWith(failureBackoffOnly(adaptiveAlone(faults.wrap(ownPool()), "rel02-reset", seen)));
     long[] ids = rel02Ids(2);
 
     // Four failing batches of the one Flow, then its acquisition
@@ -2839,6 +2841,8 @@ public class ClusterExecutorIT {
    * Every acquisition fails, for seconds, with a database error, while heartbeats work: the round backs off up to
    * the cap, min(poll interval, 1 s), the executor's node stays as it was, and once the database accepts
    * acquisitions again, the Flows run within a wait.
+   *
+   * <p>Failure backoff alone, without per-Flow deferral: it needs the same Flows failing batch after batch.
    */
   @Test
   @Timeout(90)
@@ -2846,7 +2850,8 @@ public class ClusterExecutorIT {
     AcquisitionFaults faults = new AcquisitionFaults(0);
     faults.failAll(PICK_UP);
     TimedPickUp seen = new TimedPickUp();
-    ClusterExecutor worker = startedWith(adaptiveAlone(faults.wrap(ownPool()), "rel02-persistent", seen));
+    ClusterExecutor worker =
+        startedWith(failureBackoffOnly(adaptiveAlone(faults.wrap(ownPool()), "rel02-persistent", seen)));
     ClusterExecutor.Node node = Objects.requireNonNull(worker.currentNode());
     long[] ids = rel02Ids(3);
     for (long id : ids) {
@@ -2887,6 +2892,38 @@ public class ClusterExecutorIT {
         firstAcquired - healed < TimeUnit.MILLISECONDS.toNanos(1_500),
         "acquired " + TimeUnit.NANOSECONDS.toMillis(firstAcquired - healed) + " ms after the failures stopped");
     assertEquals(node, worker.currentNode());
+  }
+
+  /**
+   * The sparse-polling limitation, kept visible (REL-03c, P3): a Flow deferred after two failures, on a short page,
+   * ends the round, and its deferral's expiry schedules nothing. With a 5-minute poll, it's left untried after the
+   * deferral is over and the fault gone, until the next request. If P3 is approved, this test changes with it.
+   */
+  @Test
+  @Timeout(60)
+  void aSparsePollLeavesADeferredFlowUntilTheNextRequest() throws Exception {
+    AcquisitionFaults faults = new AcquisitionFaults(0);
+    faults.failNext(PICK_UP, 2);
+    TimedPickUp seen = new TimedPickUp();
+    ClusterExecutor worker = startedWith(adaptiveAlone(faults.wrap(ownPool()), "rel02-sparse", seen));
+    long[] ids = rel02Ids(1);
+    String flowId = loadFlow(ids[0]);
+    worker.requestPickUp();
+    awaitTrue(() -> !seen.of(ClusterObserver.FlowDeferral.class).isEmpty(), "deferred after two failures");
+    awaitTrue(
+        () -> seen.of(ClusterObserver.PickUpRound.class).stream().anyMatch(r -> r.candidatesRead() > 0),
+        "the round ended");
+    assertEquals(2, seen.attemptsOf(flowId).size());
+    assertEquals(2, faults.injected.get(), "the fault is over");
+
+    // Its 2 s deferral, and as long again
+    Thread.sleep(4_000);
+    assertEquals(2, seen.attemptsOf(flowId).size(), "tried again without a poll or a request");
+    assertFalse(ranOnce(ids[0]));
+
+    worker.requestPickUp();
+    awaitTrue(() -> ranOnce(ids[0]), "ran once requested");
+    assertEquals(3, seen.attemptsOf(flowId).size());
   }
 
   /** A page of invalid records ahead of the healthy Flows: each tried once, then skipped, and the Flows run. */
@@ -3010,6 +3047,8 @@ public class ClusterExecutorIT {
    * The executor's node is lost for real, its heartbeats failing, while its round waits out a backoff of every
    * acquisition failing: the round ends at the loss, without reading for the lost node. The node it rejoins as
    * starts its failing batches from the first wait, and runs the Flows once acquisitions succeed.
+   *
+   * <p>Failure backoff alone, without per-Flow deferral: it needs the same Flows failing batch after batch.
    */
   @Test
   @Timeout(90)
@@ -3021,7 +3060,8 @@ public class ClusterExecutorIT {
     TimedPickUp seen = new TimedPickUp();
     ClusterExecutor worker =
         startedWith(
-            adaptiveAlone(faults.wrap(own), "rel02-lost", seen).heartbeatPool(cuttable(own, heartbeatsCut)));
+            failureBackoffOnly(adaptiveAlone(faults.wrap(own), "rel02-lost", seen))
+                .heartbeatPool(cuttable(own, heartbeatsCut)));
     ClusterExecutor.Node old = Objects.requireNonNull(worker.currentNode());
     long[] ids = rel02Ids(3);
     for (long id : ids) {
@@ -3071,6 +3111,8 @@ public class ClusterExecutorIT {
   /**
    * A shutdown while the round waits out a backoff at the cap: the wait ends with it, and nothing is read after.
    * The shutdown is over before the wait would have been.
+   *
+   * <p>Failure backoff alone, without per-Flow deferral: it needs the same Flows failing batch after batch.
    */
   @Test
   @Timeout(60)
@@ -3085,7 +3127,8 @@ public class ClusterExecutorIT {
             waiting.complete(System.nanoTime());
           }
         };
-    ClusterExecutor worker = startedWith(adaptiveAlone(faults.wrap(ownPool()), "rel02-shutdown", seen));
+    ClusterExecutor worker =
+        startedWith(failureBackoffOnly(adaptiveAlone(faults.wrap(ownPool()), "rel02-shutdown", seen)));
     long[] ids = rel02Ids(3);
     for (long id : ids) {
       String unused = loadFlow(id);
@@ -3110,7 +3153,7 @@ public class ClusterExecutorIT {
   /**
    * A partial write: the first acquisition's checkpoint write fails, after its resource was inserted and its Flow's
    * row read for update. Between the failing batches, with nothing in flight, nothing written is left, and no row
-   * stays locked. Once writes succeed, the Flow runs once, from the start. A {@link ClusterItFlow}: one whose first
+   * stays locked. Once writes succeed, the Flow runs once, from the start, found by a poll after its deferral. A {@link ClusterItFlow}: one whose first
    * acquisition writes its checkpoint, as FIX-12C's tests show.
    */
   @Test
@@ -3126,7 +3169,10 @@ public class ClusterExecutorIT {
         startedWith(
             adaptiveAlone(faults.wrap(ownPool()), "rel02-partial", seen)
                 .flowTypes(ClusterItFlow.class)
-                .firstFailureWait(Duration.ofSeconds(1)));
+                .firstFailureWait(Duration.ofSeconds(1))
+                // The production default: per-Flow deferral skips the Flow, and the poll finds it once that's over.
+                // The cap stays a second, and a poll can't start a round while this one waits.
+                .pollInterval(Duration.ofSeconds(1)));
     String flowId = submitted(new ClusterItFlow(1));
     long flowKey = flowKey(flowId);
     worker.requestPickUp();
@@ -3161,13 +3207,14 @@ public class ClusterExecutorIT {
 
   /**
    * Section 9's partial write failure: the resource table refuses inserts, so no SUBMITTED Flow can be acquired, while
-   * its updates work, so a released RUNNING Flow could be. A full page of 100 SUBMITTED Flows, without a due time,
-   * sorts ahead of three RUNNING ones. Measured while it lasts, not asserted: C doesn't cover it, and B, which would,
-   * is deferred. Printed as one line, "REL-02 inserts refused". Once inserts work again, every Flow runs once.
+   * its updates work, so a released RUNNING Flow can be. A full page of 100 SUBMITTED Flows, without a due time, sorts
+   * ahead of three RUNNING ones. Per-Flow deferral passes the page once each of its Flows failed twice, so the RUNNING
+   * ones are acquired while inserts are still refused: asserted, and timed. Printed as one line, "REL-02 inserts
+   * refused". Once inserts work again, every Flow runs once, found by a poll of a second after its deferral.
    */
   @Test
   @Timeout(180)
-  void insertsRefusedAheadOfRunningFlowsAreMeasuredAndRecover() throws Exception {
+  void runningFlowsAreAcquiredWhileInsertsAreRefusedAheadOfThem() throws Exception {
     // Due well after the last is made: each releasedFlow starts an executor, which mustn't run the others' step b
     ClusterItFlow.B_RUNS.set(0);
     List<String> running = new ArrayList<>();
@@ -3196,24 +3243,29 @@ public class ClusterExecutorIT {
     ClusterExecutor worker =
         startedWith(
             adaptiveAlone(faults.wrap(ownPool()), "rel02-inserts", seen)
-                .flowTypes(ClusterItFlow.class, ClusterItLoadFlow.class));
+                .flowTypes(ClusterItFlow.class, ClusterItLoadFlow.class)
+                // The production default: once inserts work, the poll finds the SUBMITTED Flows after their deferral
+                .pollInterval(Duration.ofSeconds(1)));
     long started = System.nanoTime();
     worker.requestPickUp();
-    Thread.sleep(5_000);
+    awaitTrue(
+        () ->
+            seen.acquisitions(ClusterObserver.Acquisition.Outcome.ACQUIRED).stream()
+                    .filter(a -> running.contains(a.flowId()))
+                    .count()
+                == running.size(),
+        "every RUNNING Flow acquired while inserts were refused");
     long refused = System.nanoTime();
     List<ClusterObserver.Acquisition> during = seen.acquisitions(null);
-    long runningAcquired =
-        during.stream()
-            .filter(a -> running.contains(a.flowId()) && a.outcome() == ClusterObserver.Acquisition.Outcome.ACQUIRED)
-            .count();
     System.out.printf(
-        "REL-02 inserts refused for %d ms: %d of %d RUNNING Flows acquired; %d attempts, %d reads, %d waits%n",
-        TimeUnit.NANOSECONDS.toMillis(refused - started),
-        runningAcquired,
+        "REL-02 inserts refused: %d RUNNING Flows acquired after %d ms; %d attempts, %d reads, %d waits,"
+            + " %d Flows deferred%n",
         running.size(),
+        TimeUnit.NANOSECONDS.toMillis(refused - started),
         during.size(),
         seen.of(ClusterObserver.CandidatesRead.class).size(),
-        seen.of(ClusterObserver.PickUpBackoff.class).size());
+        seen.of(ClusterObserver.PickUpBackoff.class).size(),
+        seen.of(ClusterObserver.FlowDeferral.class).size());
     assertTrue(faults.injected.get() > 0, "no insert was refused");
     for (ClusterObserver.Acquisition acquisition : during) {
       if (submittedFlows.contains(acquisition.flowId())) {
@@ -3238,7 +3290,8 @@ public class ClusterExecutorIT {
   /**
    * Another session holds the row lock of a released Flow's resource: each acquisition waits for it until the lock
    * wait times out, 1205, and fails as INFRASTRUCTURE, and failing batches back off, while the node stays as it
-   * was. Once the lock is released, the Flow is acquired and resumed once.
+   * was. Once the lock is released, the Flow is acquired and resumed once. With per-Flow deferral, and a poll of a
+   * second: the third attempt comes after the Flow's deferral, from a poll.
    */
   @Test
   @Timeout(90)
@@ -3262,7 +3315,8 @@ public class ClusterExecutorIT {
       worker =
           startedWith(
               seen.observing(configured(lockWaits.wrap(ownPool()), "rel02-held"))
-                  .pollInterval(Duration.ofMinutes(5))
+                  // Per-Flow deferral skips the Flow after its second failure: the poll finds it again after that
+                  .pollInterval(Duration.ofSeconds(1))
                   .adaptivePickUp((id, members) -> new PickUpPeers.Position(0, 1)));
       ClusterExecutor.Node node = Objects.requireNonNull(worker.currentNode());
       worker.requestPickUp();
@@ -3344,6 +3398,11 @@ public class ClusterExecutorIT {
         .maxRunning(1000)
         .pollInterval(Duration.ofMinutes(5))
         .adaptivePickUp((id, members) -> new PickUpPeers.Position(0, 1));
+  }
+
+  /** {@code builder} without per-Flow deferral: for tests of failure backoff alone, which keep the same Flows failing. */
+  private static ClusterExecutor.Builder failureBackoffOnly(ClusterExecutor.Builder builder) {
+    return builder.perFlowDeferral(Duration.ZERO, Duration.ZERO, Duration.ZERO);
   }
 
   private ClusterExecutor startedWith(ClusterExecutor.Builder builder) throws Exception {
@@ -3542,6 +3601,11 @@ public class ClusterExecutorIT {
     public void onPickUpBackoff(PickUpBackoff event) {
       add(event);
       onBackoff.accept(event);
+    }
+
+    @Override
+    public void onFlowDeferred(FlowDeferral event) {
+      add(event);
     }
 
     List<Seen> seen(Class<?> type) {
