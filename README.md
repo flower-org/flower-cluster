@@ -194,3 +194,4 @@ and environment, and kills it. The tests run with the prepared statement cache o
 turns it off.
 
 For the opt-in `ClusterBenchmarkIT`, see the [benchmark results and tuning notes](docs/benchmark.md).
+For the opt-in soak test `ClusterSoakIT`, see [docs/soak.md](docs/soak.md).

@@ -193,6 +193,9 @@ final class BenchmarkObservers {
           // Before the write: the benchmark closes its window once every write is counted
           if (event.outcome() == FlowWriteEvent.Outcome.COMMITTED && event.hasTransition()) {
             w.count("write-transition");
+          } else if (event.outcome() == FlowWriteEvent.Outcome.OUTCOME_UNKNOWN && event.hasTransition()) {
+            // It may have committed: the soak's Transition count allows for it
+            w.count("write-transition-unknown");
           }
           w.count("write|" + event.kind() + "|" + event.outcome());
           w.record("write-latency|" + event.kind(), event.latency());
