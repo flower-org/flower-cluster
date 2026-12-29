@@ -46,13 +46,22 @@ after an execution error is terminal and excluded from pick-up.
 - [x] **REL-03d** P1, P3, P4 and P5: committed in `560dfe0` after Codex's review.
 - [x] **REL-03e** C1a: batches sized from eligible rows while not failing. Validated on big50:
   interleaved F90 +12.4%, outage unchanged. [Results](rel-03c-analysis.md).
-- [ ] **REL-03f** Decide whether F90's remaining 13.1% deficit warrants C2; if so, a C2 design
-  review before implementation.
+- [x] **REL-03f** C2 deferred until after the release. F90's remaining 13.1% deficit under
+  concentrated failure is a documented limitation. [Design](c2-design.md), with Codex's review
+  findings, kept for the post-release change.
 
 ## 2. Validate the release candidate
 
 - [ ] **REL-04** Record the candidate revisions for the parent repository and affected
   modules. Run the unit suites on those revisions.
+  - 28 December 2026, on parent `8cc26d2`, flower-cluster `66e3563` and
+    flower-persistence-mysql `ec804ec`; other submodules unchanged. Only flower-cluster
+    depends on the two changed modules. flower-persistence-mysql: 81 tests, 55 passed,
+    26 skipped (`MySqlFlowStoreIT`, no database). flower-cluster: 471 tests, 355 passed,
+    116 skipped (112 `ClusterExecutorIT`, 3 benchmarks, no database; 1
+    `PickUpTest$RandomOrder` case skipped by design, as the order decides it). No failures.
+  - Open: flower-cluster's REL-03f docs commit moves its candidate (docs only, same code),
+    and the parent's submodule pointers for both modules.
 - [ ] **REL-05** Run the applicable database integration suites in isolated Podman
   databases. Use two members for each Galera configuration and verify that
   cross-member tests actually ran. See the [cluster test settings](../README.md#tests).
