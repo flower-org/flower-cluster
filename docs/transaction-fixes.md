@@ -181,6 +181,14 @@ below has A off.
 
 ### Rare paths and follow-up work
 
+- **POST-05 — Preserve cleanup-test failures.** In
+  `ClusterExecutorIT.bothCleanupsOfANodeReleaseItOnce`, ensure the test releases
+  the held commit even if `awaitLockWait()` or the following assertion fails.
+  Close the pool after the transaction settles. If cleanup also fails, retain
+  the original exception and report the cleanup error as suppressed. Verify by
+  forcing the lock-wait check to fail while the commit is held and checking
+  that the test reports that failure and leaves no transaction open.
+
 - **Open design review — overlapping step execution after membership loss.**
   See [Flow abort and shutdown](#flow-abort-and-shutdown) for the proposed
   policy shared with graceful shutdown.

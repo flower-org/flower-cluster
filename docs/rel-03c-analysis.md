@@ -235,7 +235,7 @@ Codex: 471 unit tests (116 skipped), 104/104 integration tests, 36/36 benchmark 
 Interleaved F90: lost acquisitions 32,247 → 9,440 (−70.7%), fallback attempts 37,778 → 10,291. Reads during the fault rose 4,615 → 7,235, and recovery 1.20 → 2.07 s. The outage was identical either way: 400 Flows reached, 156 reads, 2,975 failed attempts, 140 waits, recovery 11.46 vs 11.38 s. So C1's outage regression doesn't occur.
 
 **Remaining:**
-- F90 is still 13.1% below healthy;
+- F90 is still 13.1% below healthy, measured against the healthy control with the same 90 IDs excluded from both runs, not against the 1,790 above (which would give 13.6%);
 - contiguous F90 has single executors stalling for up to 20.5 s, against under 345 ms interleaved (the default);
 - C1a trades reads for fewer competing acquisitions.
 

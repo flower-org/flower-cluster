@@ -128,16 +128,18 @@ creator.create(new OrderFlow(...), Instant.now().plus(Duration.ofHours(1)));  //
   the pool only once it completes successfully. If it fails with `IncompleteShutdownException`, the node may still
   be closing, and still need the database: call `shutdown()` again to wait for it.
 
-**Execution is at least once.** When a Flow is picked up again, its work since its last committed checkpoint runs
-again: after its process dies or loses its node, or after a save whose outcome is unknown. So a step can run more than
-once, and so can its external effects: requests to other services, messages, payments. Make those idempotent, e.g.
-with a key derived from the FlowId and the step that the other system deduplicates.
+**Execution is at least once.** After a crash, membership loss or an uncertain save, recovery uses the last
+committed checkpoint. A step can run again even if its external request already succeeded. Give each logical
+operation an idempotency key that the receiving service deduplicates. Reuse the key on replay and use a distinct
+key for each intended effect. For example, a step that pays several invoices could use the FlowId and a stable
+payment ID saved before sending the request. The FlowId and step name alone would collapse distinct payments.
 
-**Steps can overlap after a membership loss.** A process whose node is lost, as when its heartbeats can't reach the
-database in time (see Heartbeats below) or the voters delete it, has its Flows released, and other processes may
-acquire and resume them at once. The process itself isn't stopped: its executions run on until their next save, which
-is refused. Stopping them at the loss is deferred work (POST-01). Until then, a Flow can run a step in two processes at
-once: the new owner from its last checkpoint, and the old one from wherever it was.
+**Steps can overlap after a membership loss.** When an executor loses its node, it stops acquiring work as that
+node. Its local loss hook tries to release the Flows. If the database is unreachable, release may have to wait
+until voters delete the node and commit cleanup. Once released, the Flows can be acquired by another executor.
+The old process can still be running a step while the new owner resumes from the last committed checkpoint.
+After release, the old owner's next save fails the ownership check. Stopping running steps at membership loss
+is deferred work (POST-01).
 
 **Fencing protects the store, not the outside world.** Every write is checked against the execution's ownership
 token, so a stale execution can't overwrite the new owner's checkpoint or finish a Flow it no longer owns. It can't
@@ -184,8 +186,10 @@ caller owns and closes it, like the executor's pool. In stress benchmarks on Per
 
 `gradle :flower-cluster:test`. The database tests, `ClusterExecutorIT`, run only when `FLOWER_MYSQL_HOST` is set.
 They also read `FLOWER_MYSQL_PORT` (default 3306), and `FLOWER_MYSQL_DATABASE`, `FLOWER_MYSQL_USER` and
-`FLOWER_MYSQL_PASSWORD` (all `flower` by default). They drop and recreate tables prefixed `cluster_it_`, so use a
-scratch database. The crash test runs an executor in a child JVM (`CrashingExecutor`), with the test's classpath
+`FLOWER_MYSQL_PASSWORD` (all `flower` by default). The test account needs the `PROCESS` privilege to observe lock
+waits in `information_schema.INNODB_TRX`. Executors don't need this privilege. Use a scratch database because
+the tests drop and recreate tables prefixed `cluster_it_`.
+The crash test runs an executor in a child JVM (`CrashingExecutor`), with the test's classpath
 and environment, and kills it. The tests run with the prepared statement cache on; `FLOWER_IT_CACHE_STATEMENTS=0`
 turns it off.
 

@@ -52,7 +52,7 @@ after an execution error is terminal and excluded from pick-up.
 
 ## 2. Validate the release candidate
 
-- [ ] **REL-04** Record the candidate revisions for the parent repository and affected
+- [x] **REL-04** Record the candidate revisions for the parent repository and affected
   modules. Run the unit suites on those revisions.
   - 28 December 2026, on parent `8cc26d2`, flower-cluster `66e3563` and
     flower-persistence-mysql `ec804ec`; other submodules unchanged. Only flower-cluster
@@ -60,8 +60,10 @@ after an execution error is terminal and excluded from pick-up.
     26 skipped (`MySqlFlowStoreIT`, no database). flower-cluster: 471 tests, 355 passed,
     116 skipped (112 `ClusterExecutorIT`, 3 benchmarks, no database; 1
     `PickUpTest$RandomOrder` case skipped by design, as the order decides it). No failures.
-  - Open: flower-cluster's REL-03f docs commit moves its candidate (docs only, same code),
-    and the parent's submodule pointers for both modules.
+  - Parent `08cc8fa` updated both pointers for integration testing. It pins flower-cluster
+    `59f7d50` and flower-persistence-mysql `ec804ec`. Only documentation changed in
+    flower-cluster between the unit run at `66e3563`, the integration run at `59f7d50`
+    and the documentation review at `2012843`.
 - [x] **REL-05** Run the applicable database integration suites in isolated Podman
   databases. Use two members for each Galera configuration and verify that
   cross-member tests actually ran. See the [cluster test settings](../README.md#tests).
@@ -73,10 +75,14 @@ after an execution error is terminal and excluded from pick-up.
 | MariaDB Galera | 262/262 | 262/262 |
 | Percona XtraDB Cluster | 262/262 | 262/262 |
 
-  Codex, on big50, on parent `08cc8fa`, flower-cluster `59f7d50` and flower-persistence-mysql
-  `ec804ec`: 1,936 passed, no final failures; all 160 cross-member tests ran and passed. Three
-  cleanup tests first failed on the test database's permissions and passed after those were
-  corrected. Versions, counts and report locations are in Codex's REL-05 report.
+  On the HP EliteDesk, 1,936 tests passed on the integration revisions above, including all
+  160 cross-member executions. The same node cleanup test initially failed with statement
+  caching enabled on three products. MySQL and MariaDB Galera denied access to
+  `INNODB_TRX`. MariaDB timed out during pool closure and its cause remains unconfirmed.
+  After granting `PROCESS` to the disposable test account, fresh cache-on
+  `ClusterExecutorIT` runs passed on all four products. These replace the original four
+  suite results in the totals. The local REL-05 report, `summary.csv` and `rechecks.csv`
+  are under `build/benchmark/*-rel05/`.
 
 - [x] **REL-06** Record versions, pass/fail/skip counts and report locations for each
   cell. Investigate unexpected skips and failures. Recheck affected cells
@@ -87,21 +93,27 @@ after an execution error is terminal and excluded from pick-up.
 
 ## 3. Review release notes and sign off
 
-- [ ] **REL-08** Document at-least-once execution, possible overlapping steps after
+- [x] **REL-08** Document at-least-once execution, possible overlapping steps after
   membership loss, and the need for idempotent external effects. Explain
   that fencing can reject a stale save but cannot undo an external request.
-  Drafted in the README, for review.
-- [ ] **REL-09** Document adaptive pick-up as opt-in, the peer membership assumptions,
+  The [README](../README.md) covers cleanup timing and choosing a replay-safe key
+  for each intended external effect.
+- [x] **REL-09** Document adaptive pick-up as opt-in, the peer membership assumptions,
   and the behavior of non-voters and executors serving different Flow types.
-  Already covered in the README and pickup-tuning. Added: failure handling (A, C, E, C1a) and
-  the F90 limitation. For review.
-- [ ] **REL-10** Check defaults and upgrade requirements against the shipped code,
+  Reviewed the README and [pick-up guide](pickup-tuning.md#using-adaptive-pick-up),
+  including failure handling, expiry requests and the F90 limitation.
+- [x] **REL-10** Check defaults and upgrade requirements against the shipped code,
   including checkpoint optimizations, multi-statement query support and
   the required F-Locker resource index.
-  Defaults checked against the code. Added the README's database requirements: multi-statement
-  queries, the two indexes the queries name, foreign key checks. For review.
+  Verified both checkpoint defaults, multi-statement queries, the forced indexes
+  `idx_resource_lock` and `idx_status_type_due`, and the foreign key requirements.
 - [ ] **REL-11** Review outstanding risks and test evidence. Record the release decision
   and the approved revisions.
+  - **MariaDB test risk for review.** In REL-05, `bothCleanupsOfANodeReleaseItOnce`
+    timed out closing the pool. If `awaitLockWait()` failed before the test released
+    the held commit, the close timeout could have masked that failure. The MariaDB
+    log does not confirm the original cause. The test passed in all eight final
+    configurations, including the fresh MariaDB cache-on rerun. See POST-05.
 
 ## Deferred beyond this release
 
@@ -111,3 +123,4 @@ Track these separately in the [follow-up backlog](transaction-fixes.md#rare-path
 - [ ] **POST-02** Explicit acquisition groups.
 - [ ] **POST-03** UDP notifications, peer discovery and cross-process gossip.
 - [ ] **POST-04** Cleanup lock ordering and deadlock avoidance.
+- [ ] **POST-05** Preserve the original cleanup-test failure when pool closure also fails.
