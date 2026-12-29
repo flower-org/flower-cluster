@@ -38,11 +38,15 @@ after an execution error is terminal and excluded from pick-up.
 - [x] **REL-03a** Validate C at scale: matched healthy runs against 100 and 200
   invalid records. [Done](rel-01-design.md#rel-03a-invalid-records-at-scale-28-december-2026):
   C works. A startup delay with 200 invalid records is kept as a regression benchmark.
-- [ ] **REL-03b** [Per-Flow deferral](per-flow-deferral-design.md): design and option 4
-  approved, implemented with unit tests. Awaiting Codex's code review.
-- [ ] **REL-03c** Rerun REL-02's database tests, the refused-insert one now asserting,
-  REL-03's 50- and 90-failing pairs, REL-03a's 200 invalid records, and a sustained
-  acquisition outage. Then the user's final approval of option 4.
+- [x] **REL-03b** [Per-Flow deferral](per-flow-deferral-design.md) and option 4: reviewed,
+  implemented, committed in `24defdd` with the REL-03c test corrections.
+- [x] **REL-03c** Measured on the workstation and big50: the retry storm and stalls are gone,
+  I200 improved, but F90 lost about a quarter of its healthy throughput to contention.
+  [Analysis](rel-03c-analysis.md).
+- [ ] **REL-03d** P1, P3, P4 and P5 implemented with regression tests. Awaiting Codex's
+  review and the integration matrix on big50.
+- [ ] **REL-03e** C1: size batches from eligible rows; measure F90 on big50. C2 only after
+  C1's results.
 
 ## 2. Validate the release candidate
 

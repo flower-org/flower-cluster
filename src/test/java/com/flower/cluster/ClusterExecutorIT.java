@@ -2895,13 +2895,13 @@ public class ClusterExecutorIT {
   }
 
   /**
-   * The sparse-polling limitation, kept visible (REL-03c, P3): a Flow deferred after two failures, on a short page,
-   * ends the round, and its deferral's expiry schedules nothing. With a 5-minute poll, it's left untried after the
-   * deferral is over and the fault gone, until the next request. If P3 is approved, this test changes with it.
+   * P3, sparse polling: a Flow deferred after two failures, on a short page, ends the round; the deferral's expiry
+   * schedules a round, so with a 5-minute poll and no request, the Flow is tried again once its deferral is over, not
+   * before, and runs. Before P3, it waited for the next poll or request (REL-03c).
    */
   @Test
   @Timeout(60)
-  void aSparsePollLeavesADeferredFlowUntilTheNextRequest() throws Exception {
+  void aSparsePollStillRetriesADeferredFlowAtItsExpiry() throws Exception {
     AcquisitionFaults faults = new AcquisitionFaults(0);
     faults.failNext(PICK_UP, 2);
     TimedPickUp seen = new TimedPickUp();
@@ -2909,21 +2909,88 @@ public class ClusterExecutorIT {
     long[] ids = rel02Ids(1);
     String flowId = loadFlow(ids[0]);
     worker.requestPickUp();
-    awaitTrue(() -> !seen.of(ClusterObserver.FlowDeferral.class).isEmpty(), "deferred after two failures");
-    awaitTrue(
-        () -> seen.of(ClusterObserver.PickUpRound.class).stream().anyMatch(r -> r.candidatesRead() > 0),
-        "the round ended");
-    assertEquals(2, seen.attemptsOf(flowId).size());
-    assertEquals(2, faults.injected.get(), "the fault is over");
+    awaitTrue(() -> ranOnce(ids[0]), "ran once its deferral was over, without a request");
 
-    // Its 2 s deferral, and as long again
-    Thread.sleep(4_000);
-    assertEquals(2, seen.attemptsOf(flowId).size(), "tried again without a poll or a request");
-    assertFalse(ranOnce(ids[0]));
+    List<TimedPickUp.Seen> attempts = seen.attemptsOf(flowId);
+    assertEquals(3, attempts.size(), attempts.toString());
+    assertEquals(2, faults.injected.get());
+    assertEquals(1, seen.of(ClusterObserver.FlowDeferral.class).size());
+    long retried = attempts.get(2).at() - attempts.get(1).at();
+    assertTrue(
+        retried >= TimeUnit.MILLISECONDS.toNanos(1_900),
+        "tried again " + TimeUnit.NANOSECONDS.toMillis(retried) + " ms after its second failure");
+    // Not the poll's: a request at the expiry
+    assertTrue(retried < TimeUnit.SECONDS.toNanos(30), TimeUnit.NANOSECONDS.toMillis(retried) + " ms");
+  }
 
-    worker.requestPickUp();
-    awaitTrue(() -> ranOnce(ids[0]), "ran once requested");
-    assertEquals(3, seen.attemptsOf(flowId).size());
+  /**
+   * P4: a row lock held elsewhere, with acquisitions' lock wait at 11 s, longer than the 10 s a streak lasts without a
+   * failure. The second failure still continues the streak, measured to its attempt's start, and defers the Flow.
+   * Once the lock is released, the Flow runs once.
+   */
+  @Test
+  @Timeout(150)
+  void failuresSlowerThanTheStreakExpiryStillDefer() throws Exception {
+    String flowId = releasedFlow(200);
+    long flowKey = flowKey(flowId);
+    ClusterItFlow.B_RUNS.set(0);
+    awaitDue(List.of(flowId));
+    SqlConnection holder = await(pool.getConnection());
+    TimedPickUp seen = new TimedPickUp();
+    ClusterExecutor worker = null;
+    Throwable failed = null;
+    try {
+      await(holder.query("BEGIN").execute());
+      await(
+          holder
+              .preparedQuery(TABLES.render("SELECT resource_id FROM {flocker_resource} WHERE resource_id = ? FOR UPDATE"))
+              .execute(Tuple.of(flowKey)));
+      AcquisitionFaults lockWaits = new AcquisitionFaults(11);
+      worker =
+          startedWith(
+              seen.observing(configured(lockWaits.wrap(ownPool()), "rel02-slow"))
+                  .pollInterval(Duration.ofSeconds(1))
+                  .adaptivePickUp((id, members) -> new PickUpPeers.Position(0, 1)));
+      worker.requestPickUp();
+      // Two lock waits of 11 s
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+      while (seen.of(ClusterObserver.FlowDeferral.class).isEmpty()) {
+        assertTrue(System.nanoTime() < deadline, "not deferred: " + seen.attemptsOf(flowId).size() + " attempts");
+        Thread.sleep(100);
+      }
+      List<TimedPickUp.Seen> attempts = seen.attemptsOf(flowId);
+      assertEquals(2, attempts.size(), attempts.toString());
+      for (TimedPickUp.Seen attempt : attempts) {
+        ClusterObserver.Acquisition acquisition = (ClusterObserver.Acquisition) attempt.event();
+        assertEquals(ClusterObserver.Acquisition.FailureClass.INFRASTRUCTURE, acquisition.failureClass());
+        assertTrue(hasMySqlError(Objects.requireNonNull(acquisition.failure()), 1205), String.valueOf(acquisition));
+      }
+      assertTrue(
+          attempts.get(1).at() - attempts.get(0).at() > TimeUnit.SECONDS.toNanos(10),
+          "the failures weren't more than 10 s apart");
+      assertEquals(2, seen.of(ClusterObserver.FlowDeferral.class).get(0).failures());
+    } catch (Throwable e) {
+      failed = e;
+    }
+    try {
+      await(holder.query("ROLLBACK").execute());
+      await(holder.close());
+    } catch (Exception e) {
+      if (failed == null) {
+        failed = e;
+      } else {
+        failed.addSuppressed(e);
+      }
+    }
+    if (failed instanceof Exception e) {
+      throw e;
+    }
+    if (failed instanceof Error e) {
+      throw e;
+    }
+    ClusterExecutor resumed = Objects.requireNonNull(worker);
+    awaitTrue(() -> status(resumed, flowId) == FlowStatus.FINISHED, "finished once the lock was released");
+    assertEquals(1, ClusterItFlow.B_RUNS.get(), "step b");
   }
 
   /** A page of invalid records ahead of the healthy Flows: each tried once, then skipped, and the Flows run. */

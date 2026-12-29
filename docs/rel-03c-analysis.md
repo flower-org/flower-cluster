@@ -130,7 +130,52 @@ No production behaviour changed.
 - **Docs:** `FlowDeferral` no longer splits `PickUpBackoff` from its javadoc. `RoundCandidates`' javadoc and the public `adaptivePickUp` javadoc describe deferral, and that expiry schedules nothing.
 - **Skipped-row counters, benchmark-only:** a package-private `skippedRows()` by reason (C, E, reserved or run here), reported per executor in the benchmark. No observer API change. After Codex's review, counting is off unless the package-private `Builder.countSkippedRows()` turns it on, which only the benchmark does. Production pick-up pays one null check per skipped row.
 
-## 9. Suggested order
+## 9. Step 2: P1, P3, P4 and P5, implemented 28 December 2026
+
+Approved with Codex's conditions. Committed baseline: `24defdd`.
+
+| | As implemented | Codex's condition |
+|---|---|---|
+| **P1** | A batch that wins clears the round's set of E-deferred Flows (`RoundCandidates.failing`). C's set and the deferrals themselves stay: a Flow is tried again only once its own deferral is over. | Only E's round skips; C kept. With no win, the round still skips what it deferred and passes the page. |
+| **P3** | When a round that skipped E-deferred Flows ends, one task is scheduled on the executor's timer at the earliest expiry + 1 ms, and it requests a pick-up. It runs only if none is pending, and is checked against the membership instance when it fires. A membership loss (`cancelFailureWait`) and shutdown cancel it. | One per executor; requests coalesced by `requestPickUp`; cancelled at shutdown and loss. No busy loop: a later deferral expires after the pending one, and a Flow that keeps failing is re-deferred at once, so it's one round per deferral. |
+| **P4** | A streak goes on if the attempt *started* within 10 s of the last failure, however long the attempt took. An attempt in flight marks its streak, and a purge skips marked streaks. CONFLICT, OUTCOME_UNKNOWN and LOCK_GONE clear the mark. | In-flight history survives cleanup; failures longer than 10 s tested. |
+| **P5** | A batch that wins resets the restore's baseline to 0 and clears both failure flags. | Both reset; the regression test is enabled. |
+
+**Codex's P3 findings, corrected 28 December 2026.** All were confirmed in the code. No new timing value.
+1. *A burst of reads.* The wake-up took the earliest of all deferrals, expired ones included. An expired deferral whose Flow is no longer read here, e.g. as another executor took it, made every wake-up immediate while another Flow stayed deferred. The first fix's regression test reads **120 times in 300 ms** on the code without it.
+2. *A lost node's round taking the slot.* A round still running when its node was lost could schedule a wake-up at its end that blocked the new node's. Now a wake-up is scheduled only for the current node, checked under the same lock the loss's cancel takes, so either the check sees the loss or the cancel sees the wake-up. A wake-up pending for another instance is replaced, and a stale timer that fires finds itself no longer the pending one and does nothing.
+3. *Staggered expiries.* The first fix for 1 forgot expired deferrals and waited for the earliest one still to come. A Flow whose deferral expired while the round still skipped it then waited for a later Flow's expiry.
+
+As corrected, the wake-up looks only at **the Flows this round skipped as E deferred them**:
+- if one of them is eligible at the round's end, one round follows at once;
+- otherwise, the wake-up comes at the earliest of their expiries;
+- a deferral whose Flow this round didn't read doesn't count, expired or not.
+
+A prompt round can't repeat: it starts with no round skips, so it *tries* the eligible Flows. If one fails again, it's deferred again at once with a fresh expiry. One wake-up is pending per executor, and one that would come earlier replaces it.
+
+Tests, each failing on the code before its fix:
+- `anExpiredDeferralOfAFlowGoneDoesntHurryTheWakeUp` (1), one read;
+- `aRoundEndingAfterItsNodeWasLostLeavesTheWakeUpToTheNewOne` (2);
+- `aFlowWhoseDeferralExpiredDuringTheRoundIsTriedPromptly` (3): one read, flow-1 tried before flow-2's expiry, then flow-2 at its own.
+
+**To measure (Codex, non-blocking):** a round's set of Flows skipped as E deferred them lasts until the round ends. It's bounded by what E has deferred, but its size should be measured in the sustained-outage benchmark, with a larger backlog on big50.
+
+**The number of wake-up rounds:** no per-batch bound is claimed. Failures within a batch end at different times, as Codex noted. Each wake-up round comes at the expiry of a Flow a round skipped, so there are at most as many as distinct expiries among the Flows that rounds skip, with no busy loop. Coalescing them would need a new delay, so it's left unless measurements call for it.
+
+Tests (`PickUpFailuresTest`), each checked by breaking its change:
+
+| Change | Tests | Fails without it |
+|---|---|---|
+| P1 | `aWinLetsTheRoundRetryFlowsWhoseDeferralIsOver`, `withoutAWinTheRoundStillSkipsWhatItDeferred` | the first |
+| P3 | `aDeferralsExpiryStartsARound`, `expiryRoundsComeOncePerDeferral`, `aShutdownCancelsTheExpiryRound`, `aMembershipLossCancelsTheExpiryRound` | all four; without the cancel at loss, the last |
+| P4 | `aSlowFailureContinuesTheStreak`, `aPurgeKeepsTheStreakOfAnAttemptInFlight` (expiry scaled to 100 ms, failures of 200 ms) | both; without the purge guard, the second |
+| P5 | `aWinAtThePageStartsTheRestoreOver` (now enabled), `aWinAtThePageForgetsTheFailuresBeforeIt` (the veto) | both |
+
+Integration tests (`ClusterExecutorIT`), for big50:
+- `aSparsePollLeavesADeferredFlowUntilTheNextRequest` becomes **`aSparsePollStillRetriesADeferredFlowAtItsExpiry`**: with a 5-minute poll and no request, the Flow is tried again at least 1.9 s after its second failure, and runs.
+- New **`failuresSlowerThanTheStreakExpiryStillDefer`**: a held row lock, with acquisitions' `innodb_lock_wait_timeout` at 11 s. Two failures more than 10 s apart still defer the Flow, and it runs once the lock is released. It takes about 25 s.
+
+## 10. Suggested order
 
 1. **Fixtures (§3), P6 and the new unit tests.** No production change; the integration matrix comes back.
 2. **P1, P5, P4 and P3(a)**, once you approve them: small, each with its own unit test.

@@ -257,6 +257,17 @@ public final class ClusterExecutor {
   private final Map<String, FailureStreak> failureStreaks = new ConcurrentHashMap<>();
   /** Per-Flow deferral: the Flows pick-up skips here until the {@link System#nanoTime()} given. */
   private final Map<String, Long> failingUntil = new ConcurrentHashMap<>();
+  /**
+   * P3: the one pending round at the earliest E deferral's expiry, after a round skipped deferred Flows; null if
+   * none. Guarded by {@link #expiryWakeLock}.
+   */
+  @Nullable private ScheduledFuture<?> expiryWake;
+  /** The membership instance {@link #expiryWake} is for. Guarded by {@link #expiryWakeLock}. */
+  @Nullable private Node expiryWakeNode;
+  /** When {@link #expiryWake} fires, in {@link System#nanoTime()}. Guarded by {@link #expiryWakeLock}. */
+  private long expiryWakeAt;
+
+  private final Object expiryWakeLock = new Object();
   /** When {@link #purgeFailing} last ran, in {@link System#nanoTime()}. */
   private final AtomicLong lastFailingPurge = new AtomicLong(System.nanoTime());
   /** For tests and the benchmark: per-Flow deferrals so far, and the most the two maps held at once. */
@@ -1109,8 +1120,24 @@ public final class ClusterExecutor {
     }
   }
 
-  /** A Flow's consecutive failures here (per-Flow deferral), and the {@link System#nanoTime()} of the last. */
-  record FailureStreak(int failures, long lastNanos) {}
+  /**
+   * A Flow's consecutive failures here (per-Flow deferral), and the {@link System#nanoTime()} of the last. While an
+   * attempt is in flight ({@code attempting}), {@code attemptNanos} is when it started: the streak goes on if that
+   * was within the expiry of the last failure, however long the attempt takes to fail (P4), and isn't purged.
+   */
+  record FailureStreak(int failures, long lastNanos, boolean attempting, long attemptNanos) {
+    FailureStreak(int failures, long lastNanos) {
+      this(failures, lastNanos, false, 0);
+    }
+
+    FailureStreak attempting(long startNanos) {
+      return new FailureStreak(failures, lastNanos, true, startNanos);
+    }
+
+    FailureStreak settled() {
+      return attempting ? new FailureStreak(failures, lastNanos) : this;
+    }
+  }
 
   /** Why adaptive pick-up skips a candidate without trying it. */
   enum Skip {
@@ -1211,6 +1238,7 @@ public final class ClusterExecutor {
    */
   void cancelFailureWait() {
     failureBackoff.set(null);
+    cancelExpiryWake();
     Runnable pending = pendingFailureWait.getAndSet(null);
     if (pending != null && pendingRetries.remove(pending)) {
       pending.run();
@@ -1342,10 +1370,11 @@ public final class ClusterExecutor {
               }
               Reservations.Reservation reservation = skip == null ? reservations.tryReserve(flowId) : null;
               if (reservation == null) {
-                candidates.skipped(skip == null ? Skip.HERE : skip);
+                candidates.skipped(flowId, skip == null ? Skip.HERE : skip);
                 return null;
               }
               candidates.attempted(row);
+              attemptStarting(flowId);
               if (round != null) {
                 round.reserved++;
               }
@@ -1356,6 +1385,9 @@ public final class ClusterExecutor {
             done -> {
               candidates.settleFailures();
               candidates.endBatch();
+              if (!candidates.skippedFailing().isEmpty()) {
+                wakeAtExpiry(current, candidates.skippedFailing());
+              }
             })
         .map(
             capacityFull -> {
@@ -1398,8 +1430,9 @@ public final class ClusterExecutor {
    * one whose acquisitions failed here twice in a row (per-Flow deferral): both also while the round's reads still
    * have them, so a page of them is passed whatever the waits. Moving past a page that only invalid records failed on,
    * every row skipped as such, sets A's count back to what it was as the round reached the page ({@link #movedOn}).
-   * A deferral's expiry schedules nothing: a round that ended as every row was skipped leaves the Flows to the next
-   * poll or request.
+   * A round that skipped Flows E deferred schedules one at the earliest expiry (P3), so they don't wait for the poll.
+   * A win clears the round's own skips of them (P1): once acquisitions work, they're eligible again as their deferral
+   * ends, however long the round.
    *
    * <p>Used by one thread at a time, as {@link AcquisitionWindow} does.
    */
@@ -1454,7 +1487,10 @@ public final class ClusterExecutor {
      * thread.
      */
     private final Set<String> invalid = ConcurrentHashMap.newKeySet();
-    /** Adaptive: as {@link #invalid}, the Flows this round deferred as their acquisitions kept failing. */
+    /**
+     * Adaptive: as {@link #invalid}, the Flows this round deferred as their acquisitions kept failing; but forgotten
+     * at a win (P1), so a long round doesn't keep them skipped past their deferral once acquisitions work.
+     */
     private final Set<String> failing = ConcurrentHashMap.newKeySet();
     /** Adaptive: {@link #invalidAcquisitions} as the batch was read. */
     private long invalidAtRead;
@@ -1468,6 +1504,11 @@ public final class ClusterExecutor {
     private int skippedUnusable;
     /** Adaptive: the last read had a row skipped for another reason. */
     private boolean skippedOther;
+    /**
+     * Adaptive: the Flows this round skipped as E deferred them: its end schedules a round for them (P3). At most what
+     * E deferred, as the deferral map and the round's own set hold it.
+     */
+    private final Set<String> skippedFailing = new HashSet<>();
 
     RoundCandidates(@Nullable RoundTracking round, Node owner, BooleanSupplier stopped) {
       this.owner = owner;
@@ -1497,6 +1538,15 @@ public final class ClusterExecutor {
       boolean failed = failures > 0;
       if (!won && !failed) {
         return 0;
+      }
+      if (won) {
+        // P5: what a restore takes away starts over here, as A's count does
+        failingAtCursor = 0;
+        invalidAtCursor = false;
+        otherFailuresAtCursor = false;
+        // P1: acquisitions work, so the Flows E deferred are eligible again once their own deferral is over; while
+        // nothing wins, the round keeps skipping them, so a page of them is passed whatever the waits
+        failing.clear();
       }
       if (!won) {
         long invalidFailures = invalidAcquisitions.get() - invalidAtRead;
@@ -1674,7 +1724,7 @@ public final class ClusterExecutor {
     }
 
     /** A row of the last read was skipped, for {@code why}. */
-    void skipped(Skip why) {
+    void skipped(String flowId, Skip why) {
       if (skippedRows != null) {
         skippedRows.incrementAndGet(why.ordinal());
       }
@@ -1682,7 +1732,15 @@ public final class ClusterExecutor {
         skippedUnusable++;
       } else {
         skippedOther = true;
+        if (why == Skip.FAILING) {
+          skippedFailing.add(flowId);
+        }
       }
+    }
+
+    /** The Flows this round skipped as E deferred them. */
+    Set<String> skippedFailing() {
+      return skippedFailing;
     }
 
     /** The round reached its cursor: the first page, or the next. */
@@ -2219,25 +2277,38 @@ public final class ClusterExecutor {
     switch (outcome) {
       case ACQUIRED, TAKEN_BY_ANOTHER, NOT_RUNNING -> failureStreaks.remove(flowId);
       case FAILED -> failedHere(flowId, Objects.requireNonNull(failureClass), candidates);
-      case CONFLICT, OUTCOME_UNKNOWN, LOCK_GONE -> {}
+      case CONFLICT, OUTCOME_UNKNOWN, LOCK_GONE -> failureStreaks.computeIfPresent(flowId, (id, s) -> s.settled());
+    }
+  }
+
+  /** P4: an attempt on {@code flowId} starts: its streak, if it has one, is in flight until the attempt ends. */
+  private void attemptStarting(String flowId) {
+    if (!failureStreaks.isEmpty()) {
+      long now = System.nanoTime();
+      failureStreaks.computeIfPresent(flowId, (id, s) -> s.attempting(now));
     }
   }
 
   /**
    * Per-Flow deferral: {@code flowId}'s acquisition failed here, as {@code failureClass}. A streak that's been quiet for
-   * {@link Builder#FAILURE_STREAK_EXPIRY} starts over. From its {@link #FAILURES_TO_DEFER}th failure in a row, the Flow
+   * {@link Builder#FAILURE_STREAK_EXPIRY} when this attempt started starts over. From its {@link #FAILURES_TO_DEFER}th failure in a row, the Flow
    * is skipped here for {@link Builder#FAILING_DEFERRAL}; the streak outlives the deferral, so once it expires, the
    * next failure defers the Flow again.
    */
   private void failedHere(
       String flowId, ClusterObserver.Acquisition.FailureClass failureClass, @Nullable RoundCandidates candidates) {
     long now = System.nanoTime();
+    // P4: measured to this attempt's start, so a failure that takes longer than the expiry doesn't start it over
     FailureStreak streak =
         failureStreaks.compute(
             flowId,
             (id, last) ->
                 new FailureStreak(
-                    last == null || now - last.lastNanos() > streakExpiryNanos ? 1 : last.failures() + 1, now));
+                    last == null
+                            || (last.attempting() ? last.attemptNanos() : now) - last.lastNanos() > streakExpiryNanos
+                        ? 1
+                        : last.failures() + 1,
+                    now));
     peakFailureStreaks.accumulateAndGet(failureStreaks.size(), Math::max);
     if (streak.failures() < FAILURES_TO_DEFER || failingDeferralNanos == 0) {
       return;
@@ -2258,6 +2329,88 @@ public final class ClusterExecutor {
   }
 
   /**
+   * P3: a round skipped Flows E deferred, {@code skipped}, and ended. A deferral's expiry makes its Flow eligible, but
+   * starts nothing, so with a long poll interval it would wait for the poll: requests a round for them instead. At
+   * once if one of them is eligible already, as its deferral expired while the round still skipped it; otherwise at
+   * the earliest of their expiries. Only the round's own: a deferral whose Flow isn't read here any more, e.g. as
+   * another executor took it, doesn't count, expired or not. The round requested skips none of those eligible, so
+   * they're tried, and deferred again at once if they fail again: no burst of rounds.
+   *
+   * <p>One pending at a time: one that would come earlier replaces it, and the round it starts schedules the next.
+   * Only for {@code current} while it's the node: a round that ends after its membership was lost schedules nothing,
+   * and a wake-up pending for another instance is replaced. Cancelled by a loss and at shutdown ({@link
+   * #cancelExpiryWake}).
+   */
+  private void wakeAtExpiry(Node current, Set<String> skipped) {
+    long now = System.nanoTime();
+    long earliest = Long.MAX_VALUE;
+    for (String flowId : skipped) {
+      Long until = failingUntil.get(flowId);
+      if (until == null || now - until >= 0) {
+        earliest = 0;
+        break;
+      }
+      earliest = Math.min(earliest, until - now);
+    }
+    // One more millisecond, so the deferral is over when the round reads
+    long delayMillis = MILLIS.convert(earliest, TimeUnit.NANOSECONDS) + 1;
+    synchronized (expiryWakeLock) {
+      // Under the lock: a loss clears the node, then cancels under it, so either this sees it, or the cancel sees this
+      if (reservations.isClosed() || !current.equals(requestedAs.get())) {
+        return;
+      }
+      long at = now + MILLIS.toNanos(delayMillis);
+      if (expiryWake != null) {
+        if (current.equals(expiryWakeNode) && expiryWakeAt - at <= 0) {
+          return;
+        }
+        expiryWake.cancel(false);
+        expiryWake = null;
+      }
+      try {
+        ScheduledFuture<?>[] self = new ScheduledFuture<?>[1];
+        Runnable wake =
+            () -> {
+              synchronized (expiryWakeLock) {
+                if (expiryWake != self[0]) {
+                  return;
+                }
+                expiryWake = null;
+                expiryWakeNode = null;
+              }
+              if (current.equals(requestedAs.get()) && !reservations.isClosed()) {
+                requestPickUp();
+              }
+            };
+        self[0] = timer.schedule(wake, delayMillis, MILLIS);
+        expiryWake = self[0];
+        expiryWakeNode = current;
+        expiryWakeAt = at;
+      } catch (RejectedExecutionException e) {
+        // Shut down
+      }
+    }
+  }
+
+  /** Cancels the pending round at a deferral's expiry: at a membership loss, and at shutdown. */
+  private void cancelExpiryWake() {
+    synchronized (expiryWakeLock) {
+      if (expiryWake != null) {
+        expiryWake.cancel(false);
+        expiryWake = null;
+        expiryWakeNode = null;
+      }
+    }
+  }
+
+  /** For tests: whether a round at a deferral's expiry is pending. */
+  boolean expiryWakePending() {
+    synchronized (expiryWakeLock) {
+      return expiryWake != null;
+    }
+  }
+
+  /**
    * Per-Flow deferral: forgets expired deferrals, and streaks quiet for {@link Builder#FAILURE_STREAK_EXPIRY} whose
    * Flow isn't deferred, also of Flows not read here again. At reads, at most once per {@link
    * Builder#FAILING_PURGE_INTERVAL} ({@code whenDue}); and at each sweep.
@@ -2272,9 +2425,13 @@ public final class ClusterExecutor {
       return;
     }
     failingUntil.values().removeIf(until -> now - until >= 0);
+    // Not a streak whose attempt is in flight (P4): its failure would start it over
     failureStreaks
         .entrySet()
-        .removeIf(e -> now - e.getValue().lastNanos() > streakExpiryNanos && !failingUntil.containsKey(e.getKey()));
+        .removeIf(
+            e -> !e.getValue().attempting()
+                && now - e.getValue().lastNanos() > streakExpiryNanos
+                && !failingUntil.containsKey(e.getKey()));
   }
 
   /**
@@ -2471,6 +2628,7 @@ public final class ClusterExecutor {
     } catch (RuntimeException e) {
       log(Level.WARNING, "Draining failed; closing the node", e);
     }
+    cancelExpiryWake();
     timer.shutdownNow();
     giveUpPendingRetries();
     EphemeralNode ephemeral;
@@ -2816,8 +2974,8 @@ public final class ClusterExecutor {
      * on how many are tried from one cursor. A read with nothing to attempt, none there or every one skipped here, is
      * followed by the page after it, or ends the round. It also ends once capacity is full. Batches that keep failing
      * keep the round reading, one query a batch, waiting from the second failing batch in a row: from 10 ms, doubling,
-     * up to the poll interval or a second. A deferral's expiry schedules no pick-up: the next poll or request tries
-     * the Flow again, so with a long poll interval, recovery waits for it.
+     * up to the poll interval or a second. A round that skipped deferred Flows schedules one at the earliest expiry,
+     * so recovery doesn't wait for a long poll interval.
      */
     public Builder adaptivePickUp(PickUpPeers peers, double offset) {
       if (!Double.isFinite(offset) || offset >= 1) {

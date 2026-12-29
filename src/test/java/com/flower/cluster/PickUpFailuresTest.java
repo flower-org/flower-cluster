@@ -33,7 +33,6 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -624,6 +623,340 @@ class PickUpFailuresTest {
         observer.of(ClusterObserver.FlowDeferral.class));
   }
 
+  /**
+   * P1: once something is won, the round no longer keeps skipping the Flows E deferred: those whose deferral is over
+   * are tried again in the same round. Here, deferred for 100 ms, while the round goes on winning Flows behind them.
+   */
+  @Test
+  void aWinLetsTheRoundRetryFlowsWhoseDeferralIsOver() {
+    database.candidates = keys(1, 30);
+    ClusterExecutor executor =
+        start(
+            adaptive(9, new PickUpPeers.Position(0, 3))
+                .perFlowDeferral(Duration.ofMillis(100), Duration.ofSeconds(10), Duration.ofSeconds(1)));
+    runFailing(
+        executor,
+        flowId -> {
+          long key = key(flowId);
+          if (key <= 3) {
+            return infrastructure(flowId);
+          }
+          if (key == 10) {
+            sleep(150);
+          }
+          recordWin(executor);
+          return null;
+        });
+    assertEquals(1, executor.pickUpRounds());
+    // Without P1, each twice, as the round skipped them to its end
+    long tries = attempts("flow-1") + attempts("flow-2") + attempts("flow-3");
+    assertTrue(tries > 6, "not tried again after a win: " + tries + " attempts");
+  }
+
+  /**
+   * P1 keeps the walk without wins: nothing won, so the round still skips the Flows it deferred though their
+   * deferral is over, and passes the page. Each is tried twice.
+   */
+  @Test
+  void withoutAWinTheRoundStillSkipsWhatItDeferred() {
+    database.candidates(18, i -> DUE.plusSeconds(i));
+    ClusterExecutor executor =
+        start(
+            adaptive(9, new PickUpPeers.Position(0, 3))
+                .perFlowDeferral(Duration.ofMillis(1), Duration.ofSeconds(10), Duration.ofSeconds(1)));
+    runFailing(executor, flowId -> key(flowId) <= 9 ? infrastructure(flowId) : null);
+    for (int key = 1; key <= 9; key++) {
+      assertEquals(2, attempts("flow-" + key), "flow-" + key);
+    }
+    assertTrue(database.pages.contains("after 9"), database.pages.toString());
+  }
+
+  /**
+   * P4: a failure that takes longer than the streak's expiry doesn't start it over: measured to the attempt's start.
+   * Expiry 100 ms, each failure 200 ms: deferred at the second, as with fast ones.
+   */
+  @Test
+  void aSlowFailureContinuesTheStreak() {
+    database.candidates(1, i -> DUE);
+    ClusterExecutor executor =
+        start(
+            adaptive(3, new PickUpPeers.Position(0, 1))
+                .perFlowDeferral(Duration.ofSeconds(2), Duration.ofMillis(100), Duration.ofHours(1)));
+    runFailing(
+        executor,
+        flowId -> {
+          sleep(200);
+          return infrastructure(flowId);
+        });
+    assertEquals(2, acquisitions().size());
+    assertEquals(
+        List.of(new ClusterObserver.FlowDeferral("flow-1", 2, Duration.ofSeconds(2), FailureClass.INFRASTRUCTURE)),
+        observer.of(ClusterObserver.FlowDeferral.class));
+  }
+
+  /** P4: a purge while an attempt is in flight keeps its streak, though the last failure is older than the expiry. */
+  @Test
+  void aPurgeKeepsTheStreakOfAnAttemptInFlight() {
+    database.candidates(1, i -> DUE);
+    ClusterExecutor executor =
+        start(
+            adaptive(3, new PickUpPeers.Position(0, 1))
+                .perFlowDeferral(Duration.ofSeconds(2), Duration.ofMillis(100), Duration.ofHours(1)));
+    int[] attempt = {0};
+    runFailing(
+        executor,
+        flowId -> {
+          if (++attempt[0] == 2) {
+            sleep(200);
+            executor.sweep();
+            assertEquals(1, executor.failureStreaks(), "purged while its attempt was in flight");
+          }
+          return infrastructure(flowId);
+        });
+    assertEquals(2, acquisitions().size());
+    assertEquals(1, observer.of(ClusterObserver.FlowDeferral.class).size());
+    // Once it's settled and stale, a purge takes it, as before
+    sleep(150);
+    executor.sweep();
+    assertEquals(1, executor.failureStreaks(), "deferred: kept while its deferral lasts");
+  }
+
+  /**
+   * P3: a round that skipped deferred Flows schedules one at the earliest expiry, so the Flow is tried again without a
+   * poll or a request, and not before its deferral is over.
+   */
+  @Test
+  void aDeferralsExpiryStartsARound() {
+    database.candidates(1, i -> DUE);
+    timeReads();
+    ClusterExecutor executor =
+        start(
+            adaptive(3, new PickUpPeers.Position(0, 1))
+                .perFlowDeferral(Duration.ofMillis(300), Duration.ofSeconds(10), Duration.ofSeconds(1)));
+    executor.requestedAs(() -> NODE);
+    long[] deferredAt = {0};
+    int[] attempt = {0};
+    runFailing(
+        executor,
+        flowId -> {
+          if (++attempt[0] == 2) {
+            deferredAt[0] = System.nanoTime();
+          }
+          return infrastructure(flowId);
+        });
+    assertTrue(executor.expiryWakePending());
+    // Another round skipping it meanwhile schedules no second one
+    long reads = database.pages.size();
+    executor.pickUp(() -> NODE);
+    assertEquals(reads + 1, database.pages.size());
+    assertEquals(2, executor.pickUpRounds());
+
+    await(() -> database.checkouts.size() == 1, "tried again at the expiry");
+    long readAt = readTimes.get(readTimes.size() - 1);
+    assertTrue(
+        readAt - deferredAt[0] >= TimeUnit.MILLISECONDS.toNanos(300),
+        "read " + TimeUnit.NANOSECONDS.toMillis(readAt - deferredAt[0]) + " ms after the deferral");
+    database.failAcquisition(0, PickUpFailuresTest::infrastructure);
+    awaitRounds(executor, 3);
+    assertEquals(3, acquisitions().size());
+  }
+
+  /** P3 without a busy loop: a Flow that keeps failing is tried about once a deferral, one round each. */
+  @Test
+  void expiryRoundsComeOncePerDeferral() {
+    database.candidates(1, i -> DUE);
+    ClusterExecutor executor =
+        start(
+            adaptive(3, new PickUpPeers.Position(0, 1))
+                .perFlowDeferral(Duration.ofMillis(200), Duration.ofSeconds(10), Duration.ofSeconds(1)));
+    executor.requestedAs(() -> NODE);
+    executor.pickUp(() -> NODE);
+    long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1_100);
+    while (System.nanoTime() < end) {
+      if (!database.checkouts.isEmpty()) {
+        database.failAcquisition(0, PickUpFailuresTest::infrastructure);
+      }
+      Thread.onSpinWait();
+    }
+    // The first round's two attempts, then one a deferral: 2 + 1,100 / 200 at most
+    long rounds = executor.pickUpRounds();
+    assertTrue(rounds >= 3 && rounds <= 7, rounds + " rounds");
+    assertTrue(acquisitions().size() <= 2 + 6, acquisitions().size() + " attempts");
+  }
+
+  /**
+   * REL-03d finding 1: flow-1's deferral has expired, but it's no longer read here, as another executor took it, so
+   * nothing forgets it; flow-2 is still deferred. The wake-up waits for flow-2's expiry, rather than coming at once
+   * for flow-1's, again and again, a read each, until a purge.
+   */
+  @Test
+  void anExpiredDeferralOfAFlowGoneDoesntHurryTheWakeUp() throws Exception {
+    timeReads();
+    ClusterExecutor executor =
+        start(
+            adaptive(3, new PickUpPeers.Position(0, 1))
+                // Reads purge only hourly: the expired deferral stays unless the wake-up forgets it
+                .perFlowDeferral(Duration.ofMillis(300), Duration.ofSeconds(10), Duration.ofHours(1)));
+    executor.requestedAs(() -> NODE);
+    database.candidates = keys(1, 1);
+    runFailing(executor, PickUpFailuresTest::infrastructure);
+    // Taken elsewhere: gone from the reads, and its deferral expires meanwhile; its wake-up's round reads nothing
+    database.candidates = List.of();
+    Thread.sleep(450);
+    assertEquals(1, executor.failingDeferred(), "flow-1's expired deferral");
+    database.candidates = keys(2, 2);
+    runFailing(executor, PickUpFailuresTest::infrastructure);
+    long deferred = System.nanoTime();
+    int reads = readTimes.size();
+
+    await(() -> database.checkouts.size() == 1, "flow-2 tried again at its expiry");
+    List<Long> after = List.copyOf(readTimes.subList(reads, readTimes.size()));
+    assertEquals(1, after.size(), "reads before flow-2's expiry: " + after.size());
+    assertTrue(after.get(0) - deferred >= TimeUnit.MILLISECONDS.toNanos(250), "woken before flow-2's expiry");
+    database.candidates = List.of();
+    database.failAcquisition(0, PickUpFailuresTest::infrastructure);
+  }
+
+  /**
+   * REL-03d finding 2: the node is lost while a round runs as it, and replaced. The old round ends after the loss and
+   * schedules nothing, so the new node's round schedules its own wake-up, and the Flow is tried again as the new node
+   * at its expiry.
+   */
+  @Test
+  void aRoundEndingAfterItsNodeWasLostLeavesTheWakeUpToTheNewOne() {
+    database.candidates(1, i -> DUE);
+    ClusterExecutor executor =
+        start(
+            adaptive(3, new PickUpPeers.Position(0, 1))
+                .perFlowDeferral(Duration.ofMillis(300), Duration.ofSeconds(10), Duration.ofSeconds(1)));
+    executor.requestedAs(() -> NODE);
+    int[] attempt = {0};
+    runFailing(
+        executor,
+        flowId -> {
+          if (++attempt[0] == 2) {
+            // Lost and replaced as the round's last batch ends, as onLost and a new instance do
+            executor.requestedAs(() -> NEXT_NODE);
+            executor.cancelFailureWait();
+          }
+          return infrastructure(flowId);
+        });
+    assertFalse(executor.expiryWakePending(), "the lost node's round scheduled a wake-up");
+
+    // The new node's round skips the Flow, and schedules its own
+    executor.pickUp(() -> NEXT_NODE);
+    assertEquals(2, executor.pickUpRounds());
+    assertTrue(executor.expiryWakePending());
+    await(() -> database.checkouts.size() == 1, "tried again as the new node at its expiry");
+    database.candidates = List.of();
+    database.failAcquisition(0, PickUpFailuresTest::infrastructure);
+  }
+
+  /**
+   * REL-03d, staggered expiries: flow-1 and flow-2 are deferred about 200 ms apart, and the round goes on past
+   * flow-1's expiry, still skipping both, without a win, on flow-3, which is lost to other executors and then taken.
+   * As it ends, flow-1 is eligible already: a round follows at once, rather than at flow-2's expiry, and tries it,
+   * with a single read. Then flow-2 is tried at its own expiry.
+   */
+  @Test
+  void aFlowWhoseDeferralExpiredDuringTheRoundIsTriedPromptly() {
+    database.candidates = keys(1, 3);
+    timeReads();
+    ClusterExecutor executor =
+        start(
+            adaptive(3, new PickUpPeers.Position(0, 1))
+                .adaptivePickUp((id, snapshot) -> new PickUpPeers.Position(0, 1), 0)
+                .firstFailureWait(Duration.ZERO)
+                .perFlowDeferral(Duration.ofMillis(300), Duration.ofSeconds(10), Duration.ofSeconds(1)));
+    executor.requestedAs(() -> NODE);
+    long[] deferredAt = new long[3];
+    int[] tries = new int[4];
+    runFailing(
+        executor,
+        flowId -> {
+          int key = (int) key(flowId);
+          int attempt = ++tries[key];
+          if (key == 3) {
+            // Lost to others, staying in the reads, until past flow-1's expiry; then taken
+            if (deferredAt[1] == 0 || System.nanoTime() - deferredAt[1] < TimeUnit.MILLISECONDS.toNanos(350)) {
+              sleep(20);
+              return ClusterExecutor.NotAcquiredException.INSTANCE;
+            }
+            return null;
+          }
+          if (attempt == 2) {
+            if (key == 2) {
+              sleep(200);
+            }
+            deferredAt[key] = System.nanoTime();
+          }
+          return infrastructure(flowId);
+        });
+    long ended = System.nanoTime();
+    assertEquals(2, tries[1]);
+    assertEquals(2, tries[2]);
+    assertTrue(ended - deferredAt[1] >= TimeUnit.MILLISECONDS.toNanos(300), "the round ended before flow-1's expiry");
+    long flow2Expiry = deferredAt[2] + TimeUnit.MILLISECONDS.toNanos(300);
+    assertTrue(ended < flow2Expiry, "the round ended after flow-2's expiry: not the case at issue");
+    int reads = readTimes.size();
+
+    await(() -> database.checkouts.size() == 1, "flow-1 tried again");
+    assertEquals(1, readTimes.size() - reads, "reads before it");
+    long readAt = readTimes.get(readTimes.size() - 1);
+    assertTrue(readAt < flow2Expiry, "waited for flow-2's expiry");
+    List<String> retried = new ArrayList<>();
+    database.failAcquisition(
+        0,
+        flowId -> {
+          retried.add(flowId);
+          return infrastructure(flowId);
+        });
+    assertEquals(List.of("flow-1"), retried);
+
+    await(() -> database.checkouts.size() == 1, "flow-2 tried at its expiry");
+    assertTrue(readTimes.get(readTimes.size() - 1) - flow2Expiry >= 0, "flow-2 tried before its expiry");
+    assertTrue(readTimes.size() - reads <= 3, (readTimes.size() - reads) + " reads");
+    database.candidates = List.of();
+    database.failAcquisition(0, PickUpFailuresTest::infrastructure);
+  }
+
+  @Test
+  void aShutdownCancelsTheExpiryRound() throws Exception {
+    database.candidates(1, i -> DUE);
+    ClusterExecutor executor =
+        start(
+            adaptive(3, new PickUpPeers.Position(0, 1))
+                .perFlowDeferral(Duration.ofMillis(200), Duration.ofSeconds(10), Duration.ofSeconds(1)));
+    executor.requestedAs(() -> NODE);
+    runFailing(executor, PickUpFailuresTest::infrastructure);
+    assertTrue(executor.expiryWakePending());
+    executor.shutdown().get(30, TimeUnit.SECONDS);
+    assertFalse(executor.expiryWakePending());
+    int reads = database.pages.size();
+    Thread.sleep(400);
+    assertEquals(reads, database.pages.size(), "read after the shutdown");
+  }
+
+  /** A membership loss cancels it, as it does a backoff's wait: the next instance's rounds are its own. */
+  @Test
+  void aMembershipLossCancelsTheExpiryRound() throws Exception {
+    database.candidates(1, i -> DUE);
+    ClusterExecutor executor =
+        start(
+            adaptive(3, new PickUpPeers.Position(0, 1))
+                .perFlowDeferral(Duration.ofMillis(200), Duration.ofSeconds(10), Duration.ofSeconds(1)));
+    executor.requestedAs(() -> NODE);
+    runFailing(executor, PickUpFailuresTest::infrastructure);
+    assertTrue(executor.expiryWakePending());
+    // As onLost does
+    executor.requestedAs(() -> null);
+    executor.cancelFailureWait();
+    assertFalse(executor.expiryWakePending());
+    int reads = database.pages.size();
+    Thread.sleep(400);
+    assertEquals(reads, database.pages.size(), "read for a lost node");
+  }
+
   /** An unknown outcome keeps the streak as it is: infrastructure, unknown, infrastructure defers at the third. */
   @Test
   void anUnknownOutcomeKeepsTheStreak() {
@@ -940,15 +1273,12 @@ class PickUpFailuresTest {
   }
 
   /**
-   * REL-03b finding 3, kept as a regression test of P5, disabled until P5 is approved: a win at the page doesn't
-   * start the restore over. The round reaches page one with 4 failing batches from the round before; a Flow there is
-   * won, which starts A's count over; then only invalid records fail. Passing the page should take away only what
-   * they added since the win, leaving none: the restore goes back to the 4 the round arrived with instead, or to as
-   * many as the invalid records' failing batches, whichever is less. Likewise, a failure other than an invalid
-   * record's before the win vetoes the restore after it.
+   * P5, REL-03b finding 3: a win at the page starts the restore over. The round reaches page one with 4 failing
+   * batches from the round before; a Flow there is won, which starts A's count over; then only invalid records fail.
+   * Passing the page takes away what they added since the win, leaving none, rather than going back to the 4 the round
+   * arrived with. Before P5 it was 3 here.
    */
   @Test
-  @Disabled("P5: the restore's baseline doesn't start over at a win; the fix waits for approval")
   void aWinAtThePageStartsTheRestoreOver() throws Exception {
     ClusterExecutor executor =
         start(
@@ -977,6 +1307,38 @@ class PickUpFailuresTest {
     assertTrue(acquisitions().stream().anyMatch(a -> a.flowId().equals("flow-10")));
     assertTrue(maxBefore(counts, 0, "after 19") >= 1, "the invalid records' failing batches: " + counts);
     assertEquals(0, countAt(counts, 0, "after 19"), "restored to what the round arrived with: " + counts);
+  }
+
+  /**
+   * P5, the veto: a failure other than an invalid record's before the win no longer keeps the restore from happening
+   * after it. Flow-10 fails for infrastructure, then is won; then only invalid records fail on the page.
+   */
+  @Test
+  void aWinAtThePageForgetsTheFailuresBeforeIt() {
+    ClusterExecutor executor =
+        start(
+            adaptive(9, new PickUpPeers.Position(0, 3))
+                .pollInterval(Duration.ofMillis(200))
+                .perFlowDeferral(OFF, OFF, OFF));
+    database.candidates = keys(10, 28);
+    List<Integer> counts = countsAtReads(executor);
+    int[] tenth = {0};
+    runFailing(
+        executor,
+        flowId -> {
+          long key = key(flowId);
+          if (key == 10) {
+            if (++tenth[0] == 1) {
+              return infrastructure(flowId);
+            }
+            recordWin(executor);
+            return null;
+          }
+          return key <= 19 ? invalid(flowId) : null;
+        });
+    assertEquals(2, attempts("flow-10"));
+    assertTrue(maxBefore(counts, 0, "after 19") >= 1, "the invalid records' failing batches: " + counts);
+    assertEquals(0, countAt(counts, 0, "after 19"), counts.toString());
   }
 
   /** A round that ends without moving on, and an empty read, keep the count. */
@@ -1212,6 +1574,15 @@ class PickUpFailuresTest {
       wins.setAccessible(true);
       ((java.util.concurrent.atomic.AtomicLong) wins.get(executor)).incrementAndGet();
     } catch (ReflectiveOperationException e) {
+      throw new AssertionError(e);
+    }
+  }
+
+  private static void sleep(long millis) {
+    try {
+      Thread.sleep(millis);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       throw new AssertionError(e);
     }
   }
