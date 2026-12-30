@@ -84,7 +84,13 @@ import org.junit.jupiter.api.Timeout;
  * </ul>
  *
  * <p>Opt-in: runs only when {@code FLOWER_BENCHMARK} is set, besides {@link TestDatabases}' {@code FLOWER_MYSQL_HOST}.
- * With {@code FLOWER_GALERA_HOST_2}, executors alternate between the two members. Tuned by:
+ * The database endpoints, one list for this and {@link ClusterSoakIT}, are {@link BenchmarkEndpoints}': {@code
+ * FLOWER_DB_ENDPOINTS=host:port,...}, any number, or the legacy {@code FLOWER_MYSQL_HOST} and {@code
+ * FLOWER_GALERA_HOST_2}. Flow i is submitted through endpoint i mod N, by a creator of its own; executor i connects
+ * to endpoint (i + {@code FLOWER_DB_EXECUTOR_OFFSET}) mod N; the reference Flow, the tables, the counts and the
+ * invalid records are on endpoint 0. With one or two legacy members, all of it is as before. The report gives each
+ * endpoint's executors, Flows submitted, Flows first started by its executors, final saves, conflicts and refused
+ * connections. Tuned by:
  *
  * <ul>
  *   <li>{@code FLOWER_BENCHMARK_FLOWS}: Flows, 2000
@@ -222,9 +228,10 @@ public class ClusterBenchmarkIT {
 
   @Test
   void throughput() throws Exception {
-    String host = System.getenv("FLOWER_MYSQL_HOST");
-    assumeTrue(host != null, "FLOWER_MYSQL_HOST not set");
+    assumeTrue(BenchmarkEndpoints.configured(), "neither FLOWER_MYSQL_HOST nor " + BenchmarkEndpoints.ENDPOINTS + " set");
     assumeTrue(System.getenv("FLOWER_BENCHMARK") != null, "FLOWER_BENCHMARK not set");
+    // Refused before anything connects if malformed, duplicated or ambiguous
+    BenchmarkEndpoints endpoints = BenchmarkEndpoints.fromEnvironment();
     int flowCount = intEnv("FLOWER_BENCHMARK_FLOWS", 2000);
     String workload = TestDatabases.env("FLOWER_BENCHMARK_WORKLOAD", "backlog");
     assertTrue(
@@ -330,11 +337,8 @@ public class ClusterBenchmarkIT {
     long leadMillis = TimeUnit.SECONDS.toMillis(intEnv("FLOWER_BENCHMARK_LEAD_SECONDS", 120));
 
     List<MySQLConnectOptions> members = new ArrayList<>();
-    members.add(TestDatabases.connectOptions(host));
-    String host2 = System.getenv("FLOWER_GALERA_HOST_2");
-    if (host2 != null) {
-      String port2 = TestDatabases.env("FLOWER_GALERA_PORT_2", String.valueOf(members.get(0).getPort()));
-      members.add(TestDatabases.connectOptions(host2).setPort(Integer.parseInt(port2)));
+    for (int m = 0; m < endpoints.size(); m++) {
+      members.add(endpoints.options(m));
     }
 
     Vertx vertx = Vertx.vertx();
@@ -411,6 +415,16 @@ public class ClusterBenchmarkIT {
         for (Pool member : memberPools) {
           submittingAfter.add(activity.snapshot(member));
         }
+        // Submitted through every endpoint; read and changed on endpoint 0, where on Galera another member's rows
+        // may not be applied yet. The invalid records' update and the window's version baseline need them all
+        long visibleAfter =
+            BenchmarkEndpoints.awaitVisible(
+                "submitted Flows",
+                () -> count(admin, "SELECT COUNT(*) FROM {flow} WHERE flow_type_name = ?", BenchFlow.NAME),
+                flowCount + 1L);
+        if (visibleAfter > 0) {
+          System.out.println("submitted Flows visible on endpoint 0 after " + visibleAfter + " ms");
+        }
         makeInvalid(admin, submissions, invalid);
       }
 
@@ -419,7 +433,7 @@ public class ClusterBenchmarkIT {
       List<BenchmarkObservers> observers = new ArrayList<>();
       for (int i = 0; i < executorCount; i++) {
         MySQLConnectOptions member =
-            new MySQLConnectOptions(members.get(i % members.size())).setCachePreparedStatements(cacheStatements);
+            new MySQLConnectOptions(members.get(endpoints.memberOfExecutor(i))).setCachePreparedStatements(cacheStatements);
         BenchmarkObservers observed = OBSERVING ? new BenchmarkObservers("bench-" + i) : null;
         int executorIndex = i;
         if (observed != null) {
@@ -467,6 +481,7 @@ public class ClusterBenchmarkIT {
         Thread.sleep(untilSnapshot);
       }
       long[] conflictsBefore = galeraConflicts(memberPools);
+      long[] refusedBefore = connectionLimitErrors(memberPools);
       // Each committed checkpoint bumps its Flow's version by one
       String versionsSql = "SELECT COALESCE(SUM(`version`), 0) FROM {flow} WHERE flow_type_name = ?";
       long versionsBefore = count(admin, versionsSql, BenchFlow.NAME);
@@ -514,6 +529,7 @@ public class ClusterBenchmarkIT {
           Duration.ofSeconds(60));
       long windowEnd = System.nanoTime();
       long[] conflictsAfter = galeraConflicts(memberPools);
+      long[] refusedAfter = connectionLimitErrors(memberPools);
       List<BenchmarkDatabaseActivity.Snapshot> activityAfter = new ArrayList<>();
       for (Pool member : memberPools) {
         activityAfter.add(activity.snapshot(member));
@@ -601,7 +617,16 @@ public class ClusterBenchmarkIT {
 
       StringBuilder report = new StringBuilder();
       line(report, "flower-cluster benchmark, %s", Instant.now());
-      line(report, "database: %s%s", host, host2 == null ? "" : " and " + host2 + " (Galera, executors alternating)");
+      for (String endpointLine : endpoints.describe(executorCount)) {
+        line(report, "%s", endpointLine);
+      }
+      line(
+          report,
+          "submissions: Flow i through endpoint i mod %d, a creator of %d connections each, %d in flight in all; the"
+              + " reference Flow, the tables and the counts on endpoint 0",
+          members.size(),
+          submitConcurrency,
+          submitConcurrency);
       line(
           report,
           "flows %d%s, executors %d, capacity %d, page size %d, connections %d each",
@@ -840,28 +865,55 @@ public class ClusterBenchmarkIT {
         }
         line(report, "    %s", pickUpLine(OBSERVING ? observedWindows.get(i) : null, windowStart, i, notifier, hintsInWindow));
       }
+      // Per endpoint: the creator side by the Flow's endpoint, the executor side by the executor's
+      int[] placed = endpoints.executorsPerMember(executorCount);
+      long[] submittedTo = new long[members.size()];
+      for (int id = 0; id < flowCount; id++) {
+        submittedTo[id % members.size()]++;
+      }
+      long[] startedOn = new long[members.size()];
+      for (int id = invalid; id < flowCount; id++) {
+        int executor = submissions.ranBy.get(id);
+        if (executor >= 0 && executor < executorCount) {
+          startedOn[endpoints.memberOfExecutor(executor)]++;
+        }
+      }
+      long[] finalsOn = new long[members.size()];
+      for (int i = 0; OBSERVING && i < executorCount; i++) {
+        finalsOn[endpoints.memberOfExecutor(i)] += observedWindows.get(i).sum("write|FINAL|COMMITTED");
+      }
       for (int m = 0; m < members.size(); m++) {
         line(
             report,
-            "  member %s: %s",
-            members.get(m).getHost(),
+            "  endpoint %d %s: %d executors%s; creator side %d Flows submitted; executor side %d Flows first started"
+                + " here%s; %s; %s",
+            m,
+            endpoints.get(m).address(),
+            placed[m],
+            placed[m] == 0 ? " (none: more endpoints than executors)" : "",
+            submittedTo[m],
+            startedOn[m],
+            OBSERVING ? ", " + finalsOn[m] + " final saves committed here in the window" : "",
             conflictsBefore[m] < 0
                 ? "not Galera"
-                : (conflictsAfter[m] - conflictsBefore[m]) + " certification failures and brute-force aborts");
+                : (conflictsAfter[m] - conflictsBefore[m]) + " certification failures and brute-force aborts",
+            refusedBefore[m] < 0
+                ? "connections refused at the limit unknown"
+                : (refusedAfter[m] - refusedBefore[m]) + " connections refused at the limit");
         for (String activityLine : activity.report(activityBefore.get(m), activityAfter.get(m))) {
           line(report, "    %s", activityLine);
         }
       }
-      if (host2 != null) {
+      if (members.size() > 1) {
         line(
             report,
-            "  on Galera, each member's BEGINs include one for each writeset it applied from the other, and its"
+            "  on Galera, each member's BEGINs include one for each writeset it applied from the others, and its"
                 + " rows the rows applied: don't sum members' statements or rows");
       }
       if (!immediate) {
         line(report, "the submissions alone, before any executor started:");
         for (int m = 0; m < members.size(); m++) {
-          line(report, "  member %s:", members.get(m).getHost());
+          line(report, "  endpoint %d %s:", m, endpoints.get(m).address());
           for (String activityLine : activity.report(submittingBefore.get(m), submittingAfter.get(m))) {
             line(report, "    %s", activityLine);
           }
@@ -1476,6 +1528,20 @@ public class ClusterBenchmarkIT {
       sum += picker.acquisitions();
     }
     return sum;
+  }
+
+  /** Per member: connections refused at its connection limit so far ({@code Connection_errors_max_connections}). */
+  private static long[] connectionLimitErrors(List<Pool> members) throws Exception {
+    long[] counts = new long[members.size()];
+    for (int m = 0; m < members.size(); m++) {
+      counts[m] = -1;
+      for (Row row :
+          await(
+              members.get(m).query("SHOW GLOBAL STATUS WHERE Variable_name = 'Connection_errors_max_connections'").execute())) {
+        counts[m] = Long.parseLong(row.getString(1));
+      }
+    }
+    return counts;
   }
 
   /** Per member: certification failures and brute-force aborts so far; -1 if it isn't Galera. */

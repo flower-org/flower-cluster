@@ -41,6 +41,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -63,6 +64,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAccumulator;
 import java.util.function.IntSupplier;
@@ -91,14 +93,18 @@ import org.junit.jupiter.api.Test;
  *   <li>{@code FLOWER_SOAK_SEED}: which executor phase C restarts first, 20261228.
  *   <li>{@code FLOWER_SOAK_OUTPUT}: the artifact directory, {@code build/soak/soak-<epoch millis>} by default.
  *   <li>{@code FLOWER_SOAK_DRAIN_SECONDS}: the final drain's bound, 600.
- *   <li>The database: {@code FLOWER_MYSQL_*}, and {@code FLOWER_GALERA_HOST_2}/{@code FLOWER_GALERA_PORT_2} for a
- *       second member: executors are then placed 2+2.
+ *   <li>{@code FLOWER_SOAK_EXECUTORS}: executors, 4; the last slot is the child.
+ *   <li>The database, {@link BenchmarkEndpoints}': {@code FLOWER_DB_ENDPOINTS=host:port,...}, any number, submissions
+ *       spread by Flow index, executors round-robin from {@code FLOWER_DB_EXECUTOR_OFFSET}; or the legacy {@code
+ *       FLOWER_MYSQL_*}, and {@code FLOWER_GALERA_HOST_2}/{@code FLOWER_GALERA_PORT_2} for a second member, submitting
+ *       through the first alone, executors 2+2, as before SOAK-02.
  * </ul>
  *
- * <p>Executors, as REL-03e's: four, each with 200 slots, a pool of 20 connections with the statement cache on, five
+ * <p>Executors, as REL-03e's: four by default, each with 200 slots, a pool of 20 connections with the statement cache on, five
  * concurrent acquisitions, adaptive pick-up at offset −0.5, interleaved shuffled pages of 100, one-second polls, the
- * shipped checkpoint optimizations and failure handling, Ephemra's default timings. {@code soak-0} to {@code soak-2}
- * run here; {@code soak-3} runs in a child process ({@link SoakChild}) so that phase C can kill it.
+ * shipped checkpoint optimizations and failure handling, Ephemra's default timings. Every slot but the last
+ * runs here ({@code soak-0} to {@code soak-2} by default); the last ({@code soak-3}) runs in a child process ({@link
+ * SoakChild}) so that phase C can kill it.
  *
  * <p><b>Ranking and hints across the process boundary.</b> A {@link LocalPickUpGroup} can't include another process,
  * so every executor, both sides, ranks itself among its own Ephemra snapshot by executor id ({@link SoakPeers}, as
@@ -114,8 +120,10 @@ import org.junit.jupiter.api.Test;
 public class ClusterSoakIT {
   static final String PREFIX = "cluster_soak_";
   static final ClusterTables TABLES = ClusterTables.withPrefix(PREFIX);
-  static final int EXECUTORS = 4;
-  static final int CHILD = EXECUTORS - 1;
+  /** Executors by default, as REL-03e's: {@code FLOWER_SOAK_EXECUTORS} sets another count. */
+  static final int DEFAULT_EXECUTORS = 4;
+  /** Each endpoint's creator's connections, when submissions are spread over the endpoints. */
+  static final int CREATOR_POOL = 8;
   static final int CAPACITY = 200;
   static final int POOL = 20;
   static final int CONCURRENCY = 5;
@@ -259,7 +267,7 @@ public class ClusterSoakIT {
 
   @Test
   void soak() throws Exception {
-    assumeTrue(System.getenv("FLOWER_MYSQL_HOST") != null, "FLOWER_MYSQL_HOST not set");
+    assumeTrue(BenchmarkEndpoints.configured(), "neither FLOWER_MYSQL_HOST nor " + BenchmarkEndpoints.ENDPOINTS + " set");
     assumeTrue("1".equals(System.getenv("FLOWER_SOAK")), "FLOWER_SOAK=1 not set");
     Settings settings = Settings.fromEnvironment();
     List<Check> checks;
@@ -285,16 +293,9 @@ public class ClusterSoakIT {
       long seed,
       Path output,
       int drainSeconds,
-      List<MySQLConnectOptions> members) {
+      BenchmarkEndpoints endpoints,
+      int executors) {
     static Settings fromEnvironment() {
-      List<MySQLConnectOptions> members = new ArrayList<>();
-      String host = Objects.requireNonNull(System.getenv("FLOWER_MYSQL_HOST"));
-      int port = Integer.parseInt(TestDatabases.env("FLOWER_MYSQL_PORT", "3306"));
-      members.add(member(host, port));
-      String host2 = System.getenv("FLOWER_GALERA_HOST_2");
-      if (host2 != null) {
-        members.add(member(host2, Integer.parseInt(TestDatabases.env("FLOWER_GALERA_PORT_2", String.valueOf(port)))));
-      }
       return new Settings(
           Double.parseDouble(TestDatabases.env("FLOWER_SOAK_PHASE_SECONDS", "3600")),
           Double.parseDouble(TestDatabases.env("FLOWER_SOAK_RATE", "300")),
@@ -305,11 +306,62 @@ public class ClusterSoakIT {
           Long.parseLong(TestDatabases.env("FLOWER_SOAK_SEED", "20261228")),
           Path.of(TestDatabases.env("FLOWER_SOAK_OUTPUT", "build/soak/soak-" + System.currentTimeMillis())),
           Integer.parseInt(TestDatabases.env("FLOWER_SOAK_DRAIN_SECONDS", "600")),
-          List.copyOf(members));
+          BenchmarkEndpoints.fromEnvironment(),
+          executors(System.getenv("FLOWER_SOAK_EXECUTORS")));
     }
 
+    /** {@code FLOWER_SOAK_EXECUTORS}: 2 to 64, one of them the child; {@value #DEFAULT_EXECUTORS} if unset. */
+    static int executors(@Nullable String setting) {
+      if (setting == null) {
+        return DEFAULT_EXECUTORS;
+      }
+      String s = setting.trim();
+      if (!s.matches("[0-9]{1,3}")) {
+        throw new IllegalArgumentException("FLOWER_SOAK_EXECUTORS must be a whole number, not '" + setting + "'");
+      }
+      int n = Integer.parseInt(s);
+      if (n < 2 || n > 64) {
+        throw new IllegalArgumentException(
+            "FLOWER_SOAK_EXECUTORS must be from 2 to 64: one or more here and the child, not " + n);
+      }
+      return n;
+    }
+
+    /** The child's slot: the last. */
+    int child() {
+      return executors - 1;
+    }
+
+    int members() {
+      return endpoints.size();
+    }
+
+    /** The endpoint of executor slot {@code slot}, the child's replacements included: round-robin from the offset. */
+    int memberOfSlot(int slot) {
+      return endpoints.memberOfExecutor(slot);
+    }
+
+    /** The connect options of executor slot {@code slot}'s endpoint, the statement cache on. */
     MySQLConnectOptions memberOf(int slot) {
-      return members.get(slot % members.size());
+      return endpoints.options(memberOfSlot(slot)).setCachePreparedStatements(true);
+    }
+
+    /**
+     * Whether submissions are spread over every endpoint: with {@value BenchmarkEndpoints#ENDPOINTS}. The legacy
+     * settings submit through the first member alone, as before SOAK-02, for runs to reproduce.
+     */
+    boolean distributed() {
+      return !endpoints.legacy();
+    }
+
+    /** The endpoint that creates the Flow {@code id}, its every attempt and existence check: by its stable index. */
+    int submitMember(long id) {
+      return distributed() ? (int) Math.floorMod(id, (long) endpoints.size()) : 0;
+    }
+
+    /** Whether endpoint {@code member} has a creator. */
+    boolean creates(int member) {
+      return distributed() || member == 0;
     }
   }
 
@@ -347,6 +399,11 @@ public class ClusterSoakIT {
   static final class Report {
     final Map<String, long[]> stats = new HashMap<>();
     final Map<String, Long> gauges = new HashMap<>();
+    /**
+     * Each generation's gauges, oldest first: one, or more when a stopped child's last report is merged into its
+     * replacement's. Its counters ({@code starts}, {@code fallback_attempts}) are cumulative per {@code generation}.
+     */
+    final List<Map<String, Long>> generations = new ArrayList<>();
     boolean available = true;
 
     long sum(String key) {
@@ -383,7 +440,10 @@ public class ClusterSoakIT {
       return gauges.getOrDefault(name, 0L);
     }
 
-    /** {@code earlier}'s counts added to {@code later}'s; {@code later}'s gauges, but the starts summed. */
+    /**
+     * {@code earlier}'s counts added to {@code later}'s; {@code later}'s gauges; both reports' generations, in order, so
+     * each generation's counters are taken separately ({@link SoakCounter}).
+     */
     static Report merge(Report earlier, Report later) {
       Report merged = new Report();
       for (Report r : List.of(earlier, later)) {
@@ -395,6 +455,8 @@ public class ClusterSoakIT {
         }
       }
       merged.gauges.putAll(later.gauges);
+      merged.generations.addAll(earlier.generations);
+      merged.generations.addAll(later.generations);
       merged.available = earlier.available && later.available;
       return merged;
     }
@@ -406,6 +468,7 @@ public class ClusterSoakIT {
         report.stats.put(e.getKey(), new long[] {s.count.sum(), s.sum.sum(), s.max.get()});
       }
       report.gauges.putAll(gauges);
+      report.generations.add(Map.copyOf(gauges));
       return report;
     }
   }
@@ -433,7 +496,7 @@ public class ClusterSoakIT {
     final SoakCreations creations =
         new SoakCreations(
             this::attemptCreate,
-            id -> count("SELECT COUNT(*) FROM {flow} WHERE flow_id = '" + SoakFlow.flowId(id).id() + "'") > 0,
+            this::recordExists,
             (millis, task) -> {
               var unused = retries.schedule(task, millis, TimeUnit.MILLISECONDS);
             },
@@ -444,8 +507,20 @@ public class ClusterSoakIT {
     Pool admin;
     final List<Pool> memberAdmins = new ArrayList<>();
     final List<Pool> killerPools = new ArrayList<>();
-    ClusterFlowCreator creator;
-    final Slot[] slots = new Slot[EXECUTORS];
+    /** By endpoint: its creator and that creator's pool, which its existence checks use too; null without one. */
+    final @Nullable ClusterFlowCreator[] creators;
+    final @Nullable Pool[] creatorPools;
+    final Slot[] slots;
+    /** intervals.csv's columns: per executor and per endpoint, so they depend on the settings. */
+    final List<String> columns;
+    // Per endpoint, creator side: first attempts, every attempt, failed attempts
+    final AtomicLongArray firstAttempts;
+    final AtomicLongArray createAttempts;
+    final AtomicLongArray failedAttempts;
+    /** Per executor slot, executor side: final saves committed, as their events arrived. */
+    final AtomicLongArray finalSaves;
+    /** Per endpoint: connections the connection cuts killed there. */
+    final AtomicLongArray killedByMember;
 
     volatile int phaseIndex = -1;
     volatile long phaseStart = origin;
@@ -483,11 +558,27 @@ public class ClusterSoakIT {
 
     Run(Settings settings) throws IOException {
       this.settings = settings;
+      int members = settings.members();
+      creators = new ClusterFlowCreator[members];
+      creatorPools = new Pool[members];
+      slots = new Slot[settings.executors()];
+      columns = columns(settings.executors(), members);
+      firstAttempts = new AtomicLongArray(members);
+      createAttempts = new AtomicLongArray(members);
+      failedAttempts = new AtomicLongArray(members);
+      killedByMember = new AtomicLongArray(members);
+      finalSaves = new AtomicLongArray(settings.executors());
+      startCounters = new SoakCounter[settings.executors()];
+      fallbackCounters = new SoakCounter[settings.executors()];
+      for (int i = 0; i < settings.executors(); i++) {
+        startCounters[i] = new SoakCounter();
+        fallbackCounters[i] = new SoakCounter();
+      }
       this.schedule = new SoakSchedule(settings.phaseSeconds(), settings.gracefulSeconds(), settings.killSeconds());
       Files.createDirectories(settings.output());
       intervals = writer("intervals.csv");
       events = writer("events.csv");
-      intervals.write(String.join(",", COLUMNS) + "\n");
+      intervals.write(String.join(",", columns) + "\n");
       intervals.flush();
       events.write("time_utc,elapsed_s,phase,phase_t_s,kind,detail\n");
       events.flush();
@@ -514,9 +605,24 @@ public class ClusterSoakIT {
         w.write("scale=" + schedule.scale() + "\n");
         w.write("seed=" + settings.seed() + "\n");
         w.write("drain_seconds=" + settings.drainSeconds() + "\n");
-        w.write("members=" + settings.members().size() + "\n");
+        for (String line : settings.endpoints().describe(settings.executors())) {
+          w.write(line + "\n");
+        }
         w.write(
-            "executors=" + EXECUTORS + " capacity=" + CAPACITY + " pool=" + POOL + " concurrency=" + CONCURRENCY
+            "submissions="
+                + (settings.distributed()
+                    ? "spread over every endpoint by Flow index (id mod " + settings.members() + "), a creator of "
+                        + CREATOR_POOL + " connections each"
+                    : "through endpoint 0 alone (legacy settings), a creator of " + CREATOR_POOL + " connections")
+                + "; retries and existence checks on the Flow's own endpoint; rate, backlog limit and the 512"
+                + " creations in flight global\n");
+        w.write(
+            "admin=endpoint 0: tables, purge, reconciliation, fault targets' updates, invalid records, counts, leak"
+                + " checks; on every endpoint: row-lock holders, connection-cut killers, connection and conflict"
+                + " counters, connection limits\n");
+        w.write("child=slot " + settings.child() + " on endpoint " + settings.memberOfSlot(settings.child()) + "\n");
+        w.write(
+            "executors=" + settings.executors() + " capacity=" + CAPACITY + " pool=" + POOL + " concurrency=" + CONCURRENCY
                 + " page=" + PAGE + " offset=" + OFFSET + " poll=" + POLL + " partition=INTERLEAVED shuffle=true"
                 + " cache=true mergeLastStepSave=true firstCheckpointInAcquisition=true ephemra=DEFAULTS"
                 + " ranking=OwnerRankedPeers hints=relayed\n");
@@ -533,27 +639,35 @@ public class ClusterSoakIT {
     // ---------------- Lifecycle ----------------
 
     List<Check> execute() throws Exception {
-      admin = pool(settings.members().get(0), 4);
-      for (MySQLConnectOptions m : settings.members()) {
-        memberAdmins.add(pool(m, 2));
-        killerPools.add(pool(m, 1));
+      admin = pool(settings.endpoints().options(0).setCachePreparedStatements(true), 4);
+      for (int m = 0; m < settings.members(); m++) {
+        MySQLConnectOptions options = settings.endpoints().options(m).setCachePreparedStatements(true);
+        memberAdmins.add(pool(options, 2));
+        killerPools.add(pool(options, 1));
       }
       createTables();
       checkConnectionLimits();
+      baselineStatus();
       SoakFlow.onStep = (id, step) -> onStep(id, step, System.nanoTime());
-      for (int i = 0; i < EXECUTORS; i++) {
-        slots[i] = i == CHILD ? new ChildSlot(i) : new LocalSlot(i);
+      for (int i = 0; i < settings.executors(); i++) {
+        slots[i] = i == settings.child() ? new ChildSlot(i) : new LocalSlot(i);
       }
       for (Slot slot : slots) {
         slot.start();
       }
       event("start", "executors started");
-      creator =
-          ClusterFlowCreator.builder(pool(settings.members().get(0), 8))
-              .tables(TABLES)
-              .flowTypes(SoakFlow.class)
-              .notifier(this::notifyExecutors)
-              .build();
+      for (int m = 0; m < settings.members(); m++) {
+        if (settings.creates(m)) {
+          Pool creatorPool = pool(settings.endpoints().options(m).setCachePreparedStatements(true), CREATOR_POOL);
+          creatorPools[m] = creatorPool;
+          creators[m] =
+              ClusterFlowCreator.builder(creatorPool)
+                  .tables(TABLES)
+                  .flowTypes(SoakFlow.class)
+                  .notifier(this::notifyExecutors)
+                  .build();
+        }
+      }
       Thread submitter = new Thread(this::submitLoop, "soak-submitter");
       submitter.setDaemon(true);
       var reporting = timer.scheduleAtFixedRate(this::reportSafely, settings.reportSeconds(), settings.reportSeconds(), TimeUnit.SECONDS);
@@ -772,7 +886,8 @@ public class ClusterSoakIT {
       }
     }
 
-    void onFinal(String flowId, long now) {
+    void onFinal(String flowId, long now, int slot) {
+      finalSaves.incrementAndGet(slot);
       long id = SoakFlow.idOf(flowId);
       Latencies interval = intervalLatency.get();
       SoakLedger.Completion completion =
@@ -914,23 +1029,55 @@ public class ClusterSoakIT {
       return pausedBefore + (p == null ? 0 : p.pausedSeconds());
     }
 
+    /**
+     * Whether the Flow {@code id}'s record exists, asked of the endpoint its attempts used, through its creator's pool.
+     * On Galera, a commit is visible at once on the member that committed it; another may not have applied it yet, and
+     * would answer no for a Flow stored. An unknown outcome there leaves the INSERT committed on that member or not at
+     * all, so its answer decides; a retry then goes to the same member, where a stored Flow fails it on the duplicate
+     * key.
+     */
+    boolean recordExists(long id) throws Exception {
+      return countOn(
+              Objects.requireNonNull(creatorPools[settings.submitMember(id)]),
+              "SELECT COUNT(*) FROM {flow} WHERE flow_id = '" + SoakFlow.flowId(id).id() + "'")
+          > 0;
+    }
+
     /** Creates the Flow {@code id}, due at {@code dueAt}: see {@link SoakCreations}. */
     CompletableFuture<Void> create(long id, Instant dueAt) {
       return creations.create(id, dueAt);
     }
 
-    /** One attempt of a creation, holding one of {@link #creating}'s permits while it lasts. */
-    CompletableFuture<?> attemptCreate(long id, Instant dueAt) {
+    /**
+     * One attempt of a creation, holding one of {@link #creating}'s permits while it lasts: through the creator of the
+     * Flow's own endpoint ({@link Settings#submitMember}), every attempt alike, so a retry never moves.
+     */
+    CompletableFuture<?> attemptCreate(long id, Instant dueAt, int attempt) {
+      int member = settings.submitMember(id);
+      ClusterFlowCreator creator = Objects.requireNonNull(creators[member], "endpoint " + member + " has no creator");
       try {
         creating.acquire();
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
         return CompletableFuture.failedFuture(e);
       }
+      createAttempts.incrementAndGet(member);
+      if (attempt == 0) {
+        firstAttempts.incrementAndGet(member);
+      }
       try {
-        return creator.create(SoakFlow.flowId(id), new SoakFlow(id), dueAt).whenComplete((f, e) -> creating.release());
+        return creator
+            .create(SoakFlow.flowId(id), new SoakFlow(id), dueAt)
+            .whenComplete(
+                (f, e) -> {
+                  creating.release();
+                  if (e != null) {
+                    failedAttempts.incrementAndGet(member);
+                  }
+                });
       } catch (RuntimeException e) {
         creating.release();
+        failedAttempts.incrementAndGet(member);
         throw e;
       }
     }
@@ -956,6 +1103,18 @@ public class ClusterSoakIT {
     void gap(String detail) {
       coverageGaps.add(phaseName() + " " + fmt(phaseT()) + " s: " + detail);
       event("coverage-gap", detail);
+    }
+
+    /** Each fault's reach, endpoint by endpoint, for the summary: partial coverage stays visible. */
+    final List<String> memberCoverage = Collections.synchronizedList(new ArrayList<>());
+
+    void coverage(String detail) {
+      memberCoverage.add(phaseName() + " " + fmt(phaseT()) + " s: " + detail);
+      event("fault-coverage", detail);
+    }
+
+    String executorReach() {
+      return ClusterSoakIT.executorReach(settings);
     }
 
     void skipFault(String detail) {
@@ -1000,14 +1159,15 @@ public class ClusterSoakIT {
             return targets.ids;
           }
           localFaults.arm(mode, targets.keys);
-          ((ChildSlot) slots[CHILD]).command("FAULT " + mode + " " + join(targets.keys));
+          ((ChildSlot) slots[settings.child()]).command("FAULT " + mode + " " + join(targets.keys));
           beginDisturbance();
           activeFault = fault.scenario().name();
           makeDue(targets);
           event("fault-start", name + ": " + targets.ids.length + " targets, " + mode);
+          coverage(name + ": executor-side, every executor; " + executorReach());
           Thread.sleep(durationMillis);
           localFaults.heal();
-          ((ChildSlot) slots[CHILD]).command("HEAL");
+          ((ChildSlot) slots[settings.child()]).command("HEAL");
           activeFault = "";
           endDisturbance();
           event("fault-end", name + ": " + localFaults.injected.get() + " statements faulted here so far");
@@ -1085,6 +1245,7 @@ public class ClusterSoakIT {
                   locks.covered());
           boolean covered = held && empty == null;
           event("fault-end", name + ": held for " + heldFor + " of " + durationMillis + " ms" + (covered ? "" : "; incomplete"));
+          coverage(name + ": row locks held on " + heldFor + (held ? ", every endpoint throughout" : "; PARTIAL"));
           if (!held) {
             gap(name + ": row locks not held throughout (" + heldFor + " of " + durationMillis + " ms); recovery not measured");
           }
@@ -1153,10 +1314,14 @@ public class ClusterSoakIT {
           event("fault-start", name + ": every connection of the soak's user killed, every 250 ms, on " + killers.size() + " member(s)");
           long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(durationMillis);
           long before = connectionsKilled.get();
+          long[] killedBefore = new long[killers.size()];
+          for (int m = 0; m < killers.size(); m++) {
+            killedBefore[m] = killedByMember.get(m);
+          }
           try {
             while (System.nanoTime() < end) {
-              for (SqlConnection killer : killers) {
-                killOthers(killer);
+              for (int m = 0; m < killers.size(); m++) {
+                killOthers(killers.get(m), m);
               }
               Thread.sleep(250);
             }
@@ -1168,6 +1333,17 @@ public class ClusterSoakIT {
             endDisturbance();
           }
           event("fault-end", name + ": " + (connectionsKilled.get() - before) + " connections killed");
+          StringBuilder perMember = new StringBuilder();
+          long[] killedNow = new long[killers.size()];
+          for (int m = 0; m < killers.size(); m++) {
+            killedNow[m] = killedByMember.get(m) - killedBefore[m];
+            perMember.append(m == 0 ? "" : ", ").append("endpoint ").append(m).append(' ').append(killedNow[m]);
+          }
+          List<Integer> untouched = uncut(settings, killedNow);
+          coverage(name + ": connections killed " + perMember + (untouched.isEmpty() ? "" : "; PARTIAL"));
+          if (!untouched.isEmpty()) {
+            gap(name + ": no connection killed on endpoints " + untouched + ", which the soak uses");
+          }
           recovery = watchConnectionRecovery(name);
           return null;
         }
@@ -1175,7 +1351,7 @@ public class ClusterSoakIT {
       }
     }
 
-    void killOthers(SqlConnection killer) {
+    void killOthers(SqlConnection killer, int member) {
       try {
         RowSet<Row> rows =
             await(
@@ -1188,6 +1364,7 @@ public class ClusterSoakIT {
           try {
             await(killer.query("KILL CONNECTION " + row.getLong(0)).execute());
             connectionsKilled.incrementAndGet();
+            killedByMember.incrementAndGet(member);
           } catch (Exception e) {
             // Gone already
           }
@@ -1213,13 +1390,18 @@ public class ClusterSoakIT {
       for (long id : ids) {
         flowIds.add("'" + SoakFlow.flowId(id).id() + "'");
       }
+      String in = String.join(",", flowIds);
+      // Created through every endpoint, read on endpoint 0: on Galera, another member's may not be applied there yet
+      long waited =
+          BenchmarkEndpoints.awaitVisible(
+              kind.name().toLowerCase(Locale.ROOT) + " targets",
+              () -> count("SELECT COUNT(*) FROM {flow} WHERE flow_id IN (" + in + ")"),
+              n);
+      if (waited > 0) {
+        event("targets-visibility-wait", n + " targets visible on endpoint 0 after " + waited + " ms");
+      }
       RowSet<Row> rows =
-          await(
-              admin
-                  .query(
-                      TABLES.render(
-                          "SELECT flow_key FROM {flow} WHERE flow_id IN (" + String.join(",", flowIds) + ")"))
-                  .execute());
+          await(admin.query(TABLES.render("SELECT flow_key FROM {flow} WHERE flow_id IN (" + in + ")")).execute());
       Set<Long> keys = new HashSet<>();
       long lowest = Long.MAX_VALUE;
       for (Row row : rows) {
@@ -1285,7 +1467,7 @@ public class ClusterSoakIT {
 
     /**
      * Records, in the background, when the cluster is whole again: for {@link #STABLE_NANOS} without a break, every
-     * executor has a node, the database answers and has exactly their {@value #EXECUTORS} node mappings (the lost
+     * executor has a node, every endpoint answers, the database has exactly one node mapping an executor (the lost
      * nodes' cleaned up), and Flows complete.
      */
     CompletableFuture<Boolean> watchConnectionRecovery(String name) {
@@ -1304,7 +1486,10 @@ public class ClusterSoakIT {
                 }
                 if (whole) {
                   try {
-                    whole = count("SELECT COUNT(*) FROM {executor_node}") == EXECUTORS;
+                    whole = count("SELECT COUNT(*) FROM {executor_node}") == settings.executors();
+                    for (Pool member : memberAdmins) {
+                      whole &= await(member.query("SELECT 1").execute()).size() == 1;
+                    }
                   } catch (Exception e) {
                     whole = false;
                   }
@@ -1317,7 +1502,8 @@ public class ClusterSoakIT {
                 } else if (now - stableSince.get() >= STABLE_NANOS && ledger.completions.get() > completionsAt.get()) {
                   event(
                       "fault-recovered",
-                      name + ": every executor has a node, " + EXECUTORS + " node mappings and Flows complete, stable"
+                      name + ": every executor has a node, every one of " + settings.members() + " endpoints answers, "
+                          + settings.executors() + " node mappings and Flows complete, stable"
                           + " for 5 s from " + fmt((stableSince.get() - healed) / 1e9) + " s after the cut");
                   recovered.complete(true);
                   self.get().cancel(false);
@@ -1427,10 +1613,11 @@ public class ClusterSoakIT {
     }
 
     void runPhaseC() throws Exception {
-      int[] order = new int[EXECUTORS];
-      int first = new Random(settings.seed()).nextInt(EXECUTORS);
-      for (int i = 0; i < EXECUTORS; i++) {
-        order[i] = (first + i) % EXECUTORS;
+      int executors = settings.executors();
+      int[] order = new int[executors];
+      int first = new Random(settings.seed()).nextInt(executors);
+      for (int i = 0; i < executors; i++) {
+        order[i] = (first + i) % executors;
       }
       int graceful = 0;
       for (SoakSchedule.Churn churn : schedule.churn()) {
@@ -1438,7 +1625,7 @@ public class ClusterSoakIT {
         if (churn.forced()) {
           kill();
         } else {
-          Slot slot = slots[order[graceful++ % EXECUTORS]];
+          Slot slot = slots[order[graceful++ % executors]];
           beginDisturbance();
           long started = System.nanoTime();
           try {
@@ -1455,7 +1642,7 @@ public class ClusterSoakIT {
 
     /** Forced termination of the child, once it owns work; then a new child, at once. */
     void kill() throws Exception {
-      ChildSlot child = (ChildSlot) slots[CHILD];
+      ChildSlot child = (ChildSlot) slots[settings.child()];
       long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
       ChildSlot.Identity identity = ChildSlot.NONE;
       boolean established = false;
@@ -1690,16 +1877,17 @@ public class ClusterSoakIT {
     long lastPurgeNanos;
     long lastFallback;
     long lastLosses;
-    final Map<Integer, Long> lastStarts = new HashMap<>();
+    /** Per slot, its executors' starts and fallback attempts, by generation. */
+    final SoakCounter[] startCounters;
+    final SoakCounter[] fallbackCounters;
     final Map<Integer, Long> lastWins = new HashMap<>();
-    final Map<Integer, Long> lastFallbacks = new HashMap<>();
 
     synchronized void report() throws Exception {
       long now = System.nanoTime();
       double interval = Math.max(1e-3, (now - lastReport) / 1e9);
       lastReport = now;
       Report merged = new Report();
-      Report[] perSlot = new Report[EXECUTORS];
+      Report[] perSlot = new Report[settings.executors()];
       boolean complete = true;
       for (Slot slot : slots) {
         Report r = slot.report();
@@ -1763,18 +1951,46 @@ public class ClusterSoakIT {
       row.put("oldest_outstanding_s", oldest == Long.MAX_VALUE ? "0" : fmt((now - oldest) / 1e9));
       percentiles(row, "first_step", latency.firstStep, latency.firstStepMax.get());
       percentiles(row, "finish", latency.finish, latency.finishMax.get());
-      for (int i = 0; i < EXECUTORS; i++) {
+      int members = settings.members();
+      long[] memberStarts = new long[members];
+      boolean[] memberStartsKnown = new boolean[members];
+      Arrays.fill(memberStartsKnown, true);
+      for (int i = 0; i < settings.executors(); i++) {
         Report r = perSlot[i];
-        long starts = r.gauge("starts");
         long wins = r.count("acquisition|ACQUIRED");
-        long startsBefore = lastStarts.getOrDefault(i, 0L);
-        // A new child counts from zero
-        row.put("e" + i + "_starts", r.available ? (starts >= startsBefore ? starts - startsBefore : starts) : "");
+        long startsNow = increase(startCounters[i], r, "starts");
+        int m = settings.memberOfSlot(i);
+        if (r.available) {
+          memberStarts[m] += startsNow;
+        } else {
+          memberStartsKnown[m] = false;
+        }
+        row.put("e" + i + "_starts", r.available ? startsNow : "");
         row.put("e" + i + "_wins", r.available ? wins : "");
         row.put("e" + i + "_max_gap_s", r.available ? fmt(r.gauge("max_gap_ms") / 1000.0) : "");
         row.put("e" + i + "_running", r.available ? r.gauge("running") : "");
-        if (r.available) {
-          lastStarts.put(i, starts);
+      }
+      // Per endpoint: creator side by the Flow's endpoint, executor side by the executor's
+      int[] placed = settings.endpoints().executorsPerMember(settings.executors());
+      long[] finals = new long[members];
+      for (int i = 0; i < settings.executors(); i++) {
+        long f = finalSaves.get(i);
+        finals[settings.memberOfSlot(i)] += f - lastFinalSaves.getOrDefault(i, 0L);
+        lastFinalSaves.put(i, f);
+      }
+      for (int m = 0; m < members; m++) {
+        long first = firstAttempts.get(m);
+        long failed = failedAttempts.get(m);
+        row.put("m" + m + "_executors", placed[m]);
+        row.put("m" + m + "_submitted", first - lastFirstAttempts.getOrDefault(m, 0L));
+        row.put("m" + m + "_create_failures", failed - lastFailedAttempts.getOrDefault(m, 0L));
+        row.put("m" + m + "_starts", memberStartsKnown[m] ? memberStarts[m] : "");
+        row.put("m" + m + "_completions", finals[m]);
+        lastFirstAttempts.put(m, first);
+        lastFailedAttempts.put(m, failed);
+        memberCumulative(m, "starts", memberStarts[m]);
+        if (!memberStartsKnown[m]) {
+          memberCumulative(m, "starts_missing_reports", 1);
         }
       }
       // Writes that didn't commit, every kind: a step whose save failed runs again from its checkpoint
@@ -1795,13 +2011,9 @@ public class ClusterSoakIT {
         row.put("failure_" + failureClass.toLowerCase(Locale.ROOT), merged.count("acquisition-failure|" + failureClass));
       }
       long fallback = 0;
-      for (int i = 0; i < EXECUTORS; i++) {
+      for (int i = 0; i < settings.executors(); i++) {
         if (perSlot[i].available) {
-          long f = perSlot[i].gauge("fallback_attempts");
-          long previous = lastFallbacks.getOrDefault(i, 0L);
-          // A restarted executor's counter starts over
-          fallback += f >= previous ? f - previous : f;
-          lastFallbacks.put(i, f);
+          fallback += increase(fallbackCounters[i], perSlot[i], "fallback_attempts");
         }
       }
       row.put("fallback_attempts", fallback);
@@ -1913,6 +2125,19 @@ public class ClusterSoakIT {
       cumulative.merge(key, amount, Long::sum);
     }
 
+    /** Endpoint {@code member}'s cumulative {@code key}, for the summary. */
+    void memberCumulative(int member, String key, long amount) {
+      cumulative.merge("m" + member + "_" + key, amount, Long::sum);
+    }
+
+    long memberTotal(int member, String key) {
+      return cumulative.getOrDefault("m" + member + "_" + key, 0L);
+    }
+
+    final Map<Integer, Long> lastFirstAttempts = new HashMap<>();
+    final Map<Integer, Long> lastFailedAttempts = new HashMap<>();
+    final Map<Integer, Long> lastFinalSaves = new HashMap<>();
+
     static long maxGap(Report[] reports) {
       long max = 0;
       for (Report r : reports) {
@@ -1985,59 +2210,124 @@ public class ClusterSoakIT {
         row.put("db_locked_resources", resources.getLong(1));
         row.put("db_locks", count("SELECT COUNT(*) FROM {flocker_lock}"));
         row.put("db_node_mappings", count("SELECT COUNT(*) FROM {executor_node}"));
-        connectionsRow(row);
       } catch (Exception e) {
         row.put("db_ok", 0);
         for (String c :
             List.of(
                 "db_submitted", "db_running", "db_finished", "db_failed", "db_resources", "db_locked_resources",
-                "db_locks", "db_node_mappings", "db_threads_connected", "db_connection_limit_errors")) {
+                "db_locks", "db_node_mappings")) {
           row.put(c, "");
         }
       }
+      connectionsRow(row);
     }
 
-    /** Each member's last {@code Connection_errors_max_connections}, for the interval's increase. */
-    final Map<Integer, Long> lastLimitErrors = new HashMap<>();
+    /** Each endpoint's last status counters, by name, for the interval's increase. */
+    final Map<Integer, Map<String, Long>> lastStatus = new HashMap<>();
+
+    static final List<String> MEMBER_STATUS_COLUMNS =
+        List.of("threads_connected", "connection_limit_errors", "cert_failures", "bf_aborts");
 
     /**
-     * Connections on every member, and the connections each refused at its limit in the interval: a refused
-     * connection fails whatever needed it, a write among them, whose step then runs again.
+     * Connections on every endpoint, the connections each refused at its limit in the interval, and on Galera its
+     * certification failures and brute-force aborts: a refused connection fails whatever needed it, a write among
+     * them, whose step then runs again. An endpoint that doesn't answer, or isn't Galera, leaves its cells empty; a
+     * counter that went down, the server restarted, counts from the restart.
      */
-    void connectionsRow(Map<String, Object> row) throws Exception {
-      long threads = 0;
-      long refused = 0;
-      for (int i = 0; i < memberAdmins.size(); i++) {
-        long errors = 0;
-        for (Row r :
-            await(
-                memberAdmins
-                    .get(i)
-                    .query(
-                        "SHOW GLOBAL STATUS WHERE Variable_name IN ('Threads_connected',"
-                            + " 'Connection_errors_max_connections')")
-                    .execute())) {
-          if (r.getString(0).equalsIgnoreCase("Threads_connected")) {
-            threads += Long.parseLong(r.getString(1));
-          } else {
-            errors = Long.parseLong(r.getString(1));
-          }
-        }
-        Long previous = lastLimitErrors.put(i, errors);
-        refused += previous == null ? 0 : Math.max(0, errors - previous);
+    /** Endpoint {@code i}'s connection and conflict counters, by lower-case name; those it has. */
+    Map<String, Long> memberStatus(int i) throws Exception {
+      Map<String, Long> status = new HashMap<>();
+      for (Row r :
+          await(
+              memberAdmins
+                  .get(i)
+                  .query(
+                      "SHOW GLOBAL STATUS WHERE Variable_name IN ('Threads_connected',"
+                          + " 'Connection_errors_max_connections', 'wsrep_local_cert_failures',"
+                          + " 'wsrep_local_bf_aborts')")
+                  .execute())) {
+        status.put(r.getString(0).toLowerCase(Locale.ROOT), Long.parseLong(r.getString(1)));
       }
-      row.put("db_threads_connected", threads);
-      row.put("db_connection_limit_errors", refused);
+      return status;
     }
 
-    /** The connections the soak opens at most on each member: every pool full. */
-    int plannedConnections(int member) {
-      int executors = 0;
-      for (int i = 0; i < EXECUTORS; i++) {
-        executors += i % settings.members().size() == member ? POOL : 0;
+    /**
+     * Every endpoint's counters before any executor or submission starts: the first interval's increases count from
+     * here, startup's included. An endpoint that doesn't answer has no baseline: its first increases are unknown.
+     */
+    void baselineStatus() {
+      for (int i = 0; i < memberAdmins.size(); i++) {
+        try {
+          lastStatus.put(i, memberStatus(i));
+        } catch (Exception e) {
+          event("status-baseline-missing", "endpoint " + i + ": " + e);
+        }
       }
-      // Admin (4) and creator (8) on the first member; a row-lock holder pool (2) and a killer (1) on each
-      return executors + (member == 0 ? 4 + 8 : 0) + 2 + 1;
+    }
+
+    void connectionsRow(Map<String, Object> row) {
+      long threads = 0;
+      long refused = 0;
+      boolean all = true;
+      boolean refusedKnown = true;
+      for (int i = 0; i < memberAdmins.size(); i++) {
+        Map<String, Long> status;
+        try {
+          status = memberStatus(i);
+        } catch (Exception e) {
+          all = false;
+          refusedKnown = false;
+          for (String c : MEMBER_STATUS_COLUMNS) {
+            row.put("m" + i + "_" + c, "");
+          }
+          // Its increase over this interval is counted in the next it answers, from the last values it gave
+          continue;
+        }
+        Map<String, Long> previous = lastStatus.put(i, status);
+        long connected = status.getOrDefault("threads_connected", 0L);
+        threads += connected;
+        row.put("m" + i + "_threads_connected", connected);
+        String[][] counters = {
+          {"connection_errors_max_connections", "connection_limit_errors"},
+          {"wsrep_local_cert_failures", "cert_failures"},
+          {"wsrep_local_bf_aborts", "bf_aborts"}
+        };
+        for (String[] c : counters) {
+          Long now = status.get(c[0]);
+          if (now == null) {
+            row.put("m" + i + "_" + c[1], "");
+            continue;
+          }
+          Long before = previous == null ? null : previous.get(c[0]);
+          Long increase = counterIncrease(before, now);
+          if (increase == null) {
+            // No baseline: what happened before now isn't known, which 0 would hide
+            row.put("m" + i + "_" + c[1], "");
+            memberCumulative(i, c[1] + "_unknown", 1);
+            if (c[1].equals("connection_limit_errors")) {
+              refusedKnown = false;
+            }
+            continue;
+          }
+          row.put("m" + i + "_" + c[1], increase);
+          memberCumulative(i, c[1], increase);
+          if (c[1].equals("connection_limit_errors")) {
+            refused += increase;
+          }
+        }
+      }
+      row.put("db_threads_connected", all ? threads : "");
+      row.put("db_connection_limit_errors", refusedKnown ? refused : "");
+    }
+
+    /** {@code member}'s total of {@code counter}, with "at least" when an interval's increase wasn't known. */
+    String counterTotal(int member, String counter) {
+      long unknown = memberTotal(member, counter + "_unknown");
+      return memberTotal(member, counter) + (unknown > 0 ? " (at least: " + unknown + " intervals unknown)" : "");
+    }
+
+    int plannedConnections(int member) {
+      return ClusterSoakIT.plannedConnections(settings, member);
     }
 
     /** Each member's connection limits, in settings.txt, and an event if a limit leaves little room. */
@@ -2071,15 +2361,15 @@ public class ClusterSoakIT {
     }
 
     void writeRow(Map<String, Object> row) throws IOException {
-      if (!row.keySet().equals(new java.util.LinkedHashSet<>(COLUMNS))) {
-        Set<String> missing = new HashSet<>(COLUMNS);
+      if (!row.keySet().equals(new java.util.LinkedHashSet<>(columns))) {
+        Set<String> missing = new HashSet<>(columns);
         missing.removeAll(row.keySet());
         Set<String> extra = new HashSet<>(row.keySet());
-        extra.removeAll(COLUMNS);
+        extra.removeAll(columns);
         throw new IllegalStateException("columns differ: missing " + missing + ", extra " + extra);
       }
       List<String> values = new ArrayList<>();
-      for (String column : COLUMNS) {
+      for (String column : columns) {
         values.add(csvQuote(String.valueOf(row.get(column))));
       }
       intervals.write(String.join(",", values) + "\n");
@@ -2333,6 +2623,10 @@ public class ClusterSoakIT {
                 + creations.recreationsPrevented.get() + " re-creations prevented (a record deleted while its"
                 + " creation was pending: a harness defect); purge skipped " + purgeSkipped.get() + " records");
         text.println();
+        for (String line : endpointSummary()) {
+          text.println(line);
+        }
+        text.println();
         text.println("Correctness:");
         csv.println("check,status,detail");
         for (Check check : checks) {
@@ -2361,6 +2655,58 @@ public class ClusterSoakIT {
                   l == null ? "-" : fmt(l.finish.percentileMillis(99))));
         }
       }
+    }
+
+    /**
+     * Endpoint by endpoint: executors placed, the creator side (first attempts and failed attempts, by the Flow's
+     * endpoint), the executor side (starts and final saves, by the executor's endpoint), conflicts, refused
+     * connections and each fault's reach. Executor-side totals are lower bounds after a kill or a missed report.
+     */
+    List<String> endpointSummary() {
+      List<String> lines = new ArrayList<>();
+      int[] placed = settings.endpoints().executorsPerMember(settings.executors());
+      lines.add(
+          "Endpoints (" + settings.members() + ", submissions "
+              + (settings.distributed() ? "spread by Flow index" : "through endpoint 0 alone, legacy settings") + "):");
+      long finalsAttributed = 0;
+      for (int m = 0; m < settings.members(); m++) {
+        long finals = 0;
+        for (int i = 0; i < settings.executors(); i++) {
+          if (settings.memberOfSlot(i) == m) {
+            finals += finalSaves.get(i);
+          }
+        }
+        finalsAttributed += finals;
+        lines.add(
+            "  endpoint " + m + " " + settings.endpoints().get(m).address() + ": " + placed[m] + " executors"
+                + (placed[m] == 0 ? " (none: more endpoints than executors)" : "")
+                + (m == settings.memberOfSlot(settings.child()) ? ", the child's" : "") + "; creator side "
+                + firstAttempts.get(m) + " submitted, " + failedAttempts.get(m) + " failed attempts of "
+                + createAttempts.get(m) + "; executor side " + memberTotal(m, "starts") + " starts"
+                + (memberTotal(m, "starts_missing_reports") > 0
+                    ? " (at least: " + memberTotal(m, "starts_missing_reports") + " reports missed)"
+                    : "")
+                + ", " + finals + " final saves; " + counterTotal(m, "cert_failures") + " certification failures, "
+                + counterTotal(m, "bf_aborts") + " brute-force aborts (0 if not Galera), "
+                + counterTotal(m, "connection_limit_errors") + " connections refused at the limit, "
+                + killedByMember.get(m) + " connections killed by cuts");
+      }
+      lines.add(
+          "  final saves attributed " + finalsAttributed + "; " + reconciled.get() + " completions known only by their"
+              + " record" + (killed.get() > 0 ? ", the killed children's unreported events among them" : "")
+              + (killed.get() > 0 || childReportsMissed.get() > 0
+                  ? "; per-endpoint starts and final saves are lower bounds (" + killed.get() + " kills, "
+                      + childReportsMissed.get() + " reports missed)"
+                  : ""));
+      synchronized (memberCoverage) {
+        if (!memberCoverage.isEmpty()) {
+          lines.add("  fault reach by endpoint:");
+          for (String c : memberCoverage) {
+            lines.add("    " + c);
+          }
+        }
+      }
+      return lines;
     }
 
     /** What's known now, before teardown: outstanding Flows, records, ownership and threads. */
@@ -2406,7 +2752,11 @@ public class ClusterSoakIT {
     }
 
     long count(String sql) throws Exception {
-      return await(admin.query(TABLES.render(sql)).execute()).iterator().next().getLong(0);
+      return countOn(admin, sql);
+    }
+
+    static long countOn(Pool pool, String sql) throws Exception {
+      return await(pool.query(TABLES.render(sql)).execute()).iterator().next().getLong(0);
     }
 
     // ---------------- Executors ----------------
@@ -2446,7 +2796,7 @@ public class ClusterSoakIT {
     final class LocalSlot extends Slot {
       final BenchmarkObservers observers;
       final Progress progress = new Progress();
-      final AtomicLong starts = new AtomicLong();
+      final SoakSlotCounts<ClusterExecutor> counts = new SoakSlotCounts<>();
       final Pool pool;
       volatile @Nullable ClusterExecutor executor;
 
@@ -2472,7 +2822,7 @@ public class ClusterSoakIT {
                       public void onWrite(FlowWriteEvent event) {
                         if (event.kind() == HookedWrite.Kind.FINAL
                             && event.outcome() == FlowWriteEvent.Outcome.COMMITTED) {
-                          onFinal(event.flowId(), System.nanoTime());
+                          onFinal(event.flowId(), System.nanoTime(), index);
                         }
                       }
                     }))
@@ -2488,10 +2838,11 @@ public class ClusterSoakIT {
                     }))
             .onExecution(
                 execution -> {
-                  starts.incrementAndGet();
+                  counts.executed();
                   progress.progressed(System.nanoTime());
                 });
         ClusterExecutor built = builder.build();
+        counts.started(built);
         built.start().get(60, TimeUnit.SECONDS);
         executor = built;
       }
@@ -2501,6 +2852,8 @@ public class ClusterSoakIT {
         ClusterExecutor current = executor;
         if (current != null) {
           current.shutdown().get(120, TimeUnit.SECONDS);
+          // What it counted since the last report, kept for the next
+          counts.stopped(ClusterExecutor::fallbackAttempts);
           executor = null;
         }
       }
@@ -2520,12 +2873,15 @@ public class ClusterSoakIT {
 
       @Override
       Report report() {
-        ClusterExecutor current = executor;
         BenchmarkObservers.Window window = observers.endWindow();
         long now = System.nanoTime();
-        Map<String, Long> gauges =
-            current == null ? Map.of("starts", starts.get()) : gauges(current, starts.get(), progress.takeMaxGap(now));
-        return Report.of(window, gauges);
+        // The executor, and its gauges, read with its generation
+        List<Map<String, Long>> generations =
+            counts.report(current -> current == null ? Map.of() : gauges(current, 0, progress.takeMaxGap(now)));
+        Report report = Report.of(window, generations.get(generations.size() - 1));
+        report.generations.clear();
+        report.generations.addAll(generations);
+        return report;
       }
 
       @Override
@@ -2563,8 +2919,12 @@ public class ClusterSoakIT {
         volatile int running;
         @Nullable Thread reader;
 
-        Incarnation(Process process) {
+        /** The slot's processes started so far, this one included. */
+        final long generation;
+
+        Incarnation(Process process, long generation) {
           this.process = process;
+          this.generation = generation;
           this.stdin = new PrintWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8), true);
         }
 
@@ -2587,6 +2947,8 @@ public class ClusterSoakIT {
       }
 
       volatile @Nullable Incarnation current;
+      /** The child processes started in this slot. */
+      long generations;
       /** The stopped child's last report, merged into the next: a graceful restart loses no counts. */
       @Nullable Report carried;
 
@@ -2632,7 +2994,7 @@ public class ClusterSoakIT {
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.PIPE)
                 .start();
-        Incarnation inc = new Incarnation(p);
+        Incarnation inc = new Incarnation(p, ++generations);
         File log = settings.output().resolve("child-" + p.pid() + ".log").toFile();
         Thread reader =
             new Thread(
@@ -2672,7 +3034,7 @@ public class ClusterSoakIT {
             String[] parts = line.split(" ");
             onStep(Long.parseLong(parts[1]), Integer.parseInt(parts[2]), now);
           }
-          case "FINAL" -> onFinal(line.substring(space + 1), now);
+          case "FINAL" -> onFinal(line.substring(space + 1), now, index);
           case "STARTED" -> {
             // Counted by the child, reported with its gauges
           }
@@ -2812,6 +3174,8 @@ public class ClusterSoakIT {
                       new long[] {Long.parseLong(parts[2]), Long.parseLong(parts[3]), Long.parseLong(parts[4])});
               case "GAUGE" -> report.gauges.put(parts[1], Long.parseLong(parts[2]));
               default -> {
+                report.gauges.put("generation", inc.generation);
+                report.generations.add(Map.copyOf(report.gauges));
                 return report;
               }
             }
@@ -2859,9 +3223,8 @@ public class ClusterSoakIT {
   static final List<String> WRITE_FAILURES =
       List.of("CONFLICT", "REFUSED_BY_HOOK", "RETRIES_EXHAUSTED", "OUTCOME_UNKNOWN", "INVALID", "FAILED");
 
-  static final List<String> COLUMNS = columns();
-
-  private static List<String> columns() {
+  /** intervals.csv's columns for {@code executors} executors and {@code members} endpoints. */
+  static List<String> columns(int executors, int members) {
     List<String> c =
         new ArrayList<>(
             List.of(
@@ -2874,8 +3237,13 @@ public class ClusterSoakIT {
         c.add(latency + "_" + p + "_ms");
       }
     }
-    for (int i = 0; i < EXECUTORS; i++) {
+    for (int i = 0; i < executors; i++) {
       c.addAll(List.of("e" + i + "_starts", "e" + i + "_wins", "e" + i + "_max_gap_s", "e" + i + "_running"));
+    }
+    for (int m = 0; m < members; m++) {
+      for (String name : List.of("executors", "submitted", "create_failures", "starts", "completions")) {
+        c.add("m" + m + "_" + name);
+      }
     }
     for (String outcome : WRITE_FAILURES) {
       c.add("write_" + outcome.toLowerCase(Locale.ROOT));
@@ -2899,9 +3267,70 @@ public class ClusterSoakIT {
             "cum_recreations_prevented", "heap_used_mb", "heap_committed_mb",
             "old_gen_after_gc_mb", "gc_count", "gc_ms", "tx_checkout_max_ms", "tx_checkout_mean_ms", "db_ok",
             "db_submitted", "db_running", "db_finished", "db_failed", "db_resources", "db_locked_resources",
-            "db_locks", "db_node_mappings", "db_threads_connected", "db_connection_limit_errors", "purged", "cum_purged", "cum_purge_skipped", "purge_ms", "fault_active", "disturbed",
+            "db_locks", "db_node_mappings", "db_threads_connected", "db_connection_limit_errors"));
+    for (int m = 0; m < members; m++) {
+      for (String name : Run.MEMBER_STATUS_COLUMNS) {
+        c.add("m" + m + "_" + name);
+      }
+    }
+    c.addAll(
+        List.of(
+            "purged", "cum_purged", "cum_purge_skipped", "purge_ms", "fault_active", "disturbed",
             "children_killed"));
     return List.copyOf(c);
+  }
+
+  /** {@code report}'s increase in {@code counter}'s gauge, over every generation it carries, oldest first. */
+  static long increase(SoakCounter counter, Report report, String gauge) {
+    long increase = 0;
+    if (report.available) {
+      for (Map<String, Long> generation : report.generations) {
+        increase += counter.increase(generation.getOrDefault("generation", 0L), generation.getOrDefault(gauge, 0L));
+      }
+    }
+    return increase;
+  }
+
+  /**
+   * A server counter's increase from {@code before}, or null when there's no baseline. A counter that went down was
+   * reset by a server restart: its value is what came since.
+   */
+  static @Nullable Long counterIncrease(@Nullable Long before, long now) {
+    if (before == null) {
+      return null;
+    }
+    return now >= before ? now - before : now;
+  }
+
+  // ---------------- Endpoints ----------------
+
+  /** The connections the soak opens at most on endpoint {@code member}: every pool full. */
+  static int plannedConnections(Settings settings, int member) {
+    int executors = settings.endpoints().executorsPerMember(settings.executors())[member] * POOL;
+    // Admin (4) on the first endpoint; a creator on each that submits; a row-lock holder pool (2) and a killer (1)
+    // on each
+    return executors + (member == 0 ? 4 : 0) + (settings.creates(member) ? CREATOR_POOL : 0) + 2 + 1;
+  }
+
+  /**
+   * The endpoints a connection cut didn't reach: none of their connections killed although the soak uses them beyond
+   * its own control connections, the row-lock holders' and the killer's (3).
+   */
+  static List<Integer> uncut(Settings settings, long[] killed) {
+    List<Integer> untouched = new ArrayList<>();
+    for (int m = 0; m < killed.length; m++) {
+      if (killed[m] == 0 && plannedConnections(settings, m) > 3) {
+        untouched.add(m);
+      }
+    }
+    return untouched;
+  }
+
+  /** What executor-side faults reach: the endpoints with executors, as placed; those without, if any. */
+  static String executorReach(Settings settings) {
+    List<Integer> idle = settings.endpoints().membersWithoutExecutors(settings.executors());
+    return "executors per endpoint " + Arrays.toString(settings.endpoints().executorsPerMember(settings.executors()))
+        + (idle.isEmpty() ? "" : "; PARTIAL: none on endpoints " + idle + ", which it doesn't reach");
   }
 
   // ---------------- Helpers ----------------

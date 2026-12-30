@@ -586,6 +586,31 @@ giving 7 s of local validity. Stress mode uses 250 ms, 5 s and 1 s respectively,
 4 s of local validity. A local withdrawal is distinct from voters deleting a node. Increasing
 timeouts may hide queueing while increasing crash recovery time. Test these settings separately.
 
+## Database endpoints (SOAK-02)
+
+The benchmark and the soak share one endpoint list, `BenchmarkEndpoints`, described in
+[the soak's docs](soak.md#endpoints-soak-02): `FLOWER_DB_ENDPOINTS=host:port,...` for any number of members, or the
+legacy `FLOWER_MYSQL_HOST` and `FLOWER_GALERA_HOST_2`. Malformed, duplicate or ambiguous lists are refused before
+anything connects. The report records the endpoints without credentials.
+
+- **Submissions:** Flow `i` goes through endpoint `i mod N`, by a creator of its own with
+  `FLOWER_BENCHMARK_SUBMIT_CONCURRENCY` connections. The concurrency limit stays global. The benchmark has no
+  retries: a failed submission fails the run. Legacy one- and two-member runs submit exactly as before.
+- **Executors:** executor `i` connects to endpoint `(i + FLOWER_DB_EXECUTOR_OFFSET) mod N`, offset 0 by default, as
+  before. With four executors on three members, offsets 0, 1 and 2 rotate the extra executor (2+1+1).
+  `FLOWER_BENCHMARK_EXECUTORS=6` puts two on each.
+- **On endpoint 0:** the tables, the reference Flow and its executor, the invalid records and the counts. With
+  scheduled Flows, it first waits until every submitted Flow is visible there, every 100 ms for at most 30 s, since
+  on Galera another member's may not be applied yet: the invalid records' update and the window's version baseline
+  need them all. The wait, if any, is printed.
+- **Reported per endpoint:**
+  - executors placed, with members that have none flagged;
+  - the creator side: Flows submitted through it;
+  - the executor side: Flows first started by its executors, and, with observers, final saves committed;
+  - certification failures and brute-force aborts on Galera, and connections refused at the limit, all over the
+    window;
+  - the database activity, as before.
+
 ## Reproduce the run
 
 Use the same benchmark source on both revisions when comparing the acquisition change. The benchmark
@@ -648,7 +673,8 @@ Run from the Poplavok root against a scratch database. The test drops and recrea
 `cluster_bench_` prefix. Configure `FLOWER_MYSQL_DATABASE`, `FLOWER_MYSQL_USER` and
 `FLOWER_MYSQL_PASSWORD` if they differ from the test defaults. Set `FLOWER_MYSQL_PORT` for the first
 server. For Percona, also set `FLOWER_GALERA_HOST_2` and `FLOWER_GALERA_PORT_2` to a different,
-synchronized member. Unset both variables for a standalone server.
+synchronized member. Unset both variables for a standalone server. For any number of members, set
+`FLOWER_DB_ENDPOINTS` instead (see [Database endpoints](#database-endpoints-soak-02)).
 
 ```sh
 export FLOWER_MYSQL_HOST=127.0.0.1 FLOWER_BENCHMARK=1

@@ -23,9 +23,45 @@ It drops and recreates the tables prefixed `cluster_soak_`. **Use a database acc
 | `FLOWER_SOAK_SEED` | 20261228 | Which executor phase C restarts first |
 | `FLOWER_SOAK_OUTPUT` | `build/soak/soak-<millis>` | The artifact directory |
 | `FLOWER_SOAK_DRAIN_SECONDS` | 600 | The final drain's bound |
-| `FLOWER_MYSQL_*`, `FLOWER_GALERA_HOST_2`, `FLOWER_GALERA_PORT_2` | | As for the other integration tests. With a second member, executors are placed 2+2 |
+| `FLOWER_SOAK_EXECUTORS` | 4 | Executors, 2 to 64; the last slot is the child |
+| `FLOWER_DB_ENDPOINTS` | | `host:port,host:port,...`: every database endpoint, in order (see [Endpoints](#endpoints-soak-02)) |
+| `FLOWER_DB_EXECUTOR_OFFSET` | 0 | Executor `i` connects to endpoint `(i + offset) mod N` |
+| `FLOWER_MYSQL_*`, `FLOWER_GALERA_HOST_2`, `FLOWER_GALERA_PORT_2` | | The legacy settings, as for the other integration tests. With a second member, executors are placed 2+2 and every submission goes through the first, as before |
 
-**Connection limits.** The soak opens at most about 100 connections on the first member: four pools of 20, of which the child's is on the second member when there is one, plus 12 for the coordinator and 3 for fault control. Every pool reconnects at once after a connection cut, a restart or a kill. A connection refused at the server's limit fails whatever needed it. If that's a write, its step runs again, which the replay check reports as unexplained outside a fault. A local MariaDB at its default `max_connections` of 151 refused connections at startup and failed 345 writes. `settings.txt` records each member's `max_connections` and `max_user_connections`. A `connection-limit-low` event warns when the lower is under twice the soak's connections on that member (a warning only; it changes no check). Give the server room; with a second member, check both.
+**Connection limits.** On each endpoint the soak opens at most: 20 for each executor placed there, the child's included; 4 for the coordinator's admin pool on endpoint 0; 8 for a creator wherever one submits; 3 for fault control (2 row-lock holders and a killer). With the legacy settings and one member that's 95, as before; with three endpoints, four executors and offset 0, 55 on endpoint 0 and 31 on each of the others. Every pool reconnects at once after a connection cut, a restart or a kill. A connection refused at the server's limit fails whatever needed it. If that's a write, its step runs again, which the replay check reports as unexplained outside a fault. A local MariaDB at its default `max_connections` of 151 refused connections at startup and failed 345 writes. `settings.txt` records each member's `max_connections` and `max_user_connections`. A `connection-limit-low` event warns when the lower is under twice the soak's connections on that member (a warning only; it changes no check). Give the server room; check every member.
+
+## Endpoints (SOAK-02)
+
+`ClusterSoakIT` and `ClusterBenchmarkIT` share one ordered endpoint list (`BenchmarkEndpoints`):
+
+- **`FLOWER_DB_ENDPOINTS=big51:3306,big52:3306,big53:3306`**: any number, a port each, an IPv6 address in brackets. With it, `FLOWER_GALERA_HOST_2` and `_PORT_2` are refused, and `FLOWER_MYSQL_HOST`, which the other database tests need, may only name the first endpoint (with `FLOWER_MYSQL_PORT`, or 3306).
+- **Without it, the legacy settings**: `FLOWER_MYSQL_HOST`/`_PORT`, and `FLOWER_GALERA_HOST_2`/`_PORT_2` for a second member.
+- **Refused before anything connects:** an empty list or entry, a missing or invalid port, credentials or a URL in an entry (not echoed back), the same endpoint twice, two names resolving to a shared address on the same port, an offset outside `[0, N)`, and settings that disagree.
+- **Recorded** in `settings.txt`, without user or password: the source, each endpoint and what it resolved to, the database, the offset, each executor's endpoint, and endpoints without executors.
+
+**Submissions.** With `FLOWER_DB_ENDPOINTS`, Flow `id` is created through endpoint `id mod N`, by that endpoint's creator of 8 connections. Every retry of it and every existence check goes to the same endpoint, through that creator's pool. On Galera a commit is visible at once on the member that committed it, while another may not have applied it yet and would answer "no record" for a stored Flow. An unknown outcome leaves the INSERT committed on that member or not at all, so its answer decides, and a retry there fails on the duplicate key if the Flow was stored. Pending-creation protection, the ledger's re-creation check and the purge cursor are unchanged. The rate, the backlog limit and the 512 creations in flight stay global. The legacy settings keep submitting through the first member alone, so legacy runs reproduce.
+
+**Executors.** Executor `i` connects to endpoint `(i + FLOWER_DB_EXECUTOR_OFFSET) mod N`, the child and its replacements included. With four executors on three endpoints, offsets 0, 1 and 2 give the extra executor to each endpoint in turn (2+1+1). With six, each gets two. With more endpoints than executors, those without any are reported.
+
+**What stays on endpoint 0** (the admin pool): creating the tables, the purge, reconciliation, the fault targets' updates (made due, made invalid, removed), the counts behind recovery checks and the database columns, and the leak checks. On Galera these are ordinary replicated writes and reads; the targets' updates are read back through endpoint 0 alone. **On every endpoint:** a row-lock holder, a connection-cut killer, the connection and conflict counters, the connection limits, and the connection cut's recovery check (each endpoint must answer).
+
+**Per endpoint, in `intervals.csv`** (`m<j>_`): `executors` placed; the creator side, by the Flow's endpoint: `submitted` (first attempts) and `create_failures` (failed attempts); the executor side, by the executor's endpoint: `starts` (empty if an executor there missed its report) and `completions` (final saves committed, as their events arrived); `threads_connected`, `connection_limit_errors`, and `cert_failures` and `bf_aborts`, Galera's (empty where the server has no such counters or the endpoint didn't answer; a standalone MariaDB reports them as 0). The aggregate columns are unchanged.
+
+**In `summary.txt`**, each endpoint's totals and how far each fault reached:
+
+- Executor-side faults (checkout, refused inserts) reach the endpoints that have executors. With more endpoints than executors the `fault-coverage` event says `PARTIAL` and names the endpoints missed.
+- Row locks: how long each endpoint's holder held, `PARTIAL` if one was lost. That's also a coverage gap, as before, and so is a cohort with no eligible target.
+- Connection cuts: connections killed on each endpoint. An endpoint the soak uses where nothing was killed is `PARTIAL` and a coverage gap.
+
+**Lower bounds.** A killed child's unreported events are lost. Per-endpoint starts and final saves are then lower bounds; completions known only by their record (`cum_reconciled`) aren't attributed to an endpoint. The summary says so when there was a kill or a missed report.
+
+**Reading on endpoint 0 what other endpoints created.** A fault's targets are created through every endpoint, then looked up on endpoint 0. On Galera another member's may not be applied there yet, so the lookup waits until all are visible, looking every 100 ms for at most 30 s (each count gets what's left of the 30 s, and one arriving late doesn't pass), and records `targets-visibility-wait` when it waited. Still short after 30 s, the soak fails: that's no replication lag.
+
+**Executor counters across restarts.** Each executor a slot starts, and each child process, is a generation that counts its starts and fallback attempts from 0. A report carries its generation. A stopped executor's final counts, a local one's or the child's last report, are kept for the next report next to its replacement's, so what it counted after the last report isn't lost, and each generation is counted separately. Whether a replacement's count is above or below its predecessor's, none is lost.
+
+**Server counters from before the start.** Every endpoint's connection-limit, certification and brute-force counters are read once before any executor or submission starts, so startup's count in the first interval. An endpoint that didn't answer then (`status-baseline-missing`) has its first increases left empty, not 0, `db_connection_limit_errors` with them, and the summary gives its totals as "at least". An endpoint that misses an interval later loses nothing: its increase is counted in the next interval it answers. Its columns and `db_connection_limit_errors` are empty for the interval it missed.
+
+**Purge order on Galera.** With several writers Galera interleaves `flow_key`s across members, so keys aren't in creation order across endpoints. The purge cursor still never skips a record: a run that reaches the end starts over from the lowest key.
 
 **Pilots.** A phase shorter than 3,600 s scales the fault, churn and burst schedules by `phase / 3600`, with floors:
 - bursts at least 60 s apart;
@@ -41,7 +77,7 @@ It drops and recreates the tables prefixed `cluster_soak_`. **Use a database acc
 ## Executors
 
 Configured as REL-03e's:
-- four executors, each with 200 slots and a pool of 20 connections (heartbeats included) with the statement cache on;
+- four executors by default (`FLOWER_SOAK_EXECUTORS`), each with 200 slots and a pool of 20 connections (heartbeats included) with the statement cache on;
 - five concurrent acquisitions;
 - adaptive pick-up at offset −0.5;
 - interleaved, shuffled pages of 100;
@@ -102,10 +138,10 @@ Three-step persistent Flows (`SoakFlow`) with no application work. Their FlowIds
 
    Each recovery is given 10 minutes; `fault-not-recovered` records one that took longer.
 3. **C, churn.**
-   - A graceful restart every five minutes, rotating over all four executors from the seed.
+   - A graceful restart every five minutes, rotating over every executor from the seed.
    - A forced termination (`destroyForcibly`) of the child every fifteen minutes, placed midway between two graceful restarts.
    - Before the kill, the soak waits up to 30 s for the child to be running Flows and to own resources. If no live identity owning work is established by then, the kill is skipped (`forced-termination-skipped`) and recorded as a coverage gap: a kill whose victim's work can't be named has no measurable recovery. The child announces its node and that node's lock together, at start and after every new node (a loss, e.g. from phase B's connection cuts, gives it a new lock). Its ownership is counted only while its latest state names that same node, so a stale lock is never used. 
-   - A new child starts at once, so four executors run again.
+   - A new child starts at once, in the same slot and on the same endpoint, so every executor runs again.
    - In the background, the soak records the voters' cleanup (the node's mapping and every resource of its lock gone), the reacquisition of its Flows and their completion.
    - Nothing happens in the phase's last graceful interval.
 4. **D, healthy endurance:** A again, for the degradation comparison.
@@ -208,7 +244,7 @@ Submissions are rate-limited, so equal throughput doesn't show unchanged capacit
 
 ## Limitations
 
-- **Forced-termination victims aren't rotated.** Only the child can be killed, and it's always `soak-3`. Graceful restarts do rotate over all four executors.
+- **Forced-termination victims aren't rotated.** Only the child can be killed, and it's always the last slot, `soak-3` by default. Graceful restarts do rotate over every executor. Its endpoint is `settings.txt`'s `child=` line; `FLOWER_DB_EXECUTOR_OFFSET` moves it.
 - **Phase C's counts are lower bounds:** a killed child's unreported counters are lost. Its steps and final saves, reported line by line as they happen, are lost only for the moment of the kill. Those Flows are completed by others, and their records reconcile them.
 - **A Flow the killed child finished just before its termination** stays outstanding in the ledger until the purge finds its record, after the five-minute retention, or until the final drain reconciles it. Meanwhile it holds `oldest_outstanding_s` up, so read that column after a kill with `events.csv`.
 - **Losses** are attributed by time window, not by cause. A real loss during a fault would be taken as the fault's.

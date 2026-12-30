@@ -23,9 +23,12 @@ final class SoakCreations {
   static final int ATTEMPTS = 120;
   static final long CHECK_DELAY_MILLIS = 500;
 
-  /** One attempt: completes once the Flow is stored, fails if it wasn't, or it's unknown whether it was. */
+  /**
+   * One attempt, {@code attempt} from 0: completes once the Flow is stored, fails if it wasn't, or it's unknown
+   * whether it was.
+   */
   interface Attempt {
-    CompletableFuture<?> create(long id, Instant dueAt);
+    CompletableFuture<?> create(long id, Instant dueAt, int attempt);
   }
 
   /** Whether the Flow {@code id}'s record exists; throws if the database didn't answer. */
@@ -89,7 +92,7 @@ final class SoakCreations {
   private void attempt(long id, Instant dueAt, int attempt, CompletableFuture<Void> done) {
     CompletableFuture<?> created;
     try {
-      created = this.attempt.create(id, dueAt);
+      created = this.attempt.create(id, dueAt, attempt);
     } catch (RuntimeException e) {
       created = CompletableFuture.failedFuture(e);
     }

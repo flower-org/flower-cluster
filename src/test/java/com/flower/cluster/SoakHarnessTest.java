@@ -1,6 +1,8 @@
 package com.flower.cluster;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -8,8 +10,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.vertx.sqlclient.Tuple;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.CountDownLatch;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
@@ -370,7 +377,13 @@ class SoakHarnessTest {
 
   @Test
   void everyIntervalColumnIsUnique() {
-    assertEquals(ClusterSoakIT.COLUMNS.size(), new HashSet<>(ClusterSoakIT.COLUMNS).size());
+    for (int[] shape : new int[][] {{4, 1}, {4, 2}, {4, 3}, {6, 3}, {2, 5}, {12, 12}}) {
+      List<String> columns = ClusterSoakIT.columns(shape[0], shape[1]);
+      assertEquals(columns.size(), new HashSet<>(columns).size(), Arrays.toString(shape));
+      assertTrue(columns.contains("e" + (shape[0] - 1) + "_starts"));
+      assertTrue(columns.contains("m" + (shape[1] - 1) + "_completions"));
+      assertTrue(columns.contains("m" + (shape[1] - 1) + "_cert_failures"));
+    }
   }
 
   @Test
@@ -484,7 +497,7 @@ class SoakHarnessTest {
 
   /** Stores the Flow, but its outcome is unknown: as at a connection cut after the INSERT committed. */
   static SoakCreations.Attempt storedButUnknown(FakeTable table) {
-    return (id, dueAt) -> {
+    return (id, dueAt, attempt) -> {
       table.insert(id);
       return CompletableFuture.failedFuture(new RuntimeException("outcome unknown"));
     };
@@ -580,7 +593,7 @@ class SoakHarnessTest {
         creations(
             table,
             ledger,
-            (id, dueAt) -> {
+            (id, dueAt, attempt) -> {
               if (++attempts[0] < 3) {
                 return CompletableFuture.failedFuture(new RuntimeException("refused"));
               }
@@ -603,7 +616,7 @@ class SoakHarnessTest {
     // Never stored: abandoned after every attempt, and no longer outstanding
     SoakCreations failing =
         creations(
-            table, ledger, (id, dueAt) -> CompletableFuture.failedFuture(new RuntimeException("refused")), delayed, events);
+            table, ledger, (id, dueAt, attempt) -> CompletableFuture.failedFuture(new RuntimeException("refused")), delayed, events);
     ledger.submitted(2, SoakLedger.Kind.HEALTHY, 0);
     CompletableFuture<Void> abandoned = failing.create(2, Instant.EPOCH);
     while (!delayed.isEmpty()) {
@@ -760,5 +773,356 @@ class SoakHarnessTest {
       assertEquals(0, missed.get(), "round " + round);
       assertEquals(flows, ledger.completions.get());
     }
+  }
+
+  // ---------------- Endpoints (SOAK-02) ----------------
+
+  static ClusterSoakIT.Settings soakSettings(int executors, String... env) {
+    return new ClusterSoakIT.Settings(
+        60, 10, 60, 1000, 300, 900, 1, java.nio.file.Path.of("unused"), 60,
+        BenchmarkEndpointsTest.parse(env), executors);
+  }
+
+  @Test
+  void theLegacySoakSubmitsThroughItsFirstMemberAlone() {
+    for (ClusterSoakIT.Settings legacy :
+        List.of(
+            soakSettings(4, "FLOWER_MYSQL_HOST", "db1"),
+            soakSettings(4, "FLOWER_MYSQL_HOST", "db1", "FLOWER_GALERA_HOST_2", "db2"))) {
+      assertFalse(legacy.distributed());
+      for (long id = 0; id < 10; id++) {
+        assertEquals(0, legacy.submitMember(id));
+      }
+      assertTrue(legacy.creates(0));
+      for (int m = 1; m < legacy.members(); m++) {
+        assertFalse(legacy.creates(m), "no creator on legacy member " + m);
+      }
+    }
+    // Executors 2+2, as before
+    ClusterSoakIT.Settings two = soakSettings(4, "FLOWER_MYSQL_HOST", "db1", "FLOWER_GALERA_HOST_2", "db2");
+    assertEquals(
+        List.of(0, 1, 0, 1), List.of(two.memberOfSlot(0), two.memberOfSlot(1), two.memberOfSlot(2), two.memberOfSlot(3)));
+    // Connections as before: admin and creator on the first; holders and killer on each; two executors each
+    assertEquals(40 + 4 + 8 + 3, ClusterSoakIT.plannedConnections(two, 0));
+    assertEquals(40 + 3, ClusterSoakIT.plannedConnections(two, 1));
+  }
+
+  @Test
+  void anEndpointListSpreadsSubmissionsByTheFlowsStableIndex() {
+    ClusterSoakIT.Settings three = soakSettings(4, "FLOWER_DB_ENDPOINTS", "a:1,b:2,c:3");
+    assertTrue(three.distributed());
+    long[] per = new long[3];
+    for (long id = 0; id < 3000; id++) {
+      per[three.submitMember(id)]++;
+      assertEquals(id % 3, three.submitMember(id), "stable");
+    }
+    assertArrayEquals(new long[] {1000, 1000, 1000}, per);
+    for (int m = 0; m < 3; m++) {
+      assertTrue(three.creates(m));
+    }
+    // A creator of 8 on each; admin on the first
+    assertEquals(2 * 20 + 4 + 8 + 3, ClusterSoakIT.plannedConnections(three, 0));
+    assertEquals(20 + 8 + 3, ClusterSoakIT.plannedConnections(three, 1));
+  }
+
+  @Test
+  void everyAttemptAndCheckOfAFlowStaysOnItsEndpoint() {
+    ClusterSoakIT.Settings three = soakSettings(4, "FLOWER_DB_ENDPOINTS", "a:1,b:2,c:3");
+    FakeTable table = new FakeTable();
+    SoakLedger ledger = new SoakLedger();
+    List<Runnable> delayed = new ArrayList<>();
+    List<String> routed = new ArrayList<>();
+    int[] calls = {0};
+    // Fails twice, storing nothing, then stores it; each attempt and check says where it went
+    SoakCreations creations =
+        new SoakCreations(
+            (id, dueAt, attempt) -> {
+              routed.add("attempt " + attempt + " on " + three.submitMember(id));
+              if (++calls[0] < 3) {
+                return CompletableFuture.failedFuture(new RuntimeException("refused"));
+              }
+              table.insert(id);
+              return CompletableFuture.completedFuture(null);
+            },
+            id -> {
+              routed.add("check on " + three.submitMember(id));
+              return table.exists(id);
+            },
+            (millis, task) -> delayed.add(task),
+            ledger,
+            () -> false,
+            (kind, detail) -> {});
+    ledger.submitted(7, SoakLedger.Kind.HEALTHY, 0);
+    CompletableFuture<Void> done = creations.create(7, Instant.EPOCH);
+    while (!delayed.isEmpty()) {
+      delayed.remove(0).run();
+    }
+    assertTrue(done.isDone() && !done.isCompletedExceptionally());
+    assertEquals(List.of("attempt 0 on 1", "check on 1", "attempt 1 on 1", "check on 1", "attempt 2 on 1"), routed);
+  }
+
+  @Test
+  void theChildAndItsReplacementsKeepTheirEndpoint() {
+    for (String offset : List.of("0", "1", "2")) {
+      ClusterSoakIT.Settings six =
+          soakSettings(6, "FLOWER_DB_ENDPOINTS", "a:1,b:2,c:3", "FLOWER_DB_EXECUTOR_OFFSET", offset);
+      assertEquals(5, six.child());
+      int member = six.memberOfSlot(six.child());
+      assertEquals((5 + Integer.parseInt(offset)) % 3, member);
+      // A replacement starts in the same slot: the same endpoint every time
+      for (int restart = 0; restart < 3; restart++) {
+        assertEquals(member, six.memberOfSlot(six.child()));
+        assertEquals(six.endpoints().get(member).port(), six.memberOf(six.child()).getPort());
+      }
+      assertArrayEquals(new int[] {2, 2, 2}, six.endpoints().executorsPerMember(six.executors()));
+    }
+  }
+
+  @Test
+  void theSoakExecutorCountIsChecked() {
+    assertEquals(4, ClusterSoakIT.Settings.executors(null));
+    assertEquals(6, ClusterSoakIT.Settings.executors("6"));
+    assertEquals(2, ClusterSoakIT.Settings.executors(" 2 "));
+    for (String bad : List.of("1", "0", "65", "x", "-3", "4.5", "")) {
+      assertThrows(IllegalArgumentException.class, () -> ClusterSoakIT.Settings.executors(bad), bad);
+    }
+  }
+
+  @Test
+  void partialFaultCoverageIsVisible() {
+    ClusterSoakIT.Settings five = soakSettings(4, "FLOWER_DB_ENDPOINTS", "a:1,b:2,c:3,d:4,e:5");
+    // Executor-side faults miss the endpoint without executors
+    String reach = ClusterSoakIT.executorReach(five);
+    assertTrue(reach.contains("[1, 1, 1, 1, 0]"), reach);
+    assertTrue(reach.contains("PARTIAL: none on endpoints [4]"), reach);
+    assertFalse(ClusterSoakIT.executorReach(soakSettings(4, "FLOWER_DB_ENDPOINTS", "a:1,b:2,c:3")).contains("PARTIAL"));
+    // A cut that killed nothing on an endpoint the soak uses didn't reach it: endpoint 4 has its creator
+    assertEquals(List.of(2, 4), ClusterSoakIT.uncut(five, new long[] {5, 3, 0, 7, 0}));
+    assertEquals(List.of(), ClusterSoakIT.uncut(five, new long[] {1, 1, 1, 1, 1}));
+    // Legacy: member 1 has an executor, so a cut that killed nothing there is partial
+    ClusterSoakIT.Settings legacy = soakSettings(2, "FLOWER_MYSQL_HOST", "db1", "FLOWER_GALERA_HOST_2", "db2");
+    assertEquals(List.of(1), ClusterSoakIT.uncut(legacy, new long[] {4, 0}));
+    // More endpoints than executors: the idle one still has its creator, and a cut reaching every endpoint is whole
+    ClusterSoakIT.Settings idle =
+        new ClusterSoakIT.Settings(
+            60, 10, 60, 1000, 300, 900, 1, java.nio.file.Path.of("unused"), 60,
+            BenchmarkEndpointsTest.parse("FLOWER_DB_ENDPOINTS", "a:1,b:2,c:3"), 2);
+    assertEquals(List.of(), ClusterSoakIT.uncut(idle, new long[] {1, 1, 1}));
+  }
+
+  // ---------------- SOAK-02 review corrections ----------------
+
+  static ClusterSoakIT.Report childReport(long generation, long starts) {
+    ClusterSoakIT.Report r = new ClusterSoakIT.Report();
+    Map<String, Long> gauges = Map.of("generation", generation, "starts", starts);
+    r.gauges.putAll(gauges);
+    r.generations.add(gauges);
+    return r;
+  }
+
+  @Test
+  void aReplacementCountsFromZeroWhetherAboveOrBelowItsPredecessor() {
+    // Killed child: no last report. The old code took the replacement's 50 as 50 - 30 = 20
+    SoakCounter above = new SoakCounter();
+    assertEquals(30, ClusterSoakIT.increase(above, childReport(1, 30), "starts"));
+    assertEquals(50, ClusterSoakIT.increase(above, childReport(2, 50), "starts"));
+    assertEquals(5, ClusterSoakIT.increase(above, childReport(2, 55), "starts"));
+    // Below its predecessor's last
+    SoakCounter below = new SoakCounter();
+    assertEquals(30, ClusterSoakIT.increase(below, childReport(1, 30), "starts"));
+    assertEquals(20, ClusterSoakIT.increase(below, childReport(2, 20), "starts"));
+  }
+
+  @Test
+  void aStoppedChildsLastReportAndItsReplacementsAreBothCounted() {
+    for (long replacement : new long[] {5, 50}) {
+      SoakCounter counter = new SoakCounter();
+      assertEquals(30, ClusterSoakIT.increase(counter, childReport(1, 30), "starts"));
+      // Stopped at 40: carried, then merged with the replacement's first report
+      ClusterSoakIT.Report merged = ClusterSoakIT.Report.merge(childReport(1, 40), childReport(2, replacement));
+      assertEquals(2, merged.generations.size());
+      assertEquals(2, merged.gauge("generation"), "the later's gauges");
+      assertEquals(10 + replacement, ClusterSoakIT.increase(counter, merged, "starts"), "replacement " + replacement);
+      // The carried report again, alone, as when no child runs: nothing twice
+      assertEquals(0, ClusterSoakIT.increase(counter, childReport(1, 40), "starts"));
+      assertEquals(1, counter.stale());
+    }
+  }
+
+  @Test
+  void anUnavailableReportCountsNothing() {
+    SoakCounter counter = new SoakCounter();
+    ClusterSoakIT.Report missed = childReport(1, 30);
+    missed.available = false;
+    assertEquals(0, ClusterSoakIT.increase(counter, missed, "starts"));
+    assertEquals(30, ClusterSoakIT.increase(counter, childReport(1, 30), "starts"));
+  }
+
+  @Test
+  void aCounterWithoutABaselineIsUnknownNotZero() {
+    assertNull(ClusterSoakIT.counterIncrease(null, 12));
+    assertEquals(7L, ClusterSoakIT.counterIncrease(5L, 12));
+    assertEquals(3L, ClusterSoakIT.counterIncrease(50L, 3), "reset by a restart");
+  }
+
+  @Test
+  void rowsCreatedElsewhereAreAwaitedWithinABound() throws Exception {
+    int[] calls = {0};
+    // Visible on the third look
+    long waited = BenchmarkEndpoints.awaitVisible("targets", () -> ++calls[0] < 3 ? 1L : 4L, 4, 5_000, 1);
+    assertTrue(waited > 0);
+    assertEquals(3, calls[0]);
+    assertEquals(0, BenchmarkEndpoints.awaitVisible("targets", () -> 4L, 4, 5_000, 1), "there at once");
+    IllegalStateException never =
+        assertThrows(
+            IllegalStateException.class, () -> BenchmarkEndpoints.awaitVisible("targets", () -> 3L, 4, 50, 5));
+    assertTrue(never.getMessage().contains("3 of 4 visible on endpoint 0"), never.getMessage());
+    assertThrows(IllegalStateException.class, () -> BenchmarkEndpoints.awaitVisible("targets", () -> 5L, 4, 50, 5));
+  }
+
+  /** A fake executor: its fallback attempts. */
+  static final class FakeExecutor {
+    volatile long fallbackAttempts;
+
+    FakeExecutor(long fallbackAttempts) {
+      this.fallbackAttempts = fallbackAttempts;
+    }
+  }
+
+  static ClusterSoakIT.Report localReport(SoakSlotCounts<FakeExecutor> counts) {
+    ClusterSoakIT.Report r = new ClusterSoakIT.Report();
+    r.generations.addAll(
+        counts.report(e -> e == null ? Map.of() : Map.of("fallback_attempts", e.fallbackAttempts)));
+    return r;
+  }
+
+  @Test
+  void aLocalRestartBetweenReportsKeepsTheOutgoingExecutorsLastCounts() {
+    SoakSlotCounts<FakeExecutor> counts = new SoakSlotCounts<>();
+    SoakCounter starts = new SoakCounter();
+    SoakCounter fallbacks = new SoakCounter();
+    FakeExecutor outgoing = new FakeExecutor(4);
+    counts.started(outgoing);
+    for (int i = 0; i < 100; i++) {
+      counts.executed();
+    }
+    ClusterSoakIT.Report first = localReport(counts);
+    assertEquals(100, ClusterSoakIT.increase(starts, first, "starts"));
+    assertEquals(4, ClusterSoakIT.increase(fallbacks, first, "fallback_attempts"));
+    // 15 more starts and 2 more fallbacks, then a graceful restart before the next report; the new executor starts
+    // 7 and falls back once
+    for (int i = 0; i < 15; i++) {
+      counts.executed();
+    }
+    outgoing.fallbackAttempts = 6;
+    counts.stopped(e -> e.fallbackAttempts);
+    counts.started(new FakeExecutor(1));
+    for (int i = 0; i < 7; i++) {
+      counts.executed();
+    }
+    ClusterSoakIT.Report second = localReport(counts);
+    assertEquals(2, second.generations.size());
+    assertEquals(15 + 7, ClusterSoakIT.increase(starts, second, "starts"));
+    assertEquals(2 + 1, ClusterSoakIT.increase(fallbacks, second, "fallback_attempts"));
+    // Taken once
+    ClusterSoakIT.Report third = localReport(counts);
+    assertEquals(1, third.generations.size());
+    assertEquals(0, ClusterSoakIT.increase(starts, third, "starts"));
+  }
+
+  @Test
+  void aReportBetweenAStopAndItsNextReportCountsNothingTwice() {
+    SoakSlotCounts<FakeExecutor> counts = new SoakSlotCounts<>();
+    SoakCounter starts = new SoakCounter();
+    counts.started(new FakeExecutor(0));
+    for (int i = 0; i < 10; i++) {
+      counts.executed();
+    }
+    counts.stopped(e -> e.fallbackAttempts);
+    // Stopped, no executor yet: the final counts, then the same generation's again
+    assertEquals(10, ClusterSoakIT.increase(starts, localReport(counts), "starts"));
+    assertEquals(0, ClusterSoakIT.increase(starts, localReport(counts), "starts"));
+    counts.started(new FakeExecutor(0));
+    counts.executed();
+    assertEquals(1, ClusterSoakIT.increase(starts, localReport(counts), "starts"));
+  }
+
+  @Test
+  void aRestartOverlappingAReportCantMixExecutorsAndGenerations() throws Exception {
+    SoakSlotCounts<FakeExecutor> counts = new SoakSlotCounts<>();
+    FakeExecutor outgoing = new FakeExecutor(5);
+    FakeExecutor replacement = new FakeExecutor(1);
+    counts.started(outgoing);
+    CountDownLatch reading = new CountDownLatch(1);
+    CountDownLatch restarted = new CountDownLatch(1);
+    Thread restart =
+        new Thread(
+            () -> {
+              try {
+                reading.await();
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+              }
+              counts.stopped(e -> e.fallbackAttempts);
+              counts.started(replacement);
+              restarted.countDown();
+            });
+    restart.start();
+    // The restart is attempted while the report reads the outgoing executor's gauges; it has to wait for the report
+    List<Map<String, Long>> during =
+        counts.report(
+            e -> {
+              reading.countDown();
+              try {
+                assertFalse(restarted.await(200, TimeUnit.MILLISECONDS), "the restart waited for the report");
+              } catch (InterruptedException ex) {
+                throw new AssertionError(ex);
+              }
+              return Map.of("fallback_attempts", Objects.requireNonNull(e).fallbackAttempts);
+            });
+    restart.join(10_000);
+    assertEquals(List.of(Map.of("generation", 1L, "starts", 0L, "fallback_attempts", 5L)), during);
+    // Then the outgoing executor's final counts and the replacement's, each with its own generation
+    List<Map<String, Long>> after =
+        counts.report(e -> Map.of("fallback_attempts", Objects.requireNonNull(e).fallbackAttempts));
+    assertEquals(
+        List.of(
+            Map.of("generation", 1L, "starts", 0L, "fallback_attempts", 5L),
+            Map.of("generation", 2L, "starts", 0L, "fallback_attempts", 1L)),
+        after);
+  }
+
+  @Test
+  void theVisibilityBoundHoldsForASlowCount() {
+    // Answers in time but complete only after the bound: refused, not accepted late
+    IllegalStateException slow =
+        assertThrows(
+            IllegalStateException.class,
+            () ->
+                BenchmarkEndpoints.awaitVisible(
+                    "targets",
+                    () -> {
+                      Thread.sleep(300);
+                      return 4L;
+                    },
+                    4,
+                    100,
+                    5));
+    assertTrue(slow.getMessage().contains("didn't answer within 100 ms"), slow.getMessage());
+    long started = System.nanoTime();
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            BenchmarkEndpoints.awaitVisible(
+                "targets",
+                () -> {
+                  Thread.sleep(10_000);
+                  return 4L;
+                },
+                4,
+                100,
+                5));
+    assertTrue(System.nanoTime() - started < java.util.concurrent.TimeUnit.SECONDS.toNanos(2), "not the query's wait");
   }
 }
