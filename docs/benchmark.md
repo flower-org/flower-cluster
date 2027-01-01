@@ -586,6 +586,30 @@ giving 7 s of local validity. Stress mode uses 250 ms, 5 s and 1 s respectively,
 4 s of local validity. A local withdrawal is distinct from voters deleting a node. Increasing
 timeouts may hide queueing while increasing crash recovery time. Test these settings separately.
 
+## Galera networking for the three-host lab
+
+**Use `podman run --network=host` on all three MariaDB Galera members** for benchmark and soak runs on these dedicated machines. Keep one member per machine, omit port publishing (`-p`), and configure each member's listen and advertised addresses for its own LAN interface. Keep the host firewall in place. Restrict replication and state transfer to the peers and SQL to the intended clients. [Podman's host mode](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html#network-mode-net) shares the host network namespace and exposes local services to the container. This recommendation is specific to the trusted lab.
+
+On 1 January 2027 we repeated [Galera issue #701](https://github.com/mariadb-corporation/galera/issues/701) on three separate hosts with MariaDB 11.4.5 and rootless Podman 5.4.2. Each trial stopped the third member cleanly, committed 100 individual 2 KiB inserts on the writer, and restarted the third member on its existing volume.
+
+| Network during rejoin | Synced | Connection reset (104) |
+|---|---:|---:|
+| All three on host networking | 3/3 | 0/3 |
+| All three on `pasta`, no extra peer mappings | 0/3 | 3/3 |
+
+We could not reproduce the reset with host networking in these trials. After each failure, switching only the returning member to host networking restored sync on the same volume with no further application writes. One additional unchanged `pasta` retry failed and is excluded from the table. The trials ran sequentially and recovery changed the remaining transfer range. The results support the workaround but do not identify which component reset the connection.
+
+After a restart, check **every member** before admitting benchmark traffic. Run the following query locally on each member.
+
+```sql
+SHOW GLOBAL STATUS WHERE Variable_name IN (
+  'wsrep_cluster_status', 'wsrep_cluster_size', 'wsrep_local_state_comment',
+  'wsrep_connected', 'wsrep_ready', 'wsrep_cluster_state_uuid'
+);
+```
+
+Require `Primary`, size `3`, `Synced`, both flags `ON` and the same cluster state UUID on all three. A joiner can still answer SQL after incremental state transfer (IST) fails. If its log says `Receiving IST failed, node restart required`, save the donor and joiner logs plus these status values before restarting the affected member. Keep the healthy Primary component running.
+
 ## Database endpoints (SOAK-02)
 
 The benchmark and the soak share one endpoint list, `BenchmarkEndpoints`, described in

@@ -32,6 +32,8 @@ It drops and recreates the tables prefixed `cluster_soak_`. **Use a database acc
 
 ## Endpoints (SOAK-02)
 
+For the dedicated three-host Galera lab, use `--network=host` on all database containers and [verify all three members after a rejoin](benchmark.md#galera-networking-for-the-three-host-lab) before starting the soak.
+
 `ClusterSoakIT` and `ClusterBenchmarkIT` share one ordered endpoint list (`BenchmarkEndpoints`):
 
 - **`FLOWER_DB_ENDPOINTS=big51:3306,big52:3306,big53:3306`**: any number, a port each, an IPv6 address in brackets. With it, `FLOWER_GALERA_HOST_2` and `_PORT_2` are refused, and `FLOWER_MYSQL_HOST`, which the other database tests need, may only name the first endpoint (with `FLOWER_MYSQL_PORT`, or 3306).
