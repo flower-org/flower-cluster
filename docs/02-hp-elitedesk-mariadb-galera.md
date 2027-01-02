@@ -1,4 +1,6 @@
-# Flower on HP EliteDesk Desktop Minis with standalone MariaDB and three-member Galera
+# #2 Flower on HP EliteDesk Desktop Minis with standalone MariaDB and three-member Galera
+
+HP EliteDesk benchmarks · [#1 Published comparison](01-hp-elitedesk-temporal-comparison.md) · **#2 Standalone and Galera** · [#3 Galera tuning](03-hp-elitedesk-galera-tuning.md)
 
 On 1 January 2027, Flower reached **2,214 committed Transitions/s** with
 standalone MariaDB. At 800, 900 and 1,000 requested Flows/s, the system

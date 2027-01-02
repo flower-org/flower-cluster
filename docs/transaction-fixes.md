@@ -181,6 +181,21 @@ below has A off.
 
 ### Rare paths and follow-up work
 
+- [ ] **POST-06 — Evaluate configurable transaction guards on MariaDB.** Keep
+  `GUARDED` as the default. Prototype an explicit per-pool `STANDARD` mode using
+  plain `BEGIN` and `COMMIT` or `ROLLBACK` for validated MariaDB configurations.
+  Apply the same choice to all users of that pool. Keep PXC guarded because it can
+  lose a rollback error on prepared statement close. See the
+  [transaction guard rationale](../../flower-mysql-transactions/README.md).
+  - Preserve commit-outcome reporting, physical connection disposal after uncertain
+    cleanup, transaction boundaries, ownership fences, membership checks and version checks.
+  - Test conflicts during statement eviction, failed rollback, lost commit replies,
+    connection reuse and rejection of unsupported configurations.
+  - Add `FLOWER_BENCHMARK_TRANSACTION_MODE` to the harness and record the effective
+    mode. Compare both modes on standalone MariaDB and MariaDB Galera with identical
+    load, placement, applier count and consistency settings. Check round trips,
+    throughput, p99 latency, backlog and correctness before considering any rollout.
+
 - **POST-05 — Preserve cleanup-test failures.** In
   `ClusterExecutorIT.bothCleanupsOfANodeReleaseItOnce`, ensure the test releases
   the held commit even if `awaitLockWait()` or the following assertion fails.

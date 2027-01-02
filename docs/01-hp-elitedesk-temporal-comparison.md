@@ -1,4 +1,6 @@
-# Flower on an HP EliteDesk G2 and Temporal’s published MySQL benchmark
+# #1 Flower on an HP EliteDesk G2 and Temporal’s published MySQL benchmark
+
+HP EliteDesk benchmarks · **#1 Published comparison** · [#2 Standalone and Galera](02-hp-elitedesk-mariadb-galera.md) · [#3 Galera tuning](03-hp-elitedesk-galera-tuning.md)
 
 On 28 December 2026, Flower measured **1,790 committed Transitions/s** on
 an HP EliteDesk 800 G2 Desktop Mini. The database and all four executors

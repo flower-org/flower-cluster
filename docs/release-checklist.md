@@ -156,3 +156,4 @@ Track these separately in the [follow-up backlog](transaction-fixes.md#rare-path
   by Codex, eight trials, with and without `PROCESS` and with the statement cache on and off:
   the correct error in 1.76–1.84 s without `PROCESS`, passing in 1.78–1.91 s with it, and no
   transactions left open.
+- [ ] **POST-06** [Evaluate configurable transaction guards on MariaDB](transaction-fixes.md#rare-paths-and-follow-up-work).
